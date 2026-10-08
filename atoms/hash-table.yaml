@@ -1,0 +1,10 @@
+id: ka/hash-table
+title: 哈希表（空间换时间的查找结构）
+kind: concept
+tags: [hash, basics]
+check:
+  type: feynman
+  prompt: 向同事讲清哈希表的原理、冲突处理（链地址/开放寻址）和扩容策略，并说明何时用 map 何时用 set
+materials:
+  - type: leetcode
+    ref: "1"

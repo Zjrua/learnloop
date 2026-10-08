@@ -1,0 +1,12 @@
+id: ka/lc0070
+title: 爬楼梯（斐波那契递推 + 滚动变量）
+kind: algorithm
+deps: [ka/dp-fundamentals]
+estimateMin: 20
+check:
+  type: code-problem
+  prompt: O(n) 时间 O(1) 空间求爬楼梯方案数
+  verify: python3 ~/Projects/interview-prep/leetcode/code/0070_climbing-stairs.py
+materials:
+  - type: leetcode
+    ref: "70"

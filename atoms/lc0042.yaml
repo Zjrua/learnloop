@@ -1,0 +1,12 @@
+id: ka/lc0042
+title: 接雨水（左右 max 预处理 / 单调栈）
+kind: algorithm
+deps: [ka/two-pointers]
+estimateMin: 40
+check:
+  type: code-problem
+  prompt: 分别用左右 max 预处理和单调栈求接雨水
+  verify: python3 ~/Projects/interview-prep/leetcode/code/0042_trapping_rain_water.py
+materials:
+  - type: leetcode
+    ref: "42"

@@ -1,0 +1,11 @@
+id: ka/two-pointers
+title: 双指针（对撞/快慢/滑动窗口）
+kind: concept
+deps: [ka/hash-table]
+tags: [array, pointer]
+check:
+  type: feynman
+  prompt: 讲清对撞指针（盛水）、快慢指针（环检测）、滑动窗口（无重复子串）三类双指针的适用条件和不变量
+materials:
+  - type: leetcode
+    ref: "11"

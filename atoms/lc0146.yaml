@@ -1,0 +1,12 @@
+id: ka/lc0146
+title: LRU 缓存（哈希 + 双向链表）
+kind: algorithm
+deps: [ka/hash-table, ka/linked-list]
+estimateMin: 40
+check:
+  type: code-problem
+  prompt: O(1) get/put 的 LRU 缓存
+  verify: python3 ~/Projects/interview-prep/leetcode/code/146_lru_cache.py
+materials:
+  - type: leetcode
+    ref: "146"

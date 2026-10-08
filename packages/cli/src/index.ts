@@ -1,0 +1,104 @@
+/** learnloop CLI — M1：status / next 两个只读命令。
+ *
+ * 用法：
+ *   learnloop status [--atoms <dir>] [--db <sqlite>]
+ *   learnloop next [--atoms <dir>] [--db <sqlite>] [--limit N]
+ */
+
+import { join } from "node:path";
+import { homedir } from "node:os";
+import { deriveStates, readyAtoms, unlocks } from "@learnloop/core";
+import type { MasteryState } from "@learnloop/core";
+import { loadAtoms } from "./loader.ts";
+
+const STATE_ICON: Record<MasteryState, string> = {
+  done: "✅",
+  learning: "🔥",
+  ready: "▶️",
+  locked: "🔒",
+};
+
+function defaultWorkspace(): { atomsDir: string; db: string } {
+  const root = join(homedir(), ".learnloop");
+  return { atomsDir: join(root, "atoms"), db: join(root, "learnloop.sqlite") };
+}
+
+function fail(msg: string): never {
+  console.error(`错误: ${msg}`);
+  process.exit(1);
+}
+
+async function main(): Promise<void> {
+  const [cmd, ...rest] = process.argv.slice(2);
+  if (cmd === undefined || cmd === "help" || cmd === "--help") {
+    console.log(`learnloop — 非线性学习闭环 Agent (M1)
+
+用法:
+  learnloop status              全部原子状态总览（依赖图推导）
+  learnloop next [--limit N]    推荐下一个可学原子
+  learnloop help
+
+选项:
+  --atoms <dir>   原子目录（默认 ~/.learnloop/atoms）
+  --db <sqlite>   durable 数据库（默认 ~/.learnloop/learnloop.sqlite）`);
+    return;
+  }
+
+  const ws = defaultWorkspace();
+  let atomsDir = ws.atomsDir;
+  for (let i = 0; i < rest.length; i++) {
+    if (rest[i] === "--atoms") atomsDir = rest[i + 1] ?? fail("--atoms 需要一个目录参数");
+  }
+
+  const loaded = await loadAtoms(atomsDir);
+  if (!loaded.ok) fail(loaded.errors.join("\n  "));
+  const { graph } = loaded;
+
+  // M1：mastery 证据暂从 durable db 读；db 不存在时全空（等价首次使用）
+  // TODO(M2): 接 Workspace.mastery()
+  const evidence = new Map<string, "done" | "learning">();
+  const states = deriveStates(graph, evidence);
+
+  if (cmd === "status") {
+    const counts = { done: 0, learning: 0, ready: 0, locked: 0 } as Record<MasteryState, number>;
+    for (const s of states.values()) counts[s] += 1;
+    console.log(`共 ${graph.atoms.size} 个原子 — ✅${counts.done} 🔥${counts.learning} ▶️${counts.ready} 🔒${counts.locked}\n`);
+    for (const id of graph.topoOrder) {
+      const a = graph.atoms.get(id);
+      const st = states.get(id);
+      if (!a || !st) continue;
+      const deps = a.deps.length > 0 ? `  ⟵ ${a.deps.map((d) => d.replace("ka/", "")).join(", ")}` : "";
+      const unlock = unlocks(graph, id);
+      const unlockNote = unlock.length > 0 && st !== "done" ? `  → 解锁 ${unlock.map((u) => u.replace("ka/", "")).join(",")}` : "";
+      console.log(`${STATE_ICON[st]} ${id.replace("ka/", "")}  ${a.title}${deps}${unlockNote}`);
+    }
+    return;
+  }
+
+  if (cmd === "next") {
+    let limit = 5;
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === "--limit") limit = Number(rest[i + 1] ?? 5);
+    }
+    const ready = readyAtoms(graph, states);
+    if (ready.length === 0) {
+      console.log("没有 ready 状态的原子——先完成 learning 中的，或补充原子库。");
+      return;
+    }
+    console.log(`可学（ready，拓扑序前 ${limit} 个）：\n`);
+    for (const a of ready.slice(0, limit)) {
+      console.log(`▶️ ${id(a)}  ${a.title}  [${a.kind}, ~${a.estimateMin}min]`);
+      console.log(`   检验: ${a.check.type} — ${a.check.prompt}`);
+      const ul = unlocks(graph, a.id);
+      if (ul.length > 0) console.log(`   学完解锁: ${ul.map((u) => u.replace("ka/", "")).join(", ")}`);
+      console.log();
+    }
+    return;
+  }
+
+  fail(`未知命令: ${cmd}（可用: status / next / help）`);
+}
+
+const id = (a: { id: string }): string => a.id.replace("ka/", "");
+
+main().catch((e) => fail((e as Error).message));
