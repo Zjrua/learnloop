@@ -65,10 +65,12 @@ async function main(): Promise<void> {
 
   // mastery 证据从 durable db 读；db 不存在 → 空证据（首次使用）
   const evidence = new Map<string, "done" | "learning">();
+  let masterySnapshot: Record<string, import("@learnloop/durable").AtomMastery> = {};
   if (existsSync(db)) {
     const { openNodeSqliteStorage } = await import("@earendil-works/pi-durable/storage/sqlite/node");
     const workspace = await Workspace.open(createSession(await openNodeSqliteStorage(db)), BACKGROUND_CONTEXT);
     const mastery = await workspace.mastery();
+    masterySnapshot = mastery as Record<string, import("@learnloop/durable").AtomMastery>;
     for (const [atomId, record] of Object.entries(mastery)) {
       evidence.set(atomId, record.state);
     }
@@ -109,6 +111,77 @@ async function main(): Promise<void> {
       const ul = unlocks(graph, a.id);
       if (ul.length > 0) console.log(`   学完解锁: ${ul.map((u) => u.replace("ka/", "")).join(", ")}`);
       console.log();
+    }
+    return;
+  }
+
+  if (cmd === "review") {
+    // learnloop review [--due] [--all]：遗忘曲线到期 / 全部复习计划
+    const showAll = rest.includes("--all");
+    const { isDue, scheduleOf } = await import("@learnloop/agent");
+    const dueList: string[] = [];
+    const upcomingList: string[] = [];
+    for (const [atomId, record] of Object.entries(masterySnapshot)) {
+      const atom = graph.atoms.get(atomId);
+      if (atom === undefined) continue;
+      const s = scheduleOf(record);
+      if (s === undefined) continue;
+      const line = `⏰ ${atomId.replace("ka/", "")}  ${atom.title} — 第${s.stage + 1}轮 间隔${s.intervalDays}天 ease ${s.ease}${s.dueInDays < 0 ? `，已过期 ${Math.abs(s.dueInDays)} 天` : `，${s.dueInDays} 天后到期`}`;
+      if (s.dueInDays <= 0) dueList.push(line);
+      else upcomingList.push(line);
+    }
+    if (showAll) {
+      console.log(`复习计划（${dueList.length} 到期 / ${upcomingList.length} 未到期）：\n`);
+      for (const l of dueList) console.log(l);
+      console.log();
+      for (const l of upcomingList) console.log(l);
+    } else {
+      if (dueList.length === 0) {
+        console.log("没有到期的复习。learnloop review --all 看全部计划。");
+        return;
+      }
+      console.log(`到期复习（${dueList.length} 个，learnloop check <slug> 复检）：\n`);
+      for (const l of dueList) console.log(l);
+    }
+    return;
+  }
+
+  if (cmd === "settle") {
+    // learnloop settle [slug]：把 done 原子沉淀为教材；无 slug = 全部 done
+    await loadEnvFile(join(process.cwd(), ".env"));
+    await loadEnvFile(join(process.cwd(), ".env.omlx"));
+    await loadEnvFile(join(process.cwd(), ".env.local"));
+    let llm;
+    try {
+      llm = loadLlmConfig();
+    } catch (e) {
+      fail(`settle 需要 LLM 配置: ${(e as Error).message}`);
+    }
+    const { openNodeSqliteStorage } = await import("@earendil-works/pi-durable/storage/sqlite/node");
+    if (!existsSync(db)) fail(`durable db 不存在: ${db}（先完成一次 check）`);
+    const workspace = await Workspace.open(
+      createSession(await openNodeSqliteStorage(db)),
+      BACKGROUND_CONTEXT,
+    );
+    const { settleAtom } = await import("@learnloop/agent");
+    const contentDir = join(atomsDir, "..", "content");
+    const slug = rest.find((r) => !r.startsWith("--") && r !== cmd);
+    const targets =
+      slug !== undefined
+        ? [graph.atoms.get(slug.startsWith("ka/") ? slug : `ka/${slug}`)].filter(
+            (a): a is NonNullable<typeof a> => a !== undefined,
+          )
+        : loaded.ok
+          ? [...graph.atoms.values()].filter((a) => masterySnapshot[a.id]?.state === "done")
+          : [];
+    if (targets.length === 0) fail("没有可沉淀的 done 原子（或指定的 slug 不存在）");
+    try {
+      for (const atom of targets) {
+        const r = await settleAtom(atom, workspace, llm, contentDir);
+        console.log(r.written ? `✍️  ${r.path}` : `⏭️  ${atom.id} 未 done，跳过`);
+      }
+    } finally {
+      await workspace.close();
     }
     return;
   }

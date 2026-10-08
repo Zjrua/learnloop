@@ -136,5 +136,15 @@ export async function runCheckFlow(
   const state = mastery[atom.id]?.state ?? "?";
   const ev = mastery[atom.id]?.evidence.length ?? 0;
   console.log(`→ 证据已记录（第 ${ev} 条），当前状态: ${state}${state === "done" ? " 🎉 已掌握" : "（连续 2 次同类型通过 → done）"}\n`);
+
+  // done → 自动沉淀教材章节（LLM 不可用时静默降级）
+  if (state === "done") {
+    const { settleAtom } = await import("./settle.ts");
+    const { join } = await import("node:path");
+    // 与 CLI settle 同一约定：atoms 目录同级 content/
+    const contentDir = join(cwd, "atoms", "..", "content");
+    const r = await settleAtom(atom, workspace, llm, contentDir).catch(() => ({ path: "", written: false }));
+    if (r.written) console.log(`→ 已沉淀教材: ${r.path}\n`);
+  }
   return outcome.passed;
 }
