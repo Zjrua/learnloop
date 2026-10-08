@@ -1,0 +1,16 @@
+{
+  "name": "@learnloop/cli",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "bin": {
+    "learnloop": "./src/index.ts"
+  },
+  "dependencies": {
+    "@learnloop/core": "*",
+    "@learnloop/durable": "*",
+    "@learnloop/agent": "*",
+    "yaml": "2.8.2"
+  }
+}
