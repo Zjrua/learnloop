@@ -9,6 +9,7 @@
   },
   "dependencies": {
     "@learnloop/core": "*",
-    "@learnloop/durable": "*"
+    "@learnloop/durable": "*",
+    "@earendil-works/pi-durable": "1.1.0"
   }
 }

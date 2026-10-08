@@ -3,3 +3,5 @@ dist/
 *.sqlite
 *.sqlite-*
 .DS_Store
+.env
+.env.omlx

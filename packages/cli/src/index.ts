@@ -12,8 +12,9 @@ import { deriveStates, readyAtoms, unlocks } from "@learnloop/core";
 import type { MasteryState } from "@learnloop/core";
 import { loadAtoms } from "./loader.ts";
 import { Workspace } from "@learnloop/durable";
-import { createSession, MemoryStorage } from "@earendil-works/pi-durable";
+import { createSession } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { loadEnvFile, loadLlmConfig, studyCommand, runCheckFlow } from "@learnloop/agent";
 
 const STATE_ICON: Record<MasteryState, string> = {
   done: "✅",
@@ -40,6 +41,8 @@ async function main(): Promise<void> {
 用法:
   learnloop status              全部原子状态总览（依赖图推导）
   learnloop next [--limit N]    推荐下一个可学原子
+  learnloop study <slug>        进入陪学对话（/check 检验 · /quit 退出）
+  learnloop check <slug>        直接执行该原子的检验
   learnloop help
 
 选项:
@@ -110,7 +113,53 @@ async function main(): Promise<void> {
     return;
   }
 
-  fail(`未知命令: ${cmd}（可用: status / next / help）`);
+  if (cmd === "study" || cmd === "check") {
+    // 参数: learnloop study <atom-slug>（ka/ 前缀可省）
+    const slug = rest.find((r) => !r.startsWith("--") && r !== cmd);
+    if (slug === undefined) fail(`用法: learnloop ${cmd} <atom-slug>（如 ${cmd} lc0053）`);
+    const atomId = slug.startsWith("ka/") ? slug : `ka/${slug}`;
+    const atom = graph.atoms.get(atomId);
+    if (atom === undefined) fail(`原子不存在: ${atomId}（learnloop status 查看全部）`);
+
+    // 环境与 LLM
+    await loadEnvFile(join(process.cwd(), ".env"));
+    await loadEnvFile(join(process.cwd(), ".env.omlx"));
+    await loadEnvFile(join(process.cwd(), ".env.local"));
+    let llm;
+    try {
+      llm = loadLlmConfig();
+    } catch (e) {
+      fail(`study/check 需要 LLM 配置: ${(e as Error).message}`);
+    }
+
+    // 打开可写 workspace
+    const { openNodeSqliteStorage } = await import("@earendil-works/pi-durable/storage/sqlite/node");
+    const { mkdir } = await import("node:fs/promises");
+    await mkdir(join(db, ".."), { recursive: true });
+    const workspace = await Workspace.open(
+      createSession(await openNodeSqliteStorage(db)),
+      BACKGROUND_CONTEXT,
+    );
+
+    try {
+      if (cmd === "study") {
+        await studyCommand(atom, workspace, llm, process.cwd());
+      } else {
+        const { Input } = await import("@learnloop/agent");
+        const input = new Input();
+        try {
+          await runCheckFlow(atom, workspace, llm, process.cwd(), input);
+        } finally {
+          input.close();
+        }
+      }
+    } finally {
+      await workspace.close();
+    }
+    return;
+  }
+
+  fail(`未知命令: ${cmd}（可用: status / next / study / check / help）`);
 }
 
 const id = (a: { id: string }): string => a.id.replace("ka/", "");
