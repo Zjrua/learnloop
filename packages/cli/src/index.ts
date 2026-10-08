@@ -7,9 +7,13 @@
 
 import { join } from "node:path";
 import { homedir } from "node:os";
+import { existsSync } from "node:fs";
 import { deriveStates, readyAtoms, unlocks } from "@learnloop/core";
 import type { MasteryState } from "@learnloop/core";
 import { loadAtoms } from "./loader.ts";
+import { Workspace } from "@learnloop/durable";
+import { createSession, MemoryStorage } from "@earendil-works/pi-durable";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 
 const STATE_ICON: Record<MasteryState, string> = {
   done: "✅",
@@ -46,17 +50,27 @@ async function main(): Promise<void> {
 
   const ws = defaultWorkspace();
   let atomsDir = ws.atomsDir;
+  let db = ws.db;
   for (let i = 0; i < rest.length; i++) {
     if (rest[i] === "--atoms") atomsDir = rest[i + 1] ?? fail("--atoms 需要一个目录参数");
+    if (rest[i] === "--db") db = rest[i + 1] ?? fail("--db 需要一个路径参数");
   }
 
   const loaded = await loadAtoms(atomsDir);
   if (!loaded.ok) fail(loaded.errors.join("\n  "));
   const { graph } = loaded;
 
-  // M1：mastery 证据暂从 durable db 读；db 不存在时全空（等价首次使用）
-  // TODO(M2): 接 Workspace.mastery()
+  // mastery 证据从 durable db 读；db 不存在 → 空证据（首次使用）
   const evidence = new Map<string, "done" | "learning">();
+  if (existsSync(db)) {
+    const { openNodeSqliteStorage } = await import("@earendil-works/pi-durable/storage/sqlite/node");
+    const workspace = await Workspace.open(createSession(await openNodeSqliteStorage(db)), BACKGROUND_CONTEXT);
+    const mastery = await workspace.mastery();
+    for (const [atomId, record] of Object.entries(mastery)) {
+      evidence.set(atomId, record.state);
+    }
+    await workspace.close();
+  }
   const states = deriveStates(graph, evidence);
 
   if (cmd === "status") {
