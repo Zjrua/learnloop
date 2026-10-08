@@ -1,0 +1,16 @@
+---
+id: ka/softmax-derivation
+title: Softmax 交叉熵梯度推导
+kind: derivation
+deps: [ka/dp-fundamentals]
+estimate_min: 30
+tags: [deep-learning, math]
+materials:
+  - type: d2l-section
+    ref: d2l 3.7 softmax回归
+check:
+  type: derivation
+  prompt: 从零推导 softmax 加交叉熵损失对 logit z_j 的梯度，说明结果为什么形式上如此简洁（与 sigmoid+BCE 的关系）
+note: >
+  推导目标：softmax 定义 p_j = e^{z_j} / Σ_k e^{z_k}；损失 L = -Σ y_i log p_i（y one-hot，真实类为 t）。
+  要求推出 dL/dz_j = p_j - y_j，并解释为什么交叉熵配 softmax 后梯度没有额外的 p(1-p) 因子（对比 MSE）。

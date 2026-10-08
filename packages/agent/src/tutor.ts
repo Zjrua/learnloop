@@ -66,9 +66,15 @@ ${reference}`,
     },
     { role: "user", content: `问题：${question}\n\n学生作答：\n${userAnswer}` },
   ];
-  // reasoning 模型的思考也占 token：512 会在思考阶段截断，永远出不了 JSON
-  const raw = await chat(config, messages, 3000);
-  return parseJudgeJson(raw);
+  // reasoning 模型的思考也占 token：截断在思考阶段就永远出不了 JSON
+  const raw = await chat(config, messages, 6000);
+  const parsed = parseJudgeJson(raw);
+  if (parsed.feedback.includes("无法解析")) {
+    // 思考过长截断 → 重试一次（reasoning 模型二次采样通常更短）
+    const retry = parseJudgeJson(await chat(config, messages, 6000));
+    return retry;
+  }
+  return parsed;
 }
 
 /** 从模型输出（可能含 reasoning 草稿、多个 JSON 片段）提取最后一个有效 judge JSON。 */

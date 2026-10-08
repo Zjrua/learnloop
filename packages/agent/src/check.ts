@@ -41,10 +41,11 @@ async function runCodeProblem(spec: CheckSpec, cwd: string): Promise<CheckOutcom
   });
 }
 
-/** quiz / feynman：有 judge 且有用户答案才可评。 */
+/** quiz / feynman / derivation：有 judge 且有用户答案才可评。
+ * derivation 与 feynman 同走 judge，但 rubric 前缀强调逐步骤推导完整性。 */
 async function runJudged(
   spec: CheckSpec,
-  kind: "quiz" | "feynman",
+  kind: "quiz" | "feynman" | "derivation",
   ctx: CheckContext,
 ): Promise<CheckOutcome> {
   if (ctx.answer === undefined) {
@@ -53,7 +54,10 @@ async function runJudged(
   if (ctx.judge === undefined) {
     return { passed: false, detail: "未配置 judge LLM，无法评分" };
   }
-  const reference = spec.answer ?? spec.prompt;
+  let reference = spec.answer ?? spec.prompt;
+  if (kind === "derivation") {
+    reference = `【推导类检验】要求逐步骤推导而非只给结论；关键中间步（如 ∂p_j/∂z_k 的 Jacobian 矩阵）缺失 = 不通过。\n${reference}`;
+  }
   const { passed, feedback } = await ctx.judge(spec.prompt, reference, ctx.answer);
   return { passed, detail: feedback.slice(0, 300) };
 }
@@ -64,8 +68,7 @@ export async function runCheck(atom: Atom, ctx: CheckContext): Promise<CheckOutc
       return runCodeProblem(atom.check, ctx.cwd);
     case "quiz":
     case "feynman":
-      return runJudged(atom.check, atom.check.type, ctx);
     case "derivation":
-      return { passed: false, detail: "derivation 检验 M3 实现" };
+      return runJudged(atom.check, atom.check.type, ctx);
   }
 }

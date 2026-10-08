@@ -148,8 +148,9 @@ async function main(): Promise<void> {
 
   if (cmd === "settle") {
     // learnloop settle [slug]：把 done 原子沉淀为教材；无 slug = 全部 done
-    await loadEnvFile(join(process.cwd(), ".env"));
+    // 本地 oMLX 优先（不覆盖已存在 key），.env 为远端 fallback
     await loadEnvFile(join(process.cwd(), ".env.omlx"));
+    await loadEnvFile(join(process.cwd(), ".env"));
     await loadEnvFile(join(process.cwd(), ".env.local"));
     let llm;
     try {
@@ -195,8 +196,9 @@ async function main(): Promise<void> {
     if (atom === undefined) fail(`原子不存在: ${atomId}（learnloop status 查看全部）`);
 
     // 环境与 LLM
-    await loadEnvFile(join(process.cwd(), ".env"));
+    // 本地 oMLX 优先（不覆盖已存在 key），.env 为远端 fallback
     await loadEnvFile(join(process.cwd(), ".env.omlx"));
+    await loadEnvFile(join(process.cwd(), ".env"));
     await loadEnvFile(join(process.cwd(), ".env.local"));
     let llm;
     try {
