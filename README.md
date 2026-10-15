@@ -22,17 +22,32 @@ diagnose → recommend → guide → verify → settle → (回到 diagnose)
 ```bash
 npm install --ignore-scripts
 npm run check     # 类型检查
-npx vitest run    # 测试（33 个）
+npx vitest run    # 测试（42 个）
 node --experimental-strip-types packages/cli/src/index.ts status --atoms ./atoms
-node --experimental-strip-types packages/cli/src/index.ts next --atoms ./atoms
+node --experimental-strip-types packages/cli/src/index.ts plan --atoms ./atoms   # 今日计划
+node --experimental-strip-types packages/cli/src/index.ts next --atoms ./atoms --line ml
 node --experimental-strip-types packages/cli/src/index.ts study <slug>   # 陪学 → /check
 node --experimental-strip-types packages/cli/src/index.ts review         # 到期复习
 node --experimental-strip-types packages/cli/src/index.ts settle         # done 原子沉淀教材
+node --experimental-strip-types packages/cli/src/index.ts import-done    # 按 imports.yaml 导入历史进度
 ```
 
 LLM 配置（study/check/settle 需要）：`.env.omlx`（优先）→ `.env` → `.env.local`，
 键为 `LEARNLOOP_BASE_URL` / `LEARNLOOP_API_KEY` / `LEARNLOOP_MODEL`。
 code-problem 的 verify 相对路径以 atoms 目录所在仓的根解析（`../Interview_prep/...` 指向兄弟仓）。
+
+## 与 Interview_prep 的结合（M5）
+
+- **原子库即学习线**：`atoms/` 的 77 个原子覆盖五线——ml（D2L 主路径 28）/ agent（9）/
+  eval（8）/ llm-arch（8，线 tag 为 arch）/ quant（6）+ leetcode（lc 线 10 题 + 7 前置概念）。
+  生成脚本是策展层：`scripts/gen-atoms.ts`（标题/deps/check prompt 逐条审定，幂等重跑）。
+- **节奏规则**编码在 `plan` 命令：每天最多 2 线、延续活跃线（同线连续推进）、补线优先级
+  ml > agent > eval > arch（ml 铺够之前 arch 只小步跟进）；plan 末尾输出可粘贴进
+  `Interview_prep/docs/progress.md` 四线记录表的一行。
+- **历史进度**：`imports.yaml`（日期全部可考据）→ `import-done` 写成 done 证据，
+  遗忘曲线从真实完成日起算；quant/arch/agent 旧章的到期复习会在 review 里集中出现，属预期。
+- **掌握状态**在 `~/.learnloop/learnloop.sqlite`（rewindable 证据链）；
+  done 后 settle 自动把原子沉淀成 `content/` 下的复习章节。
 
 ## 原子格式（atoms/*.yaml）
 
@@ -61,7 +76,8 @@ check:
 - **M2 ✅** study/check 对话命令 + code-problem/quiz 检验闭环
 - **M3 ✅** 遗忘曲线调度 + feynman judge + 产出沉淀
 - **M4 ✅** eval 回归体系（judge accuracy 0.90 / κ 0.78）+ derivation check 类型；可选 Web 壳未做
-- **M5** 真实接入四线学习内容（Interview_prep notebook 级原子 + 历史导入 + 节奏感知调度）
+- **M5 ✅** 真实接入四线学习内容：77 原子（含 Interview_prep 五线 notebook 级 59 个）、
+  import-done 历史导入（17 项可考据）、plan 节奏感知调度、verify 兄弟仓相对路径
 
 ## 技术底座
 
