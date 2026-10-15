@@ -1,9 +1,10 @@
-/** learnloop CLI — status / next / study / check / review / settle。
+/** learnloop CLI — status / next / study / check / review / settle / import-done。
  *
  * 用法：
  *   learnloop status [--atoms <dir>] [--db <sqlite>]
  *   learnloop next [--atoms <dir>] [--db <sqlite>] [--limit N]
  *   learnloop study <slug> · check <slug> · review [--all] · settle [slug]
+ *   learnloop import-done [--manifest <file>]
  */
 
 import { join } from "node:path";
@@ -46,6 +47,7 @@ async function main(): Promise<void> {
   learnloop check <slug>        直接执行该原子的检验
   learnloop review [--all]      遗忘曲线到期复习列表
   learnloop settle [slug]       把 done 原子沉淀为教材（无 slug = 全部）
+  learnloop import-done         按 imports.yaml 把历史进度导入为 done 证据
   learnloop help
 
 选项:
@@ -194,6 +196,62 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === "import-done") {
+    // learnloop import-done [--manifest <file>]：历史进度批量导入为 done 证据
+    let manifestPath = "imports.yaml";
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === "--manifest") manifestPath = rest[i + 1] ?? fail("--manifest 需要一个文件参数");
+    }
+    const { readFile, mkdir } = await import("node:fs/promises");
+    const { parse } = await import("yaml");
+    let rows: { slug?: unknown; at?: unknown; note?: unknown }[] = [];
+    try {
+      const parsed = parse(await readFile(manifestPath, "utf8"));
+      if (!Array.isArray(parsed)) fail(`manifest 必须是列表: ${manifestPath}`);
+      rows = parsed;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+      fail(`manifest 不存在: ${manifestPath}`);
+    }
+    const { openNodeSqliteStorage } = await import("@earendil-works/pi-durable/storage/sqlite/node");
+    await mkdir(join(db, ".."), { recursive: true });
+    const workspace = await Workspace.open(
+      createSession(await openNodeSqliteStorage(db)),
+      BACKGROUND_CONTEXT,
+    );
+    try {
+      const mastery = await workspace.mastery();
+      const seen = new Set<string>();
+      let imported = 0;
+      let skipped = 0;
+      for (const row of rows) {
+        const slug = row.slug;
+        const at = row.at;
+        if (typeof slug !== "string" || typeof at !== "string") {
+          fail(`manifest 行缺少 slug/at 字段: ${JSON.stringify(row)}`);
+        }
+        const atomId = slug.startsWith("ka/") ? slug : `ka/${slug}`;
+        const atom = graph.atoms.get(atomId);
+        if (atom === undefined) fail(`原子不存在: ${atomId}（learnloop status 查看全部）`);
+        if (mastery[atomId]?.evidence.length || seen.has(atomId)) {
+          console.log(`⏭️  ${slug} 已有证据，跳过`);
+          skipped += 1;
+          continue;
+        }
+        seen.add(atomId);
+        const note = typeof row.note === "string" ? row.note : "imported";
+        await workspace.recordEvidence(atom.id, atom.check.type, true, note, at);
+        await workspace.setState(atom.id, "done");
+        console.log(`📥 ${slug} ← ${at}（${note}）`);
+        imported += 1;
+      }
+      console.log(`\n导入 ${imported} 个，跳过 ${skipped} 个 — learnloop review 看复习计划`);
+    } finally {
+      await workspace.close();
+    }
+    return;
+  }
+
   if (cmd === "study" || cmd === "check") {
     // 参数: learnloop study <atom-slug>（ka/ 前缀可省）
     const slug = rest.find((r) => !r.startsWith("--") && r !== cmd);
@@ -241,7 +299,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  fail(`未知命令: ${cmd}（可用: status / next / study / check / review / settle / help）`);
+  fail(`未知命令: ${cmd}（可用: status / next / study / check / review / settle / import-done / help）`);
 }
 
 const id = (a: { id: string }): string => a.id.replace("ka/", "");

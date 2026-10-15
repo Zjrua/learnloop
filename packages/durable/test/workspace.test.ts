@@ -75,6 +75,18 @@ describe("Workspace", () => {
     await w.close();
   });
 
+  it("recordEvidence 指定历史日期 at：证据与 lastPassedAt 用传入日期", async () => {
+    const w = await openWorkspace();
+    await w.recordEvidence("ka/a", "feynman", true, "imported from progress.md", "2026-09-22");
+    await w.setState("ka/a", "done");
+    const m = await w.mastery();
+    expect(m["ka/a"]?.state).toBe("done");
+    expect(m["ka/a"]?.lastPassedAt).toBe("2026-09-22");
+    expect(m["ka/a"]?.evidence[0]?.at).toBe("2026-09-22");
+    expect(m["ka/a"]?.evidence[0]?.note).toContain("imported");
+    await w.close();
+  });
+
   it("newConversation + appendEntry", async () => {
     const w = await openWorkspace();
     const conv = await w.newConversation();

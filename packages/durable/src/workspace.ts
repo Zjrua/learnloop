@@ -80,14 +80,16 @@ export class Workspace {
     return (await this.session.snapshotAsOf(MasteryDoc, this.rootConversationId, entryId, this.#ctx)) ?? {};
   }
 
-  /** 记录一条 check 证据并更新状态。passed→按规则推进 state。 */
+  /** 记录一条 check 证据并更新状态。passed→按规则推进 state。
+   * at：证据日期（YYYY-MM-DD），默认今天；历史导入时传实际完成日。 */
   async recordEvidence(
     atomId: string,
     check: CheckType,
     passed: boolean,
     note?: string,
+    at?: string,
   ): Promise<void> {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = at ?? new Date().toISOString().slice(0, 10);
     await this.session.commit(async (tx) => {
       const m = await tx.doc(MasteryDoc, this.rootConversationId);
       const prev = m[atomId];

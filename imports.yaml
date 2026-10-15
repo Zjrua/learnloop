@@ -1,0 +1,64 @@
+# 历史进度导入清单 — learnloop import-done --manifest imports.yaml
+#
+# at = 实际完成/研读日期，来源全部可考据：
+#   - Interview_prep docs/progress.md 及其 git 历史（见各行注记）
+#   - 幂等：已有证据的原子自动跳过，可安全重跑
+# 注意：quant 六章同日收官、llm-arch 八篇一读同日完成——如实导入（不虚构错峰），
+# 因此 review 首轮会集中出现这批到期项，属预期。
+
+# ---- agent 线：00-02 印象式学过（当前从 03_mcp 继续） ----
+- slug: agent-01-function-calling
+  at: "2026-09-20"
+  note: "口头自测通过（progress.md 测验日志）"
+- slug: agent-02-react
+  at: "2026-09-22"
+  note: "印象式学过，无测验记录"
+- slug: agent-00-protocols
+  at: "2026-10-01"
+  note: "学习检查点完成（progress.md 2026-10-01）"
+
+# ---- llm-arch 线：机制篇 00-07 一读完成（2026-10-11 重置时记载已读完待重学） ----
+- slug: arch-00-map
+  at: "2026-10-11"
+  note: "一读完成，待重学"
+- slug: arch-01-mla
+  at: "2026-10-11"
+  note: "一读完成，待重学"
+- slug: arch-02-moe
+  at: "2026-10-11"
+  note: "一读完成，待重学"
+- slug: arch-03-linear-gdn
+  at: "2026-10-11"
+  note: "一读完成，待重学"
+- slug: arch-04-gated-attention
+  at: "2026-10-11"
+  note: "一读完成，待重学"
+- slug: arch-05-sparse
+  at: "2026-10-11"
+  note: "一读完成，待重学"
+- slug: arch-06-position
+  at: "2026-10-11"
+  note: "一读完成，待重学"
+- slug: arch-07-recipe
+  at: "2026-10-11"
+  note: "一读完成，待重学"
+
+# ---- quant 线：六章全部收官（progress.md 记载 2026-09-22） ----
+- slug: quant-01-market-data
+  at: "2026-09-22"
+  note: "六章收官（progress.md）"
+- slug: quant-02-factors
+  at: "2026-09-22"
+  note: "六章收官（progress.md）"
+- slug: quant-03-backtest
+  at: "2026-09-22"
+  note: "六章收官（progress.md）"
+- slug: quant-04-methodology
+  at: "2026-09-22"
+  note: "六章收官（progress.md）"
+- slug: quant-05-portfolio
+  at: "2026-09-22"
+  note: "六章收官（progress.md）"
+- slug: quant-06-ml-quant
+  at: "2026-09-22"
+  note: "六章收官（progress.md）"
