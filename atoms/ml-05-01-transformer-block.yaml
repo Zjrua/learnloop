@@ -1,0 +1,17 @@
+id: ka/ml-05-01-transformer-block
+title: Transformer 块（注意力+FFN+残差）
+kind: concept
+deps:
+  - ka/ml-04-02-multi-head-attention
+  - ka/ml-03-03-activation-norm
+estimate_min: 120
+tags:
+  - ml
+  - transformer
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/ml/05_transformer/01_transformer_block.ipynb
+check:
+  type: feynman
+  prompt: 合卷画出 Transformer block 全图并标注每个张量 shape（含 batch 维）：MHA → 残差 → LN → FFN → 残差 → LN；讲清 residual
+    stream 视角与 Pre-LN/Post-LN 的训练稳定性差异。

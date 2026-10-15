@@ -1,0 +1,15 @@
+id: ka/quant-05-portfolio
+title: 组合优化
+kind: concept
+deps:
+  - ka/quant-02-factors
+estimate_min: 120
+tags:
+  - quant
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/quant/05_portfolio/05_portfolio_opt.ipynb
+check:
+  type: feynman
+  prompt: 讲清估计期双频口径（月频 μ/日频 Σ 的 Epps 折中）、「优化器=噪声放大器」的自助实验逻辑、long-only/单票上限的约束阶梯、ERC 与 Black-Litterman
+    各自的角色。

@@ -1,0 +1,16 @@
+id: ka/ml-02-02-logistic-softmax
+title: softmax 回归与交叉熵
+kind: concept
+deps:
+  - ka/ml-02-01-linear-regression
+estimate_min: 120
+tags:
+  - ml
+  - fundamentals
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/ml/02_ml_basics/02_logistic_softmax.ipynb
+check:
+  type: feynman
+  prompt: 讲清从 sigmoid 二分类到 softmax 多分类的推广、为什么用交叉熵而不是 MSE（数值稳定性与梯度形式两个角度）、训练时 label 怎么组织；口述 one-hot
+    下损失对 logit 的梯度形状（完整推导见 softmax-derivation 原子）。

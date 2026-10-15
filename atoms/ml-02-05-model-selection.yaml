@@ -1,0 +1,16 @@
+id: ka/ml-02-05-model-selection
+title: 模型选择（欠/过拟合与验证）
+kind: concept
+deps:
+  - ka/ml-02-03-optimizers
+  - ka/ml-02-04-regularization
+estimate_min: 60
+tags:
+  - ml
+  - fundamentals
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/ml/02_ml_basics/05_model_selection.ipynb
+check:
+  type: feynman
+  prompt: 讲清欠拟合/过拟合的诊断信号（训练/验证误差形态）、K 折交叉验证的适用条件、早停与正则强度的选择逻辑；数据增强为什么算正则化。

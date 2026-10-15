@@ -1,0 +1,18 @@
+id: ka/ml-06-02-ppo
+title: PPO（RLHF 的策略梯度）
+kind: derivation
+deps:
+  - ka/ml-03-04-training-flow
+  - ka/ml-05-01-transformer-block
+estimate_min: 120
+tags:
+  - ml
+  - posttraining
+  - rl
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/ml/06_posttraining/02_ppo.ipynb
+check:
+  type: derivation
+  prompt: 从策略梯度定理推出 PPO 的 clipped surrogate objective（含重要性采样比与 KL 惩罚的来历），讲清 RLHF 里
+    policy/value/reward/reference 四个模型各自的作用。

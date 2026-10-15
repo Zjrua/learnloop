@@ -1,0 +1,15 @@
+id: ka/ml-03-06-rnn-basics
+title: 循环神经网络基础
+kind: concept
+deps:
+  - ka/ml-03-01-mlp
+estimate_min: 90
+tags:
+  - ml
+  - sequence
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/ml/03_nn_basics/06_rnn_basics.ipynb
+check:
+  type: feynman
+  prompt: 讲清 RNN 按时间步展开与隐藏状态传递、BPTT 为什么梯度会消失/爆炸（Jacobian 连乘）、LSTM 门控如何缓解；为什么 RNN 难以并行——这如何引出 attention。

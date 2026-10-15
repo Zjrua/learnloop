@@ -1,0 +1,15 @@
+id: ka/ml-03-05-cnn-basics
+title: 卷积神经网络基础
+kind: concept
+deps:
+  - ka/ml-03-03-activation-norm
+estimate_min: 90
+tags:
+  - ml
+  - cnn
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/ml/03_nn_basics/05_cnn_basics.ipynb
+check:
+  type: feynman
+  prompt: 讲清卷积的局部连接与权值共享为什么适合图像、输出尺寸公式 (H+2p-k)/s+1 的推导、channel 的语义、1×1 卷积的用途；pooling 与 stride 下采样的取舍。

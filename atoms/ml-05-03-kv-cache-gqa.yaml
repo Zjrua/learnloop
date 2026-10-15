@@ -1,0 +1,16 @@
+id: ka/ml-05-03-kv-cache-gqa
+title: KV Cache 与 GQA/MQA
+kind: concept
+deps:
+  - ka/ml-05-01-transformer-block
+estimate_min: 60
+tags:
+  - ml
+  - transformer
+  - inference
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/ml/05_transformer/03_kv_cache_gqa.ipynb
+check:
+  type: feynman
+  prompt: 讲清自回归解码为什么 K/V 能缓存而 Q 不能、KV cache 的显存增长公式与 MHA/MQA/GQA 的头数折减、为什么 GQA 是质量与显存的甜点位。

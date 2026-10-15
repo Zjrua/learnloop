@@ -1,0 +1,16 @@
+id: ka/ml-03-03-activation-norm
+title: 激活函数与归一化
+kind: concept
+deps:
+  - ka/ml-03-01-mlp
+estimate_min: 90
+tags:
+  - ml
+  - dl
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/ml/03_nn_basics/03_activation_norm.ipynb
+check:
+  type: feynman
+  prompt: 讲清 sigmoid/tanh/ReLU/GELU 的饱和区与梯度行为、BN 的训练/推理统计量差异（running stats 为什么必须有）、LN 为什么适合
+    Transformer（与 batch 无关）；BN 放激活前还是后的常见选择。

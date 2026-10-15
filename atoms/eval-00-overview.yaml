@@ -1,0 +1,12 @@
+id: ka/eval-00-overview
+title: Agent 评测总览
+kind: concept
+estimate_min: 60
+tags:
+  - eval
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/eval/00_overview.ipynb
+check:
+  type: feynman
+  prompt: 讲清评测的判分范式轴（精确匹配/程序判分/模型判分/人工）各自的适用与失效域、benchmark 的构成要件（任务集+判分器+报告协议）、为什么「平均分」会撒谎。

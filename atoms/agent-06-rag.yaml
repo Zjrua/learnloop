@@ -1,0 +1,14 @@
+id: ka/agent-06-rag
+title: RAG（检索增强生成）
+kind: concept
+deps:
+  - ka/agent-01-function-calling
+estimate_min: 90
+tags:
+  - agent
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/agent/06_rag.ipynb
+check:
+  type: feynman
+  prompt: 讲清 chunk 策略/embedding/向量检索/rerank 的流水线、为什么 RAG 比微调更适合知识密集任务、混合检索与三类失效模式（检索空/噪声/过载）的应对。

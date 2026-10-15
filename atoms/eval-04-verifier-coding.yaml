@@ -1,0 +1,14 @@
+id: ka/eval-04-verifier-coding
+title: 程序判分（代码验证器）
+kind: concept
+deps:
+  - ka/eval-00-overview
+estimate_min: 90
+tags:
+  - eval
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/eval/04_verifier_coding.ipynb
+check:
+  type: feynman
+  prompt: 讲清代码任务的判分谱系（单测通过/属性检查/对拍参考实现）、测试套件泄漏进训练集的污染问题、pass@k 的含义与无偏估计。

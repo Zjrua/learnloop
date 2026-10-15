@@ -1,0 +1,16 @@
+id: ka/ml-01-02-autograd
+title: autograd 计算图
+kind: concept
+deps:
+  - ka/ml-01-01-tensor-ops
+  - ka/ml-00-02-calculus
+estimate_min: 90
+tags:
+  - ml
+  - pytorch
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/ml/01_pytorch_basics/02_autograd.ipynb
+check:
+  type: feynman
+  prompt: 讲清前向构建计算图、反向沿图求导的机制：叶子节点/requires_grad/detach 各自的作用、为什么 backward() 之后图会被释放；标量对非标量张量的梯度怎么求。

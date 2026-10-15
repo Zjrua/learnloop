@@ -1,0 +1,14 @@
+id: ka/agent-08-evaluation
+title: Agent 评测
+kind: concept
+deps:
+  - ka/agent-02-react
+estimate_min: 90
+tags:
+  - agent
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/agent/08_evaluation.ipynb
+check:
+  type: feynman
+  prompt: 讲清 agent 评测与单轮 LLM 评测的差异（轨迹 vs 终态）、常用维度（任务完成率/工具调用正确性/成本延迟）、LLM-as-judge 在 agent 场景的坑。

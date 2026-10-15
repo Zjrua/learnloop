@@ -1,0 +1,16 @@
+id: ka/agent-07-capstone
+title: Agent 综合项目
+kind: project-skill
+deps:
+  - ka/agent-03-mcp
+  - ka/agent-04-memory
+  - ka/agent-05-planning
+estimate_min: 120
+tags:
+  - agent
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/agent/07_capstone.ipynb
+check:
+  type: feynman
+  prompt: 复盘项目：讲清架构选型（哪些模块用了 MCP/记忆/规划）、一次端到端请求经过的所有组件、最难的三个工程决策与当时的备选方案。

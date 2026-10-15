@@ -1,0 +1,17 @@
+id: ka/arch-03-linear-gdn
+title: 线性注意力与门控 DeltaNet
+kind: concept
+deps:
+  - ka/ml-04-01-scaled-dot-product
+  - ka/ml-03-06-rnn-basics
+estimate_min: 120
+tags:
+  - arch
+  - attention
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/llm-arch/03_linear_gdn.ipynb
+check:
+  type: feynman
+  prompt: 讲清线性注意力把 softmax(QKᵀ)V 改写为 φ(Q)(φ(K)ᵀV) 的复杂度收益与表达力代价、Gated DeltaNet 的状态空间视角、什么任务上线性注意力还追不上
+    softmax 注意力。

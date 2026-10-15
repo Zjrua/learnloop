@@ -1,0 +1,15 @@
+id: ka/ml-02-01-linear-regression
+title: 线性回归（解析解/SGD/极大似然）
+kind: derivation
+deps:
+  - ka/ml-01-02-autograd
+estimate_min: 120
+tags:
+  - ml
+  - fundamentals
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/ml/02_ml_basics/01_linear_regression.ipynb
+check:
+  type: derivation
+  prompt: 推出线性回归的解析解 w*=(XᵀX)⁻¹Xᵀy（含 XᵀX 可逆条件的讨论），并从高斯噪声假设经极大似然推出 MSE 损失；说明解析解与 SGD 各自的适用场景。

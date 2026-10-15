@@ -1,0 +1,15 @@
+id: ka/agent-01-function-calling
+title: 函数调用（tool_calls 协议）
+kind: concept
+deps:
+  - ka/agent-00-protocols
+estimate_min: 90
+tags:
+  - agent
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/agent/01_function_calling.ipynb
+check:
+  type: feynman
+  prompt: 讲清一次工具调用的完整往返（模型返回 tool_calls → 本地执行 → tool 角色按 tool_call_id 回填 → 模型续写）、content 与 tool_calls
+    的互斥关系、并行多工具调用的配对回填。

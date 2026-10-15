@@ -1,7 +1,7 @@
 id: ka/dp-fundamentals
 title: 动态规划基础（状态/转移/初始化）
 kind: concept
-tags: [dp]
+tags: [lc, dp]
 check:
   type: feynman
   prompt: 用爬楼梯讲清 DP 三要素：状态定义、转移方程、边界初始化，并说明与记忆化搜索的关系

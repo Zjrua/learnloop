@@ -1,0 +1,16 @@
+id: ka/quant-06-ml-quant
+title: ML 量化（GBDT 排序）
+kind: concept
+deps:
+  - ka/quant-02-factors
+  - ka/quant-03-backtest
+estimate_min: 120
+tags:
+  - quant
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/quant/06_ml_quant/06_ml_ranking.ipynb
+check:
+  type: feynman
+  prompt: 讲清截面 z-score 标签的特征矩阵构造、随机 5 折 vs walk-forward+禁运的泄漏定量（IC 虚增约 1.5 倍）、置换标签零假设对照的作用、Newey-West
+    修正的用途。

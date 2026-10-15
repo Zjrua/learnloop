@@ -1,0 +1,12 @@
+id: ka/quant-01-market-data
+title: 市场数据（价格/复权/收益）
+kind: concept
+estimate_min: 90
+tags:
+  - quant
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/quant/01_market_data/01_price_and_returns.ipynb
+check:
+  type: feynman
+  prompt: 讲清不复权/后复权价格在除息日的差异（用本仓实测例子：-5.74% vs +0.98%）、对数收益 vs 简单收益、波动率的年化口径。

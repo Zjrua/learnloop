@@ -1,7 +1,7 @@
 id: ka/linked-list
 title: 链表操作（指针翻转与哨兵）
 kind: concept
-tags: [linked-list]
+tags: [lc, linked-list]
 check:
   type: feynman
   prompt: 讲清单链表反转的递归/迭代写法、dummy 哨兵的适用场景、fast/slow 找中点

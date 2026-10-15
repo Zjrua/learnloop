@@ -3,6 +3,7 @@ title: 三数之和（排序 + 双指针两层去重）
 kind: algorithm
 deps: [ka/two-pointers, ka/sort-partition]
 estimateMin: 30
+tags: [lc]
 check:
   type: code-problem
   prompt: 排序+双指针求三数之和，说明两层去重条件

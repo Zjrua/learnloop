@@ -1,0 +1,15 @@
+id: ka/eval-07-continuous-index
+title: 连续基准与综合指数
+kind: concept
+deps:
+  - ka/eval-05-subjective-judge
+  - ka/eval-06-interactive-science
+estimate_min: 90
+tags:
+  - eval
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/eval/07_continuous_index.ipynb
+check:
+  type: feynman
+  prompt: 讲清连续基准的防过拟合手段（滚动数据/私有 held-out）与综合指数的加权陷阱、指数跨版本的可比性问题、排行榜偏差如何扭曲研究目标。

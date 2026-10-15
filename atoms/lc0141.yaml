@@ -3,6 +3,7 @@ title: 环形链表（Floyd 快慢指针）
 kind: algorithm
 deps: [ka/linked-list]
 estimateMin: 20
+tags: [lc]
 check:
   type: code-problem
   prompt: Floyd 判圈并证明快慢指针必相遇

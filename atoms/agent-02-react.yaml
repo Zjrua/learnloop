@@ -1,0 +1,15 @@
+id: ka/agent-02-react
+title: ReAct 循环（推理+行动交织）
+kind: concept
+deps:
+  - ka/agent-01-function-calling
+estimate_min: 90
+tags:
+  - agent
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/agent/02_react.ipynb
+check:
+  type: feynman
+  prompt: 讲清 ReAct 的 Thought/Action/Observation 循环为什么优于纯 CoT（行动可验证、观察外置记忆）、循环的终止条件设计、与 while-loop
+    agent 骨架的等价性。

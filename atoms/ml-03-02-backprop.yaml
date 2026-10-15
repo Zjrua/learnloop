@@ -1,0 +1,17 @@
+id: ka/ml-03-02-backprop
+title: 反向传播（计算图上的链式法则）
+kind: derivation
+deps:
+  - ka/ml-03-01-mlp
+  - ka/ml-01-02-autograd
+estimate_min: 120
+tags:
+  - ml
+  - dl
+  - math
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/ml/03_nn_basics/02_backprop.ipynb
+check:
+  type: derivation
+  prompt: 对一个两层 MLP 逐层写出前向与反向的矩阵维度流（说明 dL/dW₁ 的形状怎么来的），推出 batch 维度下梯度是各样本梯度的平均；解释梯度流经激活函数时的衰减/爆炸条件。

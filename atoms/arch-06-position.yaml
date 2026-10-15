@@ -1,0 +1,14 @@
+id: ka/arch-06-position
+title: 位置编码演进
+kind: concept
+deps:
+  - ka/ml-05-02-positional-encoding
+estimate_min: 90
+tags:
+  - arch
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/llm-arch/06_position.ipynb
+check:
+  type: feynman
+  prompt: 梳理绝对正弦 → 可学习 → RoPE → 上下文扩展（YaRN/NTK 缩放/长程继续训练）的演进逻辑，每一步解决上一代的什么问题；NoPE 论点的现状。

@@ -3,6 +3,7 @@ title: LRU 缓存（哈希 + 双向链表）
 kind: algorithm
 deps: [ka/hash-table, ka/linked-list]
 estimateMin: 40
+tags: [lc]
 check:
   type: code-problem
   prompt: O(1) get/put 的 LRU 缓存

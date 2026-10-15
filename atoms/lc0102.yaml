@@ -3,6 +3,7 @@ title: 二叉树层序遍历（BFS + 分层快照）
 kind: algorithm
 deps: [ka/queue-bfs]
 estimateMin: 25
+tags: [lc]
 check:
   type: code-problem
   prompt: BFS 分层输出，说明 size=len(q) 快照分层的原理

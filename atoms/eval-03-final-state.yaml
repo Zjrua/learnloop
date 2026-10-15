@@ -1,0 +1,14 @@
+id: ka/eval-03-final-state
+title: 终态判定
+kind: concept
+deps:
+  - ka/eval-01-reporting-metrics
+estimate_min: 90
+tags:
+  - eval
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/eval/03_final_state.ipynb
+check:
+  type: feynman
+  prompt: 讲清终态判定对环境快照的依赖（文件系统/数据库/进程状态）、非确定输出的容忍窗口、超时与部分完成的计分策略。

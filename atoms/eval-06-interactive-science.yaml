@@ -1,0 +1,14 @@
+id: ka/eval-06-interactive-science
+title: 交互式评测与科学工作流
+kind: concept
+deps:
+  - ka/eval-02-exact-match
+estimate_min: 90
+tags:
+  - eval
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/eval/06_interactive_science.ipynb
+check:
+  type: feynman
+  prompt: 讲清静态数据集评测与交互式轨迹评测的差异、假设-实验-结论循环怎么落地成评测协议、消融与对照设计（随机种子/顺序效应）。

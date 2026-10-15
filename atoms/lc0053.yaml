@@ -3,6 +3,7 @@ title: 最大子数组和（Kadane DP）
 kind: algorithm
 deps: [ka/dp-fundamentals]
 estimateMin: 30
+tags: [lc]
 check:
   type: code-problem
   prompt: O(n) 时间求最大子数组和，说明与分治解法的关系

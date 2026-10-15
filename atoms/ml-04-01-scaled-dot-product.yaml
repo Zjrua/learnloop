@@ -1,0 +1,16 @@
+id: ka/ml-04-01-scaled-dot-product
+title: 缩放点积注意力
+kind: derivation
+deps:
+  - ka/ml-03-06-rnn-basics
+estimate_min: 90
+tags:
+  - ml
+  - attention
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/ml/04_attention/01_scaled_dot_product.ipynb
+check:
+  type: derivation
+  prompt: 推导注意力 score=QKᵀ/√d 中 √d 的方差论证（q,k 分量 iid 均值 0 方差 1 时 score 方差为 d），并说明大 logit 如何令 softmax
+    梯度饱和、缩放如何缓解；从 seq2seq 的对齐需求讲注意力的动机。

@@ -1,0 +1,17 @@
+id: ka/ml-04-03-flash-attention
+title: FlashAttention（IO 感知的注意力）
+kind: concept
+deps:
+  - ka/ml-04-02-multi-head-attention
+estimate_min: 90
+tags:
+  - ml
+  - attention
+  - systems
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/ml/04_attention/03_flash_attention.ipynb
+check:
+  type: feynman
+  prompt: 讲清注意力的显存瓶颈（N² 中间矩阵）、FlashAttention 的 tiling + online softmax 思想为什么能减少 HBM
+    读写而不改数学结果、compute-bound vs memory-bound 的判别。

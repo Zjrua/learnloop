@@ -1,0 +1,15 @@
+id: ka/arch-05-sparse
+title: 稀疏注意力
+kind: concept
+deps:
+  - ka/ml-04-02-multi-head-attention
+estimate_min: 90
+tags:
+  - arch
+  - attention
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/llm-arch/05_sparse.ipynb
+check:
+  type: feynman
+  prompt: 讲清稀疏注意力的模式分类（局部窗口/全局 token/块状/流式）、NSA 类设计的显存与长序列收益、为什么稀疏化与 FlashAttention 是正交的两件事。

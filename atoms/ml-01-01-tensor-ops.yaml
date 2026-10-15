@@ -1,0 +1,15 @@
+id: ka/ml-01-01-tensor-ops
+title: PyTorch 张量操作
+kind: concept
+deps:
+  - ka/ml-00-01-linear-algebra
+estimate_min: 60
+tags:
+  - ml
+  - pytorch
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/ml/01_pytorch_basics/01_tensor_ops.ipynb
+check:
+  type: feynman
+  prompt: 讲清 shape/view/reshape 的语义与坑（view 的连续性要求）、broadcasting 规则、按轴操作（dim 参数）；现场手写 2-3 个易错示例。

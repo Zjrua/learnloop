@@ -1,0 +1,13 @@
+id: ka/arch-00-map
+title: 现代 LLM 架构总览地图
+kind: concept
+estimate_min: 60
+tags:
+  - arch
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/llm-arch/00_map.ipynb
+check:
+  type: feynman
+  prompt: 画出现代 decoder-only 架构的分层地图（embedding → blocks → head），标注 MLA/MoE/线性注意力/gated
+    attention/稀疏注意力/RoPE 各自替换的位置；用一句话说清每个改动的动机（显存/算力/长序列）。

@@ -1,0 +1,15 @@
+id: ka/ml-03-01-mlp
+title: 多层感知机（隐藏层与普适逼近）
+kind: concept
+deps:
+  - ka/ml-02-02-logistic-softmax
+estimate_min: 90
+tags:
+  - ml
+  - dl
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/ml/03_nn_basics/01_mlp.ipynb
+check:
+  type: feynman
+  prompt: 讲清为什么需要隐藏层与非线性激活（线性堆叠仍是线性）、MLP 参数量的计算、宽度 vs 深度的表达力差异；普适逼近定理说了什么、没说什么。

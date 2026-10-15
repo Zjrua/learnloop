@@ -1,0 +1,16 @@
+id: ka/ml-01-03-data-loading
+title: Dataset/DataLoader 与数据管道
+kind: concept
+deps:
+  - ka/ml-01-01-tensor-ops
+estimate_min: 60
+tags:
+  - ml
+  - pytorch
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/ml/01_pytorch_basics/03_data_loading.ipynb
+check:
+  type: feynman
+  prompt: 讲清 Dataset 的 __getitem__/__len__ 协议与 DataLoader 的 batch/shuffle/num_workers 语义、collate_fn
+    在做什么、为什么 GPU 训练要 pin_memory + non_blocking。

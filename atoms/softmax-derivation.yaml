@@ -2,9 +2,9 @@
 id: ka/softmax-derivation
 title: Softmax 交叉熵梯度推导
 kind: derivation
-deps: [ka/dp-fundamentals]
+deps: [ka/ml-02-02-logistic-softmax]
 estimate_min: 30
-tags: [deep-learning, math]
+tags: [ml, deep-learning, math]
 materials:
   - type: d2l-section
     ref: d2l 3.7 softmax回归

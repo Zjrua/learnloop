@@ -1,0 +1,16 @@
+id: ka/ml-02-03-optimizers
+title: 优化器（SGD/动量/Adam 家族）
+kind: concept
+deps:
+  - ka/ml-02-01-linear-regression
+estimate_min: 90
+tags:
+  - ml
+  - fundamentals
+  - optimization
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/ml/02_ml_basics/03_optimizers.ipynb
+check:
+  type: feynman
+  prompt: 讲清 SGD+动量的一阶/二阶矩直觉、Adam 的四个步骤（矩估计/偏差修正/步长更新）、AdamW 把权重衰减从梯度里拿出来的原因；什么时候 SGD 泛化更好、为什么。

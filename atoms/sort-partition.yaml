@@ -1,7 +1,7 @@
 id: ka/sort-partition
 title: 排序与分区（快排分区函数）
 kind: concept
-tags: [sort]
+tags: [lc, sort]
 check:
   type: feynman
   prompt: 手推快排分区（Lomuto/Hoare），说明第K大如何复用分区思想

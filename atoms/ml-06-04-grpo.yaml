@@ -1,0 +1,16 @@
+id: ka/ml-06-04-grpo
+title: GRPO（组相对策略优化）
+kind: concept
+deps:
+  - ka/ml-06-02-ppo
+estimate_min: 90
+tags:
+  - ml
+  - posttraining
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/ml/06_posttraining/04_grpo.ipynb
+check:
+  type: feynman
+  prompt: 讲清 GRPO 去掉 value model、用同 prompt 组内 reward 标准化当 advantage 的做法，与 PPO
+    的显存/样本效率对比；为什么它适合可验证奖励（verifiable reward）任务。

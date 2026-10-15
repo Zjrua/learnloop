@@ -1,0 +1,13 @@
+id: ka/ml-00-03-probability
+title: 概率基础（分布/期望/极大似然）
+kind: concept
+estimate_min: 90
+tags:
+  - ml
+  - math
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/ml/00_math_basics/03_probability.ipynb
+check:
+  type: feynman
+  prompt: 以伯努利为例推出极大似然估计的步骤，说明「最小化负对数似然」与「最大化似然」的等价性，以及它与交叉熵损失的联系。

@@ -1,0 +1,13 @@
+id: ka/ml-00-02-calculus
+title: 微积分与链式法则（梯度基础）
+kind: derivation
+estimate_min: 90
+tags:
+  - ml
+  - math
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/ml/00_math_basics/02_calculus.ipynb
+check:
+  type: derivation
+  prompt: 从 f(g(x)) 的导数推出链式法则的向量/矩阵形式（Jacobian），并解释 autograd 为什么只需要「前向记录计算图 + 反向应用链式法则」就能得到任意复合函数的梯度。

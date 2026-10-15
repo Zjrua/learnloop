@@ -37,6 +37,11 @@ export async function loadAtoms(dir: string): Promise<LoadResult> {
       errors.push(`${f}: 顶层必须是映射`);
       continue;
     }
+    // YAML 惯用 snake_case；schema 字段是 camelCase。两者都收（estimate_min 优先级低于显式 estimateMin）。
+    const obj = parsed as Record<string, unknown>;
+    if (obj.estimateMin === undefined && obj.estimate_min !== undefined) {
+      obj.estimateMin = obj.estimate_min;
+    }
     try {
       atoms.push(parseAtom(parsed as AtomFile));
     } catch (e) {

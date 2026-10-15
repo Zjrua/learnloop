@@ -1,7 +1,7 @@
 id: ka/queue-bfs
 title: 队列与 BFS（逐层扩散）
 kind: concept
-tags: [bfs, queue]
+tags: [lc, bfs, queue]
 check:
   type: feynman
   prompt: 讲清 BFS 为什么用队列、如何分层、与 DFS 的选用条件

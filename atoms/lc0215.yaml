@@ -3,6 +3,7 @@ title: 第K大元素（Quick Select）
 kind: algorithm
 deps: [ka/sort-partition]
 estimateMin: 35
+tags: [lc]
 check:
   type: code-problem
   prompt: 原地分区 Quick Select 求第K大，说明均摊复杂度

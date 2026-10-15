@@ -1,0 +1,14 @@
+id: ka/quant-02-factors
+title: 因子模型（CAPM/FF3/IC）
+kind: concept
+deps:
+  - ka/quant-01-market-data
+estimate_min: 120
+tags:
+  - quant
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/quant/02_factors/02_factor_models.ipynb
+check:
+  type: feynman
+  prompt: 讲清 CAPM/FF3 的回归形式与因子暴露的含义、IC/RankIC 的计算口径、分层回测与市值中性化各自回答什么问题。

@@ -1,0 +1,15 @@
+id: ka/arch-04-gated-attention
+title: 门控注意力
+kind: concept
+deps:
+  - ka/ml-04-02-multi-head-attention
+estimate_min: 90
+tags:
+  - arch
+  - attention
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/llm-arch/04_gated_attention.ipynb
+check:
+  type: feynman
+  prompt: 讲清在注意力输出上加门控的动机（残差流污染控制）、gating 的实现形式与参数开销、与残差流解读（residual stream 视角）的关联。

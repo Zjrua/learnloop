@@ -3,6 +3,7 @@ title: 接雨水（左右 max 预处理 / 单调栈）
 kind: algorithm
 deps: [ka/two-pointers]
 estimateMin: 40
+tags: [lc]
 check:
   type: code-problem
   prompt: 分别用左右 max 预处理和单调栈求接雨水

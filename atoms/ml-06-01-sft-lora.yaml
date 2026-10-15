@@ -1,0 +1,16 @@
+id: ka/ml-06-01-sft-lora
+title: SFT 与 LoRA
+kind: concept
+deps:
+  - ka/ml-05-01-transformer-block
+estimate_min: 90
+tags:
+  - ml
+  - posttraining
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/ml/06_posttraining/01_sft_lora.ipynb
+check:
+  type: feynman
+  prompt: 讲清 SFT 的数据形态（instruction/response）与损失掩码（只对 response 计损的原因）、LoRA 的低秩分解 ΔW=BA
+    数学形式与推理时的权重合并、为什么 LoRA 几乎不掉点还能省显存。

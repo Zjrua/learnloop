@@ -3,6 +3,7 @@ title: 反转链表（递归 / 迭代三指针）
 kind: algorithm
 deps: [ka/linked-list]
 estimateMin: 20
+tags: [lc]
 check:
   type: code-problem
   prompt: 递归和迭代两种写法反转链表，说明 self vs head 签名坑

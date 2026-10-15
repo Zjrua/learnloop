@@ -3,6 +3,7 @@ title: 二叉树最大深度（DFS 后序）
 kind: algorithm
 deps: [ka/tree-recursion]
 estimateMin: 20
+tags: [lc]
 check:
   type: code-problem
   prompt: 后序遍历 max(left,right)+1 求最大深度

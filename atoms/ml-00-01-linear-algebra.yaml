@@ -1,0 +1,13 @@
+id: ka/ml-00-01-linear-algebra
+title: 线性代数基础（张量运算与矩阵乘法）
+kind: concept
+estimate_min: 90
+tags:
+  - ml
+  - math
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/ml/00_math_basics/01_linear_algebra.ipynb
+check:
+  type: feynman
+  prompt: 不看笔记讲清：矩阵乘法的「组合/投影」两种读法、按轴 reduce 与广播的形状语义、L2 范数为什么能度量距离；说明为什么深度学习的一切计算都能落到矩阵乘法上。

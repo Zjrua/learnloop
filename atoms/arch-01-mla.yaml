@@ -1,0 +1,15 @@
+id: ka/arch-01-mla
+title: MLA（多头潜在注意力）
+kind: concept
+deps:
+  - ka/ml-04-02-multi-head-attention
+estimate_min: 120
+tags:
+  - arch
+  - attention
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/llm-arch/01_mla.ipynb
+check:
+  type: feynman
+  prompt: 讲清 MLA 的低秩压缩 KV 路径（c_KV 潜向量 + 解耦 RoPE 的原因）、与 MHA/GQA/MQA 的 KV 显存对比量化、为什么 DeepSeek 系列选它。

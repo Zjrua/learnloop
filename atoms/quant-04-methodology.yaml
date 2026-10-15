@@ -1,0 +1,14 @@
+id: ka/quant-04-methodology
+title: 方法论（多重检验与过拟合）
+kind: concept
+deps:
+  - ka/quant-03-backtest
+estimate_min: 120
+tags:
+  - quant
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/quant/04_methodology/04_overfitting.ipynb
+check:
+  type: feynman
+  prompt: 讲清 Bonferroni/BH-FDR 与置换检验的族错误率控制、数据挖掘偏差的随机因子对照实验设计、purged CV + 禁运期为什么是时序任务必须、PSR/DSR 的直觉。

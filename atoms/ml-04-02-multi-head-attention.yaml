@@ -1,0 +1,16 @@
+id: ka/ml-04-02-multi-head-attention
+title: 多头注意力
+kind: concept
+deps:
+  - ka/ml-04-01-scaled-dot-product
+estimate_min: 90
+tags:
+  - ml
+  - attention
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/ml/04_attention/02_multi_head_attention.ipynb
+check:
+  type: feynman
+  prompt: 讲清多头为什么有效（不同子空间的不同对齐模式）、Q/K/V 的角色与维度预算（d_model = h × d_head）、拼接后投影的作用；causal mask 在 Decoder
+    中的作用位置。

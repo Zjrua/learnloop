@@ -1,0 +1,15 @@
+id: ka/ml-05-02-positional-encoding
+title: 位置编码（正弦/RoPE）
+kind: derivation
+deps:
+  - ka/ml-04-01-scaled-dot-product
+estimate_min: 90
+tags:
+  - ml
+  - transformer
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/ml/05_transformer/02_positional_encoding.ipynb
+check:
+  type: derivation
+  prompt: 推导正弦位置编码的相对性质（PE(t+k) 可表为 PE(t) 的旋转），讲清 RoPE 的旋转矩阵形式为什么使内积只依赖相对位置、长度外推问题与 NTK 缩放/线性插值的应对。

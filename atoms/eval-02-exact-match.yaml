@@ -1,0 +1,14 @@
+id: ka/eval-02-exact-match
+title: 精确匹配与归一化
+kind: concept
+deps:
+  - ka/eval-00-overview
+estimate_min: 60
+tags:
+  - eval
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/eval/02_exact_match.ipynb
+check:
+  type: feynman
+  prompt: 讲清 exact match 之前要做哪些归一化（空白/大小写/Unicode/顺序）、EM 与包含匹配的严格度阶梯、什么任务上 EM 是金标准、什么时候它系统性失真。

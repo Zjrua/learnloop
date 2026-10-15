@@ -1,0 +1,15 @@
+id: ka/ml-02-04-regularization
+title: 正则化（权重衰减/Dropout）
+kind: concept
+deps:
+  - ka/ml-02-01-linear-regression
+estimate_min: 90
+tags:
+  - ml
+  - fundamentals
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/ml/02_ml_basics/04_regularization.ipynb
+check:
+  type: feynman
+  prompt: 从贝叶斯先验角度讲 L2 正则的概率直觉、Dropout 训练/推理行为差异（scale 补偿）、为什么 Dropout 与 BN 一起用要小心。

@@ -1,0 +1,14 @@
+id: ka/arch-02-moe
+title: MoE（混合专家）
+kind: concept
+deps:
+  - ka/ml-05-01-transformer-block
+estimate_min: 120
+tags:
+  - arch
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/llm-arch/02_moe.ipynb
+check:
+  type: feynman
+  prompt: 讲清稀疏 MoE 的 router/top-k 选择与负载均衡损失、专家数 vs 激活参数数的换算、共享专家与细粒度专家的设计考量、推理成本为什么按激活参数算。

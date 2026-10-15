@@ -1,0 +1,16 @@
+id: ka/ml-05-04-norm-ffn-params
+title: Norm 位置/FFN 设计/参数分布
+kind: concept
+deps:
+  - ka/ml-05-01-transformer-block
+estimate_min: 90
+tags:
+  - ml
+  - transformer
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/ml/05_transformer/04_norm_ffn_params.ipynb
+check:
+  type: feynman
+  prompt: 讲清 Pre-LN vs Post-LN 的梯度路径差异、FFN 的 4x 扩展比与 SwiGLU 门控形式（参数量怎么换算）、一个 7B 级模型的参数都分布在哪些矩阵（≈12·d²
+    近似的来历）。

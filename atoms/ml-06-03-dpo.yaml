@@ -1,0 +1,16 @@
+id: ka/ml-06-03-dpo
+title: DPO（直接偏好优化）
+kind: concept
+deps:
+  - ka/ml-06-02-ppo
+estimate_min: 90
+tags:
+  - ml
+  - posttraining
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/ml/06_posttraining/03_dpo.ipynb
+check:
+  type: feynman
+  prompt: 讲清 DPO 的推导链（Bradley-Terry 偏好模型 → 最优策略闭式解 → 消掉 reward 的损失函数），与 PPO-RLHF 的工程复杂度对比；DPO 为什么怕
+    offline 分布偏移。

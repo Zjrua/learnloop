@@ -1,0 +1,14 @@
+id: ka/agent-04-memory
+title: Agent 记忆系统
+kind: concept
+deps:
+  - ka/agent-02-react
+estimate_min: 90
+tags:
+  - agent
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/agent/04_memory.ipynb
+check:
+  type: feynman
+  prompt: 讲清工作记忆（上下文窗口）与长期记忆（外部存储）的分层、写入/检索策略（摘要压缩/向量化/时间衰减）、为什么记忆系统本质是把状态外置出上下文窗口。

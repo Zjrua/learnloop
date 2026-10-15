@@ -1,0 +1,15 @@
+id: ka/agent-03-mcp
+title: MCP（模型上下文协议）
+kind: concept
+deps:
+  - ka/agent-01-function-calling
+estimate_min: 120
+tags:
+  - agent
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/agent/03_mcp.ipynb
+check:
+  type: feynman
+  prompt: 讲清 MCP 的 client/server 架构与 tools/resources/prompts 三类原语、stdio vs HTTP 传输的取舍、与直接 function
+    calling 的差异（生态复用与动态发现）；一次 tool 调用在 MCP 里的完整流程。

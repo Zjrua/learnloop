@@ -1,0 +1,14 @@
+id: ka/arch-07-recipe
+title: 训练配方（recipe）
+kind: concept
+deps:
+  - ka/ml-05-01-transformer-block
+estimate_min: 90
+tags:
+  - arch
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/llm-arch/07_recipe.ipynb
+check:
+  type: feynman
+  prompt: 讲清现代训练配方的组成（数据配比与课程、LR 调度与 warmup、批量调度、初始化）、超参与模型规模的 scaling 关系、为什么说配方是架构的另一半。

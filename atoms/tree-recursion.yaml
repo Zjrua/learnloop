@@ -1,7 +1,7 @@
 id: ka/tree-recursion
 title: 树的递归（子问题分解）
 kind: concept
-tags: [tree, recursion]
+tags: [lc, tree, recursion]
 check:
   type: feynman
   prompt: 讲清树的递归三步：base case、子问题、合并，以及后序遍历为何天然适合深度类问题

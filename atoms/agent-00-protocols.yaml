@@ -1,0 +1,13 @@
+id: ka/agent-00-protocols
+title: LLM API 协议与对话循环
+kind: concept
+estimate_min: 60
+tags:
+  - agent
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/agent/00_protocols.ipynb
+check:
+  type: feynman
+  prompt: 讲清 chat completions 的消息结构（system/user/assistant/tool 的组织方式）、流式增量的拼接、多轮对话为什么要全量重发历史；token
+    用量与上下文窗口的核算。

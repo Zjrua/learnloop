@@ -1,0 +1,14 @@
+id: ka/agent-05-planning
+title: Agent 规划与任务分解
+kind: concept
+deps:
+  - ka/agent-02-react
+estimate_min: 90
+tags:
+  - agent
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/agent/05_planning.ipynb
+check:
+  type: feynman
+  prompt: 讲清 plan-then-execute 与反应式执行的取舍、子任务的状态机管理、失败重试与降级路径的设计；什么时候规划的开销不划算。

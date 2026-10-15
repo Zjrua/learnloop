@@ -1,0 +1,14 @@
+id: ka/eval-01-reporting-metrics
+title: 报告与指标体系
+kind: concept
+deps:
+  - ka/eval-00-overview
+estimate_min: 90
+tags:
+  - eval
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/eval/01_reporting_metrics.ipynb
+check:
+  type: feynman
+  prompt: 讲清混淆矩阵衍生的 precision/recall/F1 的取舍场景、micro vs macro 聚合对类别不平衡的敏感度、为什么置信区间（Wilson）必报、多指标并列的报告组织。

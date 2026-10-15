@@ -1,0 +1,19 @@
+id: ka/ml-03-04-training-flow
+title: 训练管线全流程
+kind: concept
+deps:
+  - ka/ml-03-02-backprop
+  - ka/ml-03-03-activation-norm
+  - ka/ml-02-03-optimizers
+estimate_min: 120
+tags:
+  - ml
+  - dl
+  - engineering
+materials:
+  - type: notebook
+    ref: ../Interview_prep/study/ml/03_nn_basics/04_training_flow.ipynb
+check:
+  type: feynman
+  prompt: 合卷默写完整训练循环——从零实现版（数据批次/前向/损失/反向/参数更新/梯度清零）与 nn.Module+optim 简洁版对照，讲清每个步骤漏掉会发生什么（如忘 zero_grad
+    的后果）。
