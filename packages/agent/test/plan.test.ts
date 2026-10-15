@@ -1,0 +1,101 @@
+import { describe, expect, it } from "vitest";
+import { buildGraph, deriveStates, type Atom, type Graph, type MasteryState } from "@learnloop/core";
+import type { AtomMastery, MasteryValue } from "@learnloop/durable";
+import { planDay } from "../src/plan.ts";
+
+/** 最小原子工厂：首个 tag 即线名（与 gen-atoms 约定一致） */
+function atom(slug: string, line: string, deps: string[] = []): Atom {
+  return {
+    version: 1,
+    id: `ka/${slug}`,
+    title: slug,
+    kind: "concept",
+    deps: deps.map((d) => `ka/${d}`),
+    materials: [],
+    check: { type: "feynman", prompt: `${slug} 讲清` },
+    estimateMin: 30,
+    tags: [line],
+  };
+}
+
+function setup(atoms: Atom[], mastery: MasteryValue = {}, evidence: Map<string, "done" | "learning"> = new Map()) {
+  const graph: Graph = buildGraph(atoms);
+  const states: ReadonlyMap<string, MasteryState> = deriveStates(graph, evidence);
+  return { graph, states, mastery };
+}
+
+const rec = (at: string, passed = true): AtomMastery => ({
+  state: passed ? "done" : "learning",
+  evidence: [{ at, check: "feynman", passed }],
+  ...(passed ? { lastPassedAt: at } : {}),
+});
+
+describe("planDay", () => {
+  it("无活跃线时按优先级补足：ml > agent > eval > arch，最多 2 条", () => {
+    const { graph, states } = setup([
+      atom("ml-a", "ml"), atom("ml-b", "ml", ["ml-a"]),
+      atom("agent-a", "agent"), atom("eval-a", "eval"), atom("arch-a", "arch"),
+    ]);
+    const plan = planDay({ graph, states, mastery: {}, today: "2026-10-15" });
+    expect(plan.suggested.map((p) => p.line)).toEqual(["ml", "agent"]);
+  });
+
+  it("延续昨日/今日活跃线（同一条线连续推进），再按优先级补足第 2 条", () => {
+    const { graph, states } = setup([atom("ml-a", "ml"), atom("agent-a", "agent"), atom("eval-a", "eval")]);
+    const mastery: MasteryValue = { "ka/agent-a": rec("2026-10-14") };
+    const plan = planDay({ graph, states, mastery, today: "2026-10-15" });
+    expect(plan.suggested.map((p) => p.line)).toEqual(["agent", "ml"]); // agent 延续在前，ml 按优先级补
+  });
+
+  it("活跃超过 2 条线时只取最近活跃的 2 条", () => {
+    const { graph, states } = setup([atom("ml-a", "ml"), atom("agent-a", "agent"), atom("eval-a", "eval")]);
+    const mastery: MasteryValue = {
+      "ka/ml-a": rec("2026-10-13"),
+      "ka/agent-a": rec("2026-10-15"),
+      "ka/eval-a": rec("2026-10-14"),
+    };
+    const plan = planDay({ graph, states, mastery, today: "2026-10-15" });
+    expect(plan.suggested.map((p) => p.line)).toEqual(["agent", "eval"]);
+  });
+
+  it("--lines 显式指定优先于自动推导", () => {
+    const { graph, states } = setup([atom("ml-a", "ml"), atom("arch-a", "arch")]);
+    const mastery: MasteryValue = { "ka/ml-a": rec("2026-10-15") };
+    const plan = planDay({ graph, states, mastery, today: "2026-10-15", lines: ["arch"] });
+    expect(plan.suggested.map((p) => p.line)).toEqual(["arch"]);
+    expect(plan.reasons.join()).toContain("指定");
+  });
+
+  it("到期复习归属建议线；其他线的到期项进 otherDue（不占线额）", () => {
+    const { graph, states } = setup([atom("ml-a", "ml"), atom("lc-x", "lc")]);
+    const mastery: MasteryValue = {
+      "ka/lc-x": rec("2026-09-22"), // 早已到期
+    };
+    const plan = planDay({ graph, states, mastery, today: "2026-10-15" });
+    expect(plan.suggested.map((p) => p.line)).toEqual(["ml"]);
+    expect(plan.otherDue.map((d) => d.atom.id)).toEqual(["ka/lc-x"]);
+  });
+
+  it("progressRow：四线列序 ml/llm-arch/agent/eval，未建议线记 —", () => {
+    const { graph, states } = setup([atom("ml-a", "ml"), atom("agent-a", "agent"), atom("eval-a", "eval")]);
+    const plan = planDay({ graph, states, mastery: {}, today: "2026-10-15" });
+    expect(plan.progressRow).toBe("| 2026-10-15 | ml-a | — | agent-a | — |");
+  });
+
+  it("建议线的 ready 取拓扑序前 2 个", () => {
+    const { graph, states } = setup([
+      atom("ml-a", "ml"), atom("ml-b", "ml", ["ml-a"]), atom("ml-c", "ml", ["ml-b"]),
+    ]);
+    const plan = planDay({ graph, states, mastery: {}, today: "2026-10-15" });
+    expect(plan.suggested[0]?.ready.map((a) => a.id)).toEqual(["ka/ml-a"]);
+  });
+
+  it("到期复习出现在建议线内（该线无 ready 也可靠复习入选）", () => {
+    const { graph, states } = setup([atom("arch-a", "arch"), atom("ml-a", "ml")]);
+    const mastery: MasteryValue = { "ka/arch-a": rec("2026-10-11") };
+    const plan = planDay({ graph, states, mastery, today: "2026-10-15" });
+    const archPlan = plan.suggested.find((p) => p.line === "arch");
+    // arch 有到期项即可被补线选中
+    expect(archPlan?.due.map((d) => d.atom.id)).toEqual(["ka/arch-a"]);
+  });
+});

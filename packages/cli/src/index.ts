@@ -1,10 +1,10 @@
-/** learnloop CLI — status / next / study / check / review / settle / import-done。
+/** learnloop CLI — status / next / study / check / review / plan / settle / import-done。
  *
  * 用法：
  *   learnloop status [--atoms <dir>] [--db <sqlite>]
- *   learnloop next [--atoms <dir>] [--db <sqlite>] [--limit N]
+ *   learnloop next [--atoms <dir>] [--db <sqlite>] [--limit N] [--line a,b]
  *   learnloop study <slug> · check <slug> · review [--all] · settle [slug]
- *   learnloop import-done [--manifest <file>]
+ *   learnloop plan [--lines a,b] · import-done [--manifest <file>]
  */
 
 import { join } from "node:path";
@@ -42,10 +42,11 @@ async function main(): Promise<void> {
 
 用法:
   learnloop status              全部原子状态总览（依赖图推导）
-  learnloop next [--limit N]    推荐下一个可学原子
+  learnloop next [--limit N] [--line a,b]  推荐下一个可学原子（可按线过滤）
   learnloop study <slug>        进入陪学对话（/check 检验 · /quit 退出）
   learnloop check <slug>        直接执行该原子的检验
   learnloop review [--all]      遗忘曲线到期复习列表
+  learnloop plan [--lines a,b]  今日计划（节奏感知：≤2 线 + 到期复习 + 记录表行）
   learnloop settle [slug]       把 done 原子沉淀为教材（无 slug = 全部）
   learnloop import-done         按 imports.yaml 把历史进度导入为 done 证据
   learnloop help
@@ -105,15 +106,27 @@ async function main(): Promise<void> {
 
   if (cmd === "next") {
     let limit = 5;
+    let lineFilter: string[] | undefined;
     for (let i = 0; i < rest.length; i++) {
       if (rest[i] === "--limit") limit = Number(rest[i + 1] ?? 5);
+      if (rest[i] === "--line") {
+        const v = rest[i + 1] ?? fail("--line 需要线名（如 ml 或 ml,eval）");
+        lineFilter = v.split(",").map((s) => s.trim()).filter(Boolean);
+      }
     }
-    const ready = readyAtoms(graph, states);
+    let ready = readyAtoms(graph, states);
+    if (lineFilter !== undefined) {
+      ready = ready.filter((a) => lineFilter!.includes(a.tags[0] ?? "misc"));
+      if (ready.length === 0) {
+        console.log(`线 ${lineFilter.join(",")} 没有 ready 原子（learnloop status 查看全部）。`);
+        return;
+      }
+    }
     if (ready.length === 0) {
       console.log("没有 ready 状态的原子——先完成 learning 中的，或补充原子库。");
       return;
     }
-    console.log(`可学（ready，拓扑序前 ${limit} 个）：\n`);
+    console.log(`可学（ready，拓扑序前 ${limit} 个${lineFilter !== undefined ? `，线: ${lineFilter.join(",")}` : ""}）：\n`);
     for (const a of ready.slice(0, limit)) {
       console.log(`▶️ ${id(a)}  ${a.title}  [${a.kind}, ~${a.estimateMin}min]`);
       console.log(`   检验: ${a.check.type} — ${a.check.prompt}`);
@@ -152,6 +165,52 @@ async function main(): Promise<void> {
       console.log(`到期复习（${dueList.length} 个，learnloop check <slug> 复检）：\n`);
       for (const l of dueList) console.log(l);
     }
+    return;
+  }
+
+  if (cmd === "plan") {
+    // learnloop plan [--lines a,b]：节奏感知的今日计划（纯本地规则，不用 LLM）
+    let lines: string[] | undefined;
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === "--lines") {
+        const v = rest[i + 1] ?? fail("--lines 需要线名（如 ml,eval）");
+        lines = v.split(",").map((s) => s.trim()).filter(Boolean);
+      }
+    }
+    const { planDay } = await import("@learnloop/agent");
+    const plan = planDay({ graph, states, mastery: masterySnapshot, ...(lines === undefined ? {} : { lines }) });
+    console.log(`📖 今日计划（${plan.today}）`);
+    if (plan.suggested.length > 0) {
+      console.log(`建议线（最多 2 条）: ${plan.suggested.map((p) => p.line).join(", ")}`);
+    } else {
+      console.log("建议线: 无（没有 ready 或到期的四线原子）");
+    }
+    for (const r of plan.reasons) console.log(`理由: ${r}`);
+    console.log();
+    for (const p of plan.suggested) {
+      console.log(`== ${p.line} ==`);
+      if (p.ready.length === 0 && p.due.length === 0) {
+        console.log("  （该线暂无可学/到期项）");
+      }
+      for (const a of p.ready) {
+        console.log(`  ▶️ ${id(a)}  ${a.title}  [${a.kind}, ~${a.estimateMin}min]`);
+        console.log(`     检验: ${a.check.type} — ${a.check.prompt.slice(0, 60)}…`);
+      }
+      for (const d of p.due) {
+        console.log(`  ⏰ 复习 ${id(d.atom)}  ${d.atom.title}（已过期 ${Math.abs(d.schedule.dueInDays)} 天）`);
+      }
+      console.log();
+    }
+    if (plan.otherDue.length > 0) {
+      console.log(`⏰ 其他线到期复习（不占今日线额）:`);
+      for (const d of plan.otherDue) {
+        console.log(`  ${id(d.atom)}  ${d.atom.title}（已过期 ${Math.abs(d.schedule.dueInDays)} 天）`);
+      }
+      console.log();
+    }
+    console.log("📌 项目仓: learnloop / llm-eval-workbench 每天至少一段真实推进");
+    console.log("\n四线记录表一行（粘贴进 Interview_prep/docs/progress.md）:");
+    console.log(plan.progressRow);
     return;
   }
 
@@ -299,7 +358,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  fail(`未知命令: ${cmd}（可用: status / next / study / check / review / settle / import-done / help）`);
+  fail(`未知命令: ${cmd}（可用: status / next / study / check / review / plan / settle / import-done / help）`);
 }
 
 const id = (a: { id: string }): string => a.id.replace("ka/", "");
