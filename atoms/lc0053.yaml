@@ -6,7 +6,7 @@ estimateMin: 30
 check:
   type: code-problem
   prompt: O(n) 时间求最大子数组和，说明与分治解法的关系
-  verify: python3 ~/Projects/interview-prep/leetcode/code/0053_maximum-subarray.py
+  verify: python ../Interview_prep/leetcode/code/0053_maximum-subarray.py
 materials:
   - type: leetcode
     ref: "53"

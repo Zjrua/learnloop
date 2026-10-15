@@ -53,7 +53,7 @@ export async function studyCommand(
   atom: Atom,
   workspace: Workspace,
   llm: LlmConfig,
-  cwd: string,
+  atomsDir: string,
 ): Promise<void> {
   const mastery = await workspace.mastery();
   const record = mastery[atom.id];
@@ -87,7 +87,7 @@ export async function studyCommand(
       continue;
     }
     if (line === "/check") {
-      await runCheckFlow(atom, workspace, llm, cwd, input);
+      await runCheckFlow(atom, workspace, llm, atomsDir, input);
       break;
     }
     const reply = await guideTurn(llm, atom, history, line, masteryLine);
@@ -101,12 +101,12 @@ export async function studyCommand(
   input.close();
 }
 
-/** check：执行 KA 检验并写 durable 证据。 */
+/** check：执行 KA 检验并写 durable 证据。verify 相对 atoms 目录所在仓的根执行。 */
 export async function runCheckFlow(
   atom: Atom,
   workspace: Workspace,
   llm: LlmConfig,
-  cwd: string,
+  atomsDir: string,
   input: Input,
 ): Promise<boolean> {
   console.log(`\n🎯 检验 [${atom.check.type}]: ${atom.check.prompt}`);
@@ -122,8 +122,9 @@ export async function runCheckFlow(
     console.log();
   }
 
+  const { join } = await import("node:path");
   const outcome = await runCheck(atom, {
-    cwd,
+    cwd: join(atomsDir, ".."),
     ...(judgeFn === undefined ? {} : { judge: judgeFn }),
     ...(answer === undefined ? {} : { answer }),
   });
@@ -140,9 +141,8 @@ export async function runCheckFlow(
   // done → 自动沉淀教材章节（LLM 不可用时静默降级）
   if (state === "done") {
     const { settleAtom } = await import("./settle.ts");
-    const { join } = await import("node:path");
     // 与 CLI settle 同一约定：atoms 目录同级 content/
-    const contentDir = join(cwd, "atoms", "..", "content");
+    const contentDir = join(atomsDir, "..", "content");
     const r = await settleAtom(atom, workspace, llm, contentDir).catch(() => ({ path: "", written: false }));
     if (r.written) console.log(`→ 已沉淀教材: ${r.path}\n`);
   }

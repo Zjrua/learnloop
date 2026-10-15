@@ -6,7 +6,7 @@ estimateMin: 20
 check:
   type: code-problem
   prompt: Floyd 判圈并证明快慢指针必相遇
-  verify: python3 ~/Projects/interview-prep/leetcode/code/0141_linked-list-cycle.py
+  verify: python ../Interview_prep/leetcode/code/0141_linked-list-cycle.py
 materials:
   - type: leetcode
     ref: "141"

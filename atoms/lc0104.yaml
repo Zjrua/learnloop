@@ -6,7 +6,7 @@ estimateMin: 20
 check:
   type: code-problem
   prompt: 后序遍历 max(left,right)+1 求最大深度
-  verify: python3 ~/Projects/interview-prep/leetcode/code/0104_maximum-depth-of-binary-tree.py
+  verify: python ../Interview_prep/leetcode/code/0104_maximum-depth-of-binary-tree.py
 materials:
   - type: leetcode
     ref: "104"

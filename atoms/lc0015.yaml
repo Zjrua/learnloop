@@ -6,7 +6,7 @@ estimateMin: 30
 check:
   type: code-problem
   prompt: 排序+双指针求三数之和，说明两层去重条件
-  verify: python3 ~/Projects/interview-prep/leetcode/code/0015_3sum.py
+  verify: python ../Interview_prep/leetcode/code/0015_3sum.py
 materials:
   - type: leetcode
     ref: "15"

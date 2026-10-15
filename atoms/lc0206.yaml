@@ -6,7 +6,7 @@ estimateMin: 20
 check:
   type: code-problem
   prompt: 递归和迭代两种写法反转链表，说明 self vs head 签名坑
-  verify: python3 ~/Projects/interview-prep/leetcode/code/0206_reverse-linked-list.py
+  verify: python ../Interview_prep/leetcode/code/0206_reverse-linked-list.py
 materials:
   - type: leetcode
     ref: "206"

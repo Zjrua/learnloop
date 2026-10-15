@@ -1,8 +1,9 @@
-/** learnloop CLI — M1：status / next 两个只读命令。
+/** learnloop CLI — status / next / study / check / review / settle。
  *
  * 用法：
  *   learnloop status [--atoms <dir>] [--db <sqlite>]
  *   learnloop next [--atoms <dir>] [--db <sqlite>] [--limit N]
+ *   learnloop study <slug> · check <slug> · review [--all] · settle [slug]
  */
 
 import { join } from "node:path";
@@ -36,18 +37,24 @@ function fail(msg: string): never {
 async function main(): Promise<void> {
   const [cmd, ...rest] = process.argv.slice(2);
   if (cmd === undefined || cmd === "help" || cmd === "--help") {
-    console.log(`learnloop — 非线性学习闭环 Agent (M1)
+    console.log(`learnloop — 非线性学习闭环 Agent
 
 用法:
   learnloop status              全部原子状态总览（依赖图推导）
   learnloop next [--limit N]    推荐下一个可学原子
   learnloop study <slug>        进入陪学对话（/check 检验 · /quit 退出）
   learnloop check <slug>        直接执行该原子的检验
+  learnloop review [--all]      遗忘曲线到期复习列表
+  learnloop settle [slug]       把 done 原子沉淀为教材（无 slug = 全部）
   learnloop help
 
 选项:
   --atoms <dir>   原子目录（默认 ~/.learnloop/atoms）
-  --db <sqlite>   durable 数据库（默认 ~/.learnloop/learnloop.sqlite）`);
+  --db <sqlite>   durable 数据库（默认 ~/.learnloop/learnloop.sqlite）
+
+环境:
+  .env.omlx / .env / .env.local  LEARNLOOP_BASE_URL / LEARNLOOP_API_KEY /
+                                 LEARNLOOP_MODEL（study/check/settle 需要）`);
     return;
   }
 
@@ -218,12 +225,12 @@ async function main(): Promise<void> {
 
     try {
       if (cmd === "study") {
-        await studyCommand(atom, workspace, llm, process.cwd());
+        await studyCommand(atom, workspace, llm, atomsDir);
       } else {
         const { Input } = await import("@learnloop/agent");
         const input = new Input();
         try {
-          await runCheckFlow(atom, workspace, llm, process.cwd(), input);
+          await runCheckFlow(atom, workspace, llm, atomsDir, input);
         } finally {
           input.close();
         }
@@ -234,7 +241,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  fail(`未知命令: ${cmd}（可用: status / next / study / check / help）`);
+  fail(`未知命令: ${cmd}（可用: status / next / study / check / review / settle / help）`);
 }
 
 const id = (a: { id: string }): string => a.id.replace("ka/", "");

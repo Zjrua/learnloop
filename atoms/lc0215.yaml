@@ -6,7 +6,7 @@ estimateMin: 35
 check:
   type: code-problem
   prompt: 原地分区 Quick Select 求第K大，说明均摊复杂度
-  verify: python3 ~/Projects/interview-prep/leetcode/code/215_find_kth_largest.py
+  verify: python ../Interview_prep/leetcode/code/215_find_kth_largest.py
 materials:
   - type: leetcode
     ref: "215"

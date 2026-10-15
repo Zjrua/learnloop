@@ -14,7 +14,8 @@ export type CheckOutcome = {
 };
 
 export type CheckContext = {
-  /** code-problem：工作目录（verify 命令相对它执行）。 */
+  /** code-problem：verify 命令的工作目录（由调用方定为 atoms 目录所在仓的根，
+   * 相对路径形如 `../Interview_prep/...` 指向兄弟仓）。 */
   readonly cwd: string;
   /** quiz/feynman：评Judge 用的 LLM 调用。输入 (question, reference, userAnswer) → {passed, feedback}。 */
   readonly judge?: (question: string, reference: string, userAnswer: string) => Promise<{ passed: boolean; feedback: string }>;

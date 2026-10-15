@@ -6,7 +6,7 @@ estimateMin: 25
 check:
   type: code-problem
   prompt: BFS 分层输出，说明 size=len(q) 快照分层的原理
-  verify: python3 ~/Projects/interview-prep/leetcode/code/0102_binary-tree-level-order-traversal.py
+  verify: python ../Interview_prep/leetcode/code/0102_binary-tree-level-order-traversal.py
 materials:
   - type: leetcode
     ref: "102"

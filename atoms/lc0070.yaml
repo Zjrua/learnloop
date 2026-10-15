@@ -6,7 +6,7 @@ estimateMin: 20
 check:
   type: code-problem
   prompt: O(n) 时间 O(1) 空间求爬楼梯方案数
-  verify: python3 ~/Projects/interview-prep/leetcode/code/0070_climbing-stairs.py
+  verify: python ../Interview_prep/leetcode/code/0070_climbing-stairs.py
 materials:
   - type: leetcode
     ref: "70"

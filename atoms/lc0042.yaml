@@ -6,7 +6,7 @@ estimateMin: 40
 check:
   type: code-problem
   prompt: 分别用左右 max 预处理和单调栈求接雨水
-  verify: python3 ~/Projects/interview-prep/leetcode/code/0042_trapping_rain_water.py
+  verify: python ../Interview_prep/leetcode/code/0042_trapping_rain_water.py
 materials:
   - type: leetcode
     ref: "42"
