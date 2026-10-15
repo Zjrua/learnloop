@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 /** learnloop CLI — status / next / study / check / review / plan / settle / import-done。
  *
  * 用法：
@@ -27,7 +28,10 @@ const STATE_ICON: Record<MasteryState, string> = {
 
 function defaultWorkspace(): { atomsDir: string; db: string } {
   const root = join(homedir(), ".learnloop");
-  return { atomsDir: join(root, "atoms"), db: join(root, "learnloop.sqlite") };
+  // cwd 下有 atoms/ 就优先（仓内免 --atoms），否则回退全局目录
+  const localAtoms = join(process.cwd(), "atoms");
+  const atomsDir = existsSync(localAtoms) ? localAtoms : join(root, "atoms");
+  return { atomsDir, db: join(root, "learnloop.sqlite") };
 }
 
 function fail(msg: string): never {
@@ -52,7 +56,7 @@ async function main(): Promise<void> {
   learnloop help
 
 选项:
-  --atoms <dir>   原子目录（默认 ~/.learnloop/atoms）
+  --atoms <dir>   原子目录（默认：cwd 下的 ./atoms，不存在则 ~/.learnloop/atoms）
   --db <sqlite>   durable 数据库（默认 ~/.learnloop/learnloop.sqlite）
 
 环境:
