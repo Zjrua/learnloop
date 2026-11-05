@@ -41,6 +41,8 @@ export const MasteryDoc = defineDoc<MasteryValue>({
   scope: "conversation",
   history: "rewindable",
   fork: "asOf",
+  // mastery 文档很小（每原子一条追加记录），全部走 delta、不写全量基线，保持 as-of 读精确
+  checkpointWhen: () => false,
   initial: (): MasteryValue => ({}),
 });
 
