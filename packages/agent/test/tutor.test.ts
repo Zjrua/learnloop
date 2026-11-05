@@ -54,4 +54,19 @@ describe("runCheck code-problem", () => {
     expect(r.detail).toContain("exit 3");
     expect(r.detail).toContain("boom");
   });
+
+  it("verify 子进程注入 UTF-8 env——Windows GBK 控制台下 Python 打印 ✅ 不再误判 fail", async () => {
+    const atom = parseAtom({
+      id: "ka/t-utf8",
+      title: "t",
+      kind: "algorithm",
+      check: {
+        type: "code-problem",
+        prompt: "p",
+        verify: 'node -e "process.exit(process.env.PYTHONUTF8 === \'1\' ? 0 : 1)"',
+      },
+    });
+    const r = await runCheck(atom, { cwd: "/tmp" });
+    expect(r.passed).toBe(true);
+  });
 });

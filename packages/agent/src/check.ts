@@ -29,7 +29,13 @@ async function runCodeProblem(spec: CheckSpec, cwd: string): Promise<CheckOutcom
   if (cmd === undefined) return { passed: false, detail: "原子缺少 verify 命令" };
   const { spawn } = await import("node:child_process");
   return await new Promise((resolve) => {
-    const child = spawn(cmd, { shell: true, cwd });
+    // 强制 UTF-8：Windows GBK 控制台下 Python 打印 emoji 会 UnicodeEncodeError → exit 1，
+    // 正确答案被误判 fail 并写进证据链（实测 lc0053）
+    const child = spawn(cmd, {
+      shell: true,
+      cwd,
+      env: { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
+    });
     let out = "";
     child.stdout.on("data", (d) => (out += d.toString()));
     child.stderr.on("data", (d) => (out += d.toString()));
