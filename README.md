@@ -63,9 +63,10 @@ check:
 ## 文档
 
 - [日常使用](docs/usage.md) — 五线学习节奏与 Interview_prep 结合：plan/study/review 怎么转、历史进度怎么导入
+- [Obsidian 投影](docs/obsidian.md) — 原子库与 vault 的兼容性、字段映射、CLI 学习法（原型 `scripts/export-obsidian.ts`）
 - [里程碑](docs/milestones.md) — M1–M5 阶段交付记录（append-only）
 - [AGENTS.md](AGENTS.md) — 仓内维护约定与 gotchas，改代码前读
 
 ## 技术底座
 
-- [pi](https://github.com/franekp/pi) `@earendil-works/pi-durable@1.2.0`：durable conversation/task/document runtime（SQLite 后端，原子 commit，conversation fork，rewindable as-of 读）
+- [pi](https://github.com/franekp/pi) `@earendil-works/pi-durable@1.5.0`：durable conversation/task/document runtime（SQLite 后端，原子 commit，rewindable as-of 读；readOnly 视图与 durable sleeps 为 M6/M7 预留机制）
