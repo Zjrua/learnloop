@@ -19,9 +19,10 @@
 
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { backup, DatabaseSync } from "node:sqlite";
 import { parse, stringify } from "yaml";
 import { deriveStates, type Atom, type Graph, type MasteryState } from "@learnloop/core";
 import { Workspace, type AtomMastery, type MasteryValue } from "@learnloop/durable";
@@ -32,6 +33,9 @@ import { loadAtoms } from "../packages/cli/src/loader.ts";
 
 const DAY_MS = 86_400_000;
 const FOLDER = "LearnLoop";
+const USER_BLOCK_START = "%% ll:user:start %%";
+const USER_BLOCK_END = "%% ll:user:end %%";
+const DEFAULT_USER_PLACEHOLDER = "（在 Obsidian 里写你的理解、类比、疑问；重新导出会保留这一段。）";
 
 const USAGE = `把 learnloop 原子库投影成 Obsidian vault。
 
@@ -140,12 +144,25 @@ function parseOptions(argv: readonly string[]): Options {
 
 async function readMastery(db: string): Promise<MasteryValue> {
   if (!existsSync(db)) return {};
-  const { openNodeSqliteStorage } = await import("@earendil-works/pi-durable/storage/sqlite/node");
-  const workspace = await Workspace.open(createSession(await openNodeSqliteStorage(db)), BACKGROUND_CONTEXT);
+  // pi-durable 1.5 的 Session/SQLite storage 无 readOnly；schema 迁移与 WAL 写入只能落在副本上。
+  const tempDir = await mkdtemp(join(tmpdir(), "learnloop-export-"));
   try {
-    return await workspace.mastery();
+    const snapshot = join(tempDir, "learnloop.sqlite");
+    const source = new DatabaseSync(db, { readOnly: true });
+    try {
+      await backup(source, snapshot);
+    } finally {
+      source.close();
+    }
+    const { openNodeSqliteStorage } = await import("@earendil-works/pi-durable/storage/sqlite/node");
+    const workspace = await Workspace.open(createSession(await openNodeSqliteStorage(snapshot)), BACKGROUND_CONTEXT);
+    try {
+      return await workspace.mastery();
+    } finally {
+      await workspace.close();
+    }
   } finally {
-    await workspace.close();
+    await rm(tempDir, { recursive: true, force: true });
   }
 }
 
@@ -200,8 +217,14 @@ function bulletLinks(
 
 function userBlockOf(existing: string | undefined): string {
   if (existing === undefined) return "";
-  const m = /%% ll:user:start %%([\s\S]*?)%% ll:user:end %%/.exec(existing);
-  return m?.[1]?.trim() ?? "";
+  const start = existing.indexOf(USER_BLOCK_START);
+  const end = existing.lastIndexOf(USER_BLOCK_END);
+  const contentStart = start + USER_BLOCK_START.length;
+  if (start < 0 || end < 0 || end < contentStart) {
+    throw new Error(`已有文件缺少成对的 ${USER_BLOCK_START} / ${USER_BLOCK_END} 标记，拒绝覆盖`);
+  }
+  const userBlock = existing.slice(contentStart, end);
+  return userBlock.trim() === DEFAULT_USER_PLACEHOLDER ? "" : userBlock;
 }
 
 function renderAtomNote(input: {
@@ -317,9 +340,8 @@ function renderAtomNote(input: {
   }
   parts.push("");
 
-  parts.push("## 我的笔记", "", "%% ll:user:start %%");
-  parts.push(userBlock.length > 0 ? userBlock : "（在 Obsidian 里写你的理解、类比、疑问；重新导出会保留这一段。）");
-  parts.push("%% ll:user:end %%", "");
+  const preservedUserBlock = userBlock.length > 0 ? userBlock : `\n${DEFAULT_USER_PLACEHOLDER}\n`;
+  parts.push("## 我的笔记", "", `${USER_BLOCK_START}${preservedUserBlock}${USER_BLOCK_END}`, "");
   parts.push(`%% 由 learnloop 导出 · ${atom.id} · ${today} %%`, "");
 
   return `---\n${fmText}\n---\n\n${parts.join("\n")}`;
@@ -597,7 +619,7 @@ function renderJournal(input: {
   }
 
   parts.push("## 四线记录", "", "```text", plan.progressRow, "```", "");
-  parts.push("## 今日笔记", "", "%% ll:user:start %%", "", "%% ll:user:end %%", "");
+  parts.push("## 今日笔记", "", USER_BLOCK_START, "", USER_BLOCK_END, "");
   return parts.join("\n");
 }
 

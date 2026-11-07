@@ -27,7 +27,7 @@ if (kept.length === rec.evidence.length) {
   console.log("无匹配日期证据，未改动");
   process.exit(0);
 }
-const state = forcedState ?? rec.state;
+const state = forcedState === "learning" || forcedState === "done" ? forcedState : rec.state;
 // lastPassedAt 重算：取剩余证据里最后一条通过日期
 const lastPass = [...kept].reverse().find((e) => e.passed);
 await session.commit(async (tx) => {

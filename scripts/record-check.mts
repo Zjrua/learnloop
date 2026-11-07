@@ -33,7 +33,7 @@ const db = `${process.env.HOME}/.learnloop/learnloop.sqlite`;
 const session = createSession(await openNodeSqliteStorage(db));
 const ws = await Workspace.open(session, BACKGROUND_CONTEXT);
 await ws.recordEvidence(atom.id, atom.check.type, passed, note);
-const rec = (await ws.mastery())[atom.id];
+const rec = (await ws.mastery())[atom.id]!;
 console.log(
   `✅ 已记录 ${atom.id} ${verdict}${note ? `（${note}）` : ""} — 证据 ${rec.evidence.length} 条，当前状态: ${rec.state}`,
 );
