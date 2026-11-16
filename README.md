@@ -64,6 +64,7 @@ check:
 
 - [日常使用](docs/usage.md) — 五线学习节奏与 Interview_prep 结合：plan/study/review 怎么转、历史进度怎么导入
 - [Obsidian 投影](docs/obsidian.md) — 原子库与 vault 的兼容性、字段映射、CLI 学习法（原型 `scripts/export-obsidian.ts`）
+- [v3 Super-Harness 架构与演进路线图](docs/architecture-v3-roadmap.md) — DeepSeek 全套 API 整合、`pi-durable@1.5` 与 `dsh`/`dsh-superagent` 架构对齐及 M6–M10 规划
 - [里程碑](docs/milestones.md) — M1–M5 阶段交付记录（append-only）
 - [AGENTS.md](AGENTS.md) — 仓内维护约定与 gotchas，改代码前读
 
