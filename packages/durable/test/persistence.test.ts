@@ -51,6 +51,24 @@ describe("Workspace 持久化（SQLite）", () => {
     await w2.close();
   });
 
+  it("close 后重新打开，未判定项完整恢复（session 级文档也落 SQLite）", async () => {
+    const db = join(tmpdir(), `learnloop-unjudged-${Date.now()}.sqlite`);
+    rmSync(db, { force: true });
+    const { openNodeSqliteStorage } = await import("@earendil-works/pi-durable/storage/sqlite/node");
+
+    const w1 = await Workspace.open(createSession(await openNodeSqliteStorage(db)), ctx);
+    await w1.recordUnjudged("ka/lc0053", "code-problem", "faulted", "无法执行: spawn ENOENT", "2026-11-22");
+    await w1.close();
+
+    const w2 = await Workspace.open(createSession(await openNodeSqliteStorage(db)), ctx);
+    expect(await w2.unjudged()).toEqual({
+      "ka/lc0053": [{ at: "2026-11-22", check: "code-problem", reason: "faulted", detail: "无法执行: spawn ENOENT" }],
+    });
+    // 未判定项不是证据：mastery 里没有它
+    expect((await w2.mastery())["ka/lc0053"]).toBeUndefined();
+    await w2.close();
+  });
+
   it("MemoryStorage 同 session 行为一致（对照）", async () => {
     const w = await Workspace.open(createSession(new MemoryStorage()), ctx);
     await w.recordEvidence("ka/x", "quiz", true);

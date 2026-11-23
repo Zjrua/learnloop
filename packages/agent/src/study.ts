@@ -1,11 +1,11 @@
 /** study / check 命令的会话态与流程。 */
 
 import { createInterface } from "node:readline/promises";
-import type { Atom } from "@learnloop/core";
+import type { Atom, Verdict } from "@learnloop/core";
 import type { AtomMastery, Workspace } from "@learnloop/durable";
 import { type LlmConfig, type LlmMessage } from "./llm.ts";
-import { guideTurn, judge, type JudgeResult } from "./tutor.ts";
-import { runCheck } from "./check.ts";
+import { guideTurn, judge } from "./tutor.ts";
+import { runCheck, type CheckContext, type CheckOutcome } from "./check.ts";
 
 /** stdin 输入抽象：TTY 走交互 question；pipe 模式预收集全部行按序消费
  *（readline question 在 pipe EOF 时会 reject，必须改队列）。 */
@@ -113,17 +113,49 @@ export async function studyCommand(
   input.close();
 }
 
-/** check：执行 KA 检验并写 durable 证据。verify 相对 atoms 目录所在仓的根执行。 */
+/** 拿到判定结果之后要做的事（落库 + 向用户报告）。
+ *
+ * unavailable = 判分器故障（LLM 挂了 / 输出解析不了 / 没作答…），不是学生答错：
+ * 只登记为未判定项，证据链与「连续 2 次通过」计数原样不动。
+ * pass / fail 是真实判定：追加证据；推进到 done 时调 settle 收尾（沉淀教材）。 */
+export async function applyOutcome(
+  atom: Atom,
+  workspace: Workspace,
+  outcome: CheckOutcome,
+  settle?: () => Promise<void>,
+): Promise<Verdict> {
+  if (outcome.verdict === "unavailable") {
+    console.log(`⚠️ 判分故障（未记证据，不影响连续通过计数）· 原因: ${outcome.reason}\n${outcome.detail}\n`);
+    await workspace.recordUnjudged(atom.id, atom.check.type, outcome.reason, outcome.detail);
+    return "unavailable";
+  }
+
+  const icon = outcome.verdict === "pass" ? "✅ 通过" : "❌ 未通过";
+  console.log(`${icon}\n${outcome.detail}\n`);
+
+  await workspace.recordEvidence(atom.id, atom.check.type, outcome.verdict === "pass", outcome.detail.slice(0, 200));
+  const mastery = await workspace.mastery();
+  const state = mastery[atom.id]?.state ?? "?";
+  const ev = mastery[atom.id]?.evidence.length ?? 0;
+  console.log(`→ 证据已记录（第 ${ev} 条），当前状态: ${state}${state === "done" ? " 🎉 已掌握" : "（连续 2 次同类型通过 → done）"}\n`);
+
+  // done → 自动沉淀教材章节（LLM 不可用时静默降级）
+  if (state === "done") await settle?.();
+  return outcome.verdict;
+}
+
+/** check：执行 KA 检验并写 durable 证据。verify 相对 atoms 目录所在仓的根执行。
+ * 返回判定三态；unavailable 表示判分器故障、没有落证据（见 applyOutcome）。 */
 export async function runCheckFlow(
   atom: Atom,
   workspace: Workspace,
   llm: LlmConfig,
   atomsDir: string,
   input: Input,
-): Promise<boolean> {
+): Promise<Verdict> {
   console.log(`\n🎯 检验 [${atom.check.type}]: ${atom.check.prompt}`);
   let answer: string | undefined;
-  let judgeFn: ((q: string, ref: string, a: string) => Promise<JudgeResult>) | undefined;
+  let judgeFn: CheckContext["judge"];
 
   if (atom.check.type === "code-problem") {
     console.log(`   执行: ${atom.check.verify}\n`);
@@ -141,22 +173,10 @@ export async function runCheckFlow(
     ...(answer === undefined ? {} : { answer }),
   });
 
-  const icon = outcome.passed ? "✅ 通过" : "❌ 未通过";
-  console.log(`${icon}\n${outcome.detail}\n`);
-
-  await workspace.recordEvidence(atom.id, atom.check.type, outcome.passed, outcome.detail.slice(0, 200));
-  const mastery = await workspace.mastery();
-  const state = mastery[atom.id]?.state ?? "?";
-  const ev = mastery[atom.id]?.evidence.length ?? 0;
-  console.log(`→ 证据已记录（第 ${ev} 条），当前状态: ${state}${state === "done" ? " 🎉 已掌握" : "（连续 2 次同类型通过 → done）"}\n`);
-
-  // done → 自动沉淀教材章节（LLM 不可用时静默降级）
-  if (state === "done") {
+  return applyOutcome(atom, workspace, outcome, async () => {
     const { settleAtom } = await import("./settle.ts");
     // 与 CLI settle 同一约定：atoms 目录同级 content/
-    const contentDir = join(atomsDir, "..", "content");
-    const r = await settleAtom(atom, workspace, llm, contentDir).catch(() => ({ path: "", written: false }));
+    const r = await settleAtom(atom, workspace, llm, join(atomsDir, "..", "content")).catch(() => ({ path: "", written: false }));
     if (r.written) console.log(`→ 已沉淀教材: ${r.path}\n`);
-  }
-  return outcome.passed;
+  });
 }

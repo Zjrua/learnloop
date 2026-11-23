@@ -95,3 +95,59 @@ describe("Workspace", () => {
     await w.close();
   });
 });
+
+describe("Workspace 未判定项（判分故障 ≠ 证据）", () => {
+  const today = new Date().toISOString().slice(0, 10);
+
+  it("recordUnjudged 后 unjudged() 可见，且不进证据链", async () => {
+    const w = await openWorkspace();
+    expect(await w.unjudged()).toEqual({});
+    await w.recordUnjudged("ka/a", "feynman", "model_error", "LLM 502");
+    expect(await w.unjudged()).toEqual({
+      "ka/a": [{ at: today, check: "feynman", reason: "model_error", detail: "LLM 502" }],
+    });
+    expect(await w.mastery()).toEqual({});
+    await w.close();
+  });
+
+  it("同原子同 check 重复记录只留最新一条，不同 check 并存", async () => {
+    const w = await openWorkspace();
+    await w.recordUnjudged("ka/a", "feynman", "model_error", "第一次故障", "2026-11-20");
+    await w.recordUnjudged("ka/a", "feynman", "nothing_to_answer", "交白卷", "2026-11-21");
+    await w.recordUnjudged("ka/a", "quiz", "no_model", "没配 judge", "2026-11-21");
+    expect((await w.unjudged())["ka/a"]).toEqual([
+      { at: "2026-11-21", check: "feynman", reason: "nothing_to_answer", detail: "交白卷" },
+      { at: "2026-11-21", check: "quiz", reason: "no_model", detail: "没配 judge" },
+    ]);
+    await w.close();
+  });
+
+  it("recordEvidence(pass) 清掉同 atom 同 check 的未判定条目；其他 atom / 其他 check 保留", async () => {
+    const w = await openWorkspace();
+    await w.recordUnjudged("ka/a", "quiz", "model_error", "a quiz");
+    await w.recordUnjudged("ka/a", "feynman", "no_model", "a feynman");
+    await w.recordUnjudged("ka/b", "quiz", "model_error", "b quiz");
+    await w.recordEvidence("ka/a", "quiz", true);
+    const u = await w.unjudged();
+    expect(u["ka/a"]).toEqual([{ at: today, check: "feynman", reason: "no_model", detail: "a feynman" }]);
+    expect(u["ka/b"]).toEqual([{ at: today, check: "quiz", reason: "model_error", detail: "b quiz" }]);
+    await w.close();
+  });
+
+  it("recordEvidence(fail) 同样清掉——有了真实判定就不再「未判定」", async () => {
+    const w = await openWorkspace();
+    await w.recordUnjudged("ka/a", "quiz", "model_error", "a quiz");
+    await w.recordEvidence("ka/a", "quiz", false, "答错了");
+    expect(await w.unjudged()).toEqual({});
+    await w.close();
+  });
+
+  it("某原子的最后一条未判定被清掉后不留空数组", async () => {
+    const w = await openWorkspace();
+    await w.recordUnjudged("ka/a", "quiz", "faulted", "verify 没跑起来");
+    await w.recordEvidence("ka/a", "quiz", true);
+    expect(await w.unjudged()).toEqual({});
+    expect(Object.keys(await w.unjudged())).toHaveLength(0);
+    await w.close();
+  });
+});

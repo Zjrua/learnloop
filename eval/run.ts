@@ -65,7 +65,9 @@ async function judgeCmd(dryRun: boolean): Promise<void> {
   console.log(`  accuracy = ${r.metrics.accuracy.toFixed(2)}  Wilson 95% CI [${r.metrics.accuracyCi[0].toFixed(2)}, ${r.metrics.accuracyCi[1].toFixed(2)}]`);
   console.log(`  precision(fail) = ${r.metrics.precision.toFixed(2)}   recall = ${r.metrics.recall.toFixed(2)}   f1 = ${r.metrics.f1.toFixed(2)}`);
   console.log(`  Cohen's kappa = ${r.kappa.toFixed(2)}`);
-  console.log(`  退化基线(永远-pass): accuracy = ${r.degenerateBaseline.accuracy.toFixed(2)}\n`);
+  console.log(`  退化基线(永远-pass): accuracy = ${r.degenerateBaseline.accuracy.toFixed(2)}`);
+  const unavailableIds = r.unavailable > 0 ? `：${r.unavailableIds.join(", ")}` : "";
+  console.log(`  unavailable: ${r.unavailable}（未计入）${unavailableIds}\n`);
 
   const bad = r.samples.filter((s) => !s.ok);
   if (bad.length > 0) {

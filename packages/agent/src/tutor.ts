@@ -38,9 +38,12 @@ export async function guideTurn(
   return chat(config, messages, 3072);
 }
 
-export type JudgeResult = { passed: boolean; feedback: string };
+export type JudgeResult =
+  | { readonly verdict: "pass" | "fail"; readonly feedback: string }
+  | { readonly verdict: "unavailable"; readonly reason: "model_error"; readonly detail: string };
 
-/** quiz / feynman 评分。返回结构化结果，JSON 解析失败给 fail-safe。 */
+/** quiz / feynman 评分。返回三态结果：pass / fail 是判定；unavailable = LLM 调用失败或
+ * 输出无法解析（重试一次后仍然）——那是判分器故障，不是学生答错。LLM 错误不向外抛。 */
 export async function judge(
   config: LlmConfig,
   question: string,
@@ -66,18 +69,21 @@ ${reference}`,
     },
     { role: "user", content: `问题：${question}\n\n学生作答：\n${userAnswer}` },
   ];
-  // reasoning 模型的思考也占 token：截断在思考阶段就永远出不了 JSON
-  const raw = await chat(config, messages, 6000);
-  const parsed = parseJudgeJson(raw);
-  if (parsed.feedback.includes("无法解析")) {
+  try {
+    // reasoning 模型的思考也占 token：截断在思考阶段就永远出不了 JSON
+    const parsed = parseJudgeJson(await chat(config, messages, 6000));
+    if (parsed.verdict !== "unavailable") return parsed;
     // 思考过长截断 → 重试一次（reasoning 模型二次采样通常更短）
-    const retry = parseJudgeJson(await chat(config, messages, 6000));
-    return retry;
+    return parseJudgeJson(await chat(config, messages, 6000));
+  } catch (e) {
+    // 网络错误 / 非 2xx / 空内容：没有产生判定
+    const message = e instanceof Error ? e.message : String(e);
+    return { verdict: "unavailable", reason: "model_error", detail: message.slice(0, 300) };
   }
-  return parsed;
 }
 
-/** 从模型输出（可能含 reasoning 草稿、多个 JSON 片段）提取最后一个有效 judge JSON。 */
+/** 从模型输出（可能含 reasoning 草稿、多个 JSON 片段）提取最后一个有效 judge JSON；
+ * 一个都没有 = 没有判定（unavailable），而不是 fail。 */
 export function parseJudgeJson(raw: string): JudgeResult {
   // 收集所有顶层平衡 JSON 候选，从后往前找第一个含 passed 布尔值的
   const cands: string[] = [];
@@ -101,7 +107,7 @@ export function parseJudgeJson(raw: string): JudgeResult {
       const parsed = JSON.parse(c) as { passed?: unknown; feedback?: unknown };
       if (typeof parsed.passed === "boolean") {
         return {
-          passed: parsed.passed,
+          verdict: parsed.passed ? "pass" : "fail",
           feedback: typeof parsed.feedback === "string" ? parsed.feedback.slice(0, 300) : "",
         };
       }
@@ -109,5 +115,5 @@ export function parseJudgeJson(raw: string): JudgeResult {
       // 尝试下一个候选
     }
   }
-  return { passed: false, feedback: `judge 输出无法解析：${raw.slice(0, 200)}` };
+  return { verdict: "unavailable", reason: "model_error", detail: `judge 输出无法解析：${raw.slice(0, 200)}` };
 }

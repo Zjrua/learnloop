@@ -5,6 +5,7 @@
  *   - mastery 状态 = 根会话上的 rewindable conversation doc（可按 entry 回读历史）
  *   - 学习对话 = conversation + entries
  *   - check 证据 = mastery doc 里的 evidence 数组（追加式）
+ *   - 判分故障（unavailable）= UnjudgedDoc（session 级）：证据链只存真实判定，故障另记，status 据此提示重检
  */
 
 // chord 1.6 起根入口不再转出 context 子模块（pi-durable 自身也从这里引）
@@ -16,7 +17,7 @@ import type {
   Session,
 } from "@earendil-works/pi-durable";
 import { defineDoc } from "@earendil-works/pi-durable";
-import type { CheckType } from "@learnloop/core";
+import type { CheckType, UnavailableReason } from "@learnloop/core";
 
 /** 单个原子的掌握记录（存在 MasteryDoc 中，键 = atom id）。可变 JSON 形态（defineDoc 约束）。 */
 export type EvidenceEntry = {
@@ -46,6 +47,31 @@ export const MasteryDoc = defineDoc<MasteryValue>({
   checkpointWhen: () => false,
   initial: (): MasteryValue => ({}),
 });
+
+/** 未判定记录（UnjudgedDoc 中键 = atom id）。只存「仍未判定」的项：同一原子同一 check 类型只留最新一条。 */
+export type UnjudgedEntry = {
+  at: string; // ISO 日期
+  check: string;
+  reason: UnavailableReason;
+  detail: string;
+};
+
+export type UnjudgedValue = { [atomId: string]: UnjudgedEntry[] };
+
+export const UnjudgedDoc = defineDoc<UnjudgedValue>({
+  kind: "learnloop.unjudged",
+  version: 1,
+  scope: "session", // 全库一份，不挂在根会话上
+  checkpointWhen: () => false,
+  initial: (): UnjudgedValue => ({}),
+});
+
+/** 去掉某原子下与 check 同类型的未判定条目；清空后返回 undefined（文档里不留空数组）。 */
+function withoutCheck(entries: UnjudgedEntry[] | undefined, check: string): UnjudgedEntry[] | undefined {
+  if (entries === undefined) return undefined;
+  const rest = entries.filter((e) => e.check !== check);
+  return rest.length > 0 ? rest : undefined;
+}
 
 /** LearnLoop 工作区：持有一个 durable Session 和根会话。 */
 export class Workspace {
@@ -83,8 +109,15 @@ export class Workspace {
     return (await this.session.snapshotAsOf(MasteryDoc, this.rootConversationId, entryId, this.#ctx)) ?? {};
   }
 
+  /** 读当前未判定项（键 = atom id；不存在返回空对象）。 */
+  async unjudged(): Promise<UnjudgedValue> {
+    return (await this.session.snapshot(UnjudgedDoc, this.#ctx)) ?? {};
+  }
+
   /** 记录一条 check 证据并更新状态。passed→按规则推进 state。
-   * at：证据日期（YYYY-MM-DD），默认今天；历史导入时传实际完成日。 */
+   * at：证据日期（YYYY-MM-DD），默认今天；历史导入时传实际完成日。
+   * 有了真实判定就不再「未判定」：同一个 commit 里清掉该原子同类型 check 的未判定条目，
+   * CLI check / import-done / scripts/record-check.mts 三条写路径因此行为一致。 */
   async recordEvidence(
     atomId: string,
     check: CheckType,
@@ -121,6 +154,27 @@ export class Workspace {
         ...(lastPassedAt === undefined ? {} : { lastPassedAt }),
       };
       m[atomId] = record;
+
+      const u = await tx.doc(UnjudgedDoc);
+      const pending = withoutCheck(u[atomId], check);
+      if (pending === undefined) delete u[atomId];
+      else u[atomId] = pending;
+    }, this.#ctx);
+  }
+
+  /** 登记一次判分故障——没有产生判定，不是证据：mastery 与「连续 2 次通过」计数都不动。
+   * 同一原子同一 check 类型只留最新一条。at：ISO 日期，默认今天。 */
+  async recordUnjudged(
+    atomId: string,
+    check: string,
+    reason: UnavailableReason,
+    detail: string,
+    at?: string,
+  ): Promise<void> {
+    const today = at ?? new Date().toISOString().slice(0, 10);
+    await this.session.commit(async (tx) => {
+      const u = await tx.doc(UnjudgedDoc);
+      u[atomId] = [...(withoutCheck(u[atomId], check) ?? []), { at: today, check, reason, detail }];
     }, this.#ctx);
   }
 

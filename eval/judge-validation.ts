@@ -88,10 +88,15 @@ export function buildValidationSet(): ValSample[] {
 }
 
 export type JudgeValResult = {
+  /** 只统计已判定（pass / fail）的样本 */
   readonly confusion: { tp: number; fp: number; fn: number; tn: number };
   readonly metrics: ReturnType<typeof judgeMetrics>;
   readonly kappa: number;
   readonly degenerateBaseline: ReturnType<typeof judgeMetrics>;
+  /** judge 返回 unavailable（判分器自身故障）的样本：不计入混淆矩阵 / κ / 退化基线，单独计数 */
+  readonly unavailable: number;
+  readonly unavailableIds: readonly string[];
+  /** 已判定样本的逐条结果（不含 unavailable 的） */
   readonly samples: readonly {
     id: string;
     label: boolean;
@@ -112,9 +117,15 @@ export async function runJudgeValidation(
   let fn = 0;
   let tn = 0;
   const rows: JudgeValResult["samples"][number][] = [];
+  const unavailableIds: string[] = [];
   for (const s of samples) {
     const r = await judge(llm, s.question, s.reference, s.answer);
-    const predictedPass = r.passed;
+    // 判分器故障不是误判：不进矩阵，否则 LLM 抖动会被算成 fail，污染 accuracy / κ
+    if (r.verdict === "unavailable") {
+      unavailableIds.push(s.id);
+      continue;
+    }
+    const predictedPass = r.verdict === "pass";
     // 正类 = fail（有缺陷）
     if (s.label === false && !predictedPass) tp += 1;
     else if (s.label === true && !predictedPass) fp += 1;
@@ -122,13 +133,19 @@ export async function runJudgeValidation(
     else tn += 1;
     rows.push({ id: s.id, label: s.label, predicted: predictedPass, ok: s.label === predictedPass, feedback: r.feedback, ...(s.defect === undefined ? {} : { defect: s.defect }) });
   }
-  const labels = samples.map((s) => s.label);
+  if (rows.length === 0) {
+    throw new Error(`没有已判定样本（${unavailableIds.length} 个全部 unavailable），无法计算混淆矩阵与 κ`);
+  }
+  const labels = rows.map((r) => r.label);
   const preds = rows.map((r) => r.predicted);
   return {
     confusion: { tp, fp, fn, tn },
     metrics: judgeMetrics({ tp, fp, fn, tn }),
     kappa: cohensKappa(labels, preds),
-    degenerateBaseline: judgeMetrics({ tp: 0, fp: 0, fn: 12, tn: 12 }),
+    // 退化基线「永远 pass」：已判定样本里 should-fail 的全记 fn（tp + fn），should-pass 的全记 tn（fp + tn）
+    degenerateBaseline: judgeMetrics({ tp: 0, fp: 0, fn: tp + fn, tn: fp + tn }),
+    unavailable: unavailableIds.length,
+    unavailableIds,
     samples: rows,
   };
 }
