@@ -9,6 +9,8 @@ tags:
 materials:
   - type: notebook
     ref: ../Interview_prep/study/eval/05_subjective_judge.ipynb
+  - type: url
+    ref: https://github.com/humanlayer/12-factor-agents/blob/main/content/factor-02-own-your-prompts.md
 check:
   type: feynman
   prompt: 讲清 judge 的 prompt 结构（rubric/评分尺度/证据引用）、位置偏差/长度偏差/自我偏好三类系统偏差及消解手段（换序/盲测/多

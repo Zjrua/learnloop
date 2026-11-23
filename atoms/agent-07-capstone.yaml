@@ -11,6 +11,10 @@ tags:
 materials:
   - type: notebook
     ref: ../Interview_prep/study/agent/07_capstone.ipynb
+  - type: url
+    ref: https://github.com/deepseek-ai/dsh-superagent-prototype/blob/main/docs/000-philosophy.md
+  - type: url
+    ref: https://github.com/deepseek-ai/dsh-superagent-prototype/blob/main/docs/001-domain.md
 check:
   type: feynman
   prompt: 复盘项目：讲清架构选型（哪些模块用了 MCP/记忆/规划）、一次端到端请求经过的所有组件、最难的三个工程决策与当时的备选方案。

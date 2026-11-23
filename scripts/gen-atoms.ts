@@ -19,6 +19,8 @@ type Row = {
   checkType: "quiz" | "feynman" | "code-problem" | "derivation";
   prompt: string;
   material: string;
+  /** 主 notebook 之外的补充素材（外部文章 / 设计文档的 url） */
+  extraMaterials?: { type: string; ref: string }[];
 };
 
 /** 仓库既有原子（deps 可指向它们） */
@@ -27,6 +29,10 @@ const EXISTING = new Set([
   "tree-recursion", "two-pointers", "softmax-derivation",
   "lc0015", "lc0042", "lc0053", "lc0070", "lc0102", "lc0104", "lc0141", "lc0146", "lc0206", "lc0215",
 ]);
+
+/** 外部补充素材的 url：仓库与分支写死，ROWS 里只写文件名 */
+const FA = (file: string) => ({ type: "url", ref: `https://github.com/humanlayer/12-factor-agents/blob/main/content/${file}.md` });
+const DSH = (file: string) => ({ type: "url", ref: `https://github.com/deepseek-ai/dsh-superagent-prototype/blob/main/docs/${file}.md` });
 
 const ROWS: Row[] = [
   // ========================= ml 线（D2L 主路径 00-06，28 篇） =========================
@@ -234,6 +240,7 @@ const ROWS: Row[] = [
     checkType: "feynman",
     prompt: "讲清 chat completions 的消息结构（system/user/assistant/tool 的组织方式）、流式增量的拼接、多轮对话为什么要全量重发历史；token 用量与上下文窗口的核算。",
     material: "../Interview_prep/study/agent/00_protocols.ipynb",
+    extraMaterials: [FA("factor-01-natural-language-to-tool-calls"), FA("factor-04-tools-are-structured-outputs")],
   },
   {
     slug: "agent-01-function-calling", title: "函数调用（tool_calls 协议）",
@@ -248,6 +255,7 @@ const ROWS: Row[] = [
     checkType: "feynman",
     prompt: "讲清 ReAct 的 Thought/Action/Observation 循环为什么优于纯 CoT（行动可验证、观察外置记忆）、循环的终止条件设计、与 while-loop agent 骨架的等价性。",
     material: "../Interview_prep/study/agent/02_react.ipynb",
+    extraMaterials: [FA("factor-08-own-your-control-flow"), FA("factor-10-small-focused-agents")],
   },
   {
     slug: "agent-03-mcp", title: "MCP（模型上下文协议）",
@@ -269,6 +277,7 @@ const ROWS: Row[] = [
     checkType: "feynman",
     prompt: "讲清 plan-then-execute 与反应式执行的取舍、子任务的状态机管理、失败重试与降级路径的设计；什么时候规划的开销不划算。",
     material: "../Interview_prep/study/agent/05_planning.ipynb",
+    extraMaterials: [FA("factor-03-own-your-context-window"), FA("appendix-13-pre-fetch"), DSH("000-philosophy"), DSH("001-domain")],
   },
   {
     slug: "agent-06-rag", title: "RAG（检索增强生成）",
@@ -283,6 +292,7 @@ const ROWS: Row[] = [
     checkType: "feynman",
     prompt: "复盘项目：讲清架构选型（哪些模块用了 MCP/记忆/规划）、一次端到端请求经过的所有组件、最难的三个工程决策与当时的备选方案。",
     material: "../Interview_prep/study/agent/07_capstone.ipynb",
+    extraMaterials: [DSH("000-philosophy"), DSH("001-domain")],
   },
   {
     slug: "agent-08-evaluation", title: "Agent 评测",
@@ -290,6 +300,7 @@ const ROWS: Row[] = [
     checkType: "feynman",
     prompt: "讲清 agent 评测与单轮 LLM 评测的差异（轨迹 vs 终态）、常用维度（任务完成率/工具调用正确性/成本延迟）、LLM-as-judge 在 agent 场景的坑。",
     material: "../Interview_prep/study/agent/08_evaluation.ipynb",
+    extraMaterials: [FA("factor-02-own-your-prompts"), DSH("001-domain")],
   },
 
   // ========================= eval 线（8 章，重开——全部新学） =========================
@@ -334,6 +345,7 @@ const ROWS: Row[] = [
     checkType: "feynman",
     prompt: "讲清 judge 的 prompt 结构（rubric/评分尺度/证据引用）、位置偏差/长度偏差/自我偏好三类系统偏差及消解手段（换序/盲测/多 judge）、与人工标注的一致性校准（Cohen's κ）。",
     material: "../Interview_prep/study/eval/05_subjective_judge.ipynb",
+    extraMaterials: [FA("factor-02-own-your-prompts")],
   },
   {
     slug: "eval-06-interactive-science", title: "交互式评测与科学工作流",
@@ -477,7 +489,7 @@ async function main(): Promise<void> {
       ...(r.deps.length > 0 ? { deps: r.deps.map((d) => `ka/${d}`) } : {}),
       estimate_min: r.estimateMin,
       tags: [r.line, ...r.tags],
-      materials: [{ type: "notebook", ref: r.material }],
+      materials: [{ type: "notebook", ref: r.material }, ...(r.extraMaterials ?? [])],
       check: { type: r.checkType, prompt: r.prompt },
     };
     await writeFile(join(atomsDir, `${r.slug}.yaml`), stringify(doc, { lineWidth: 100 }), "utf8");

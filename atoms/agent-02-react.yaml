@@ -9,6 +9,10 @@ tags:
 materials:
   - type: notebook
     ref: ../Interview_prep/study/agent/02_react.ipynb
+  - type: url
+    ref: https://github.com/humanlayer/12-factor-agents/blob/main/content/factor-08-own-your-control-flow.md
+  - type: url
+    ref: https://github.com/humanlayer/12-factor-agents/blob/main/content/factor-10-small-focused-agents.md
 check:
   type: feynman
   prompt: 讲清 ReAct 的 Thought/Action/Observation 循环为什么优于纯 CoT（行动可验证、观察外置记忆）、循环的终止条件设计、与 while-loop

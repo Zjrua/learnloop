@@ -9,6 +9,14 @@ tags:
 materials:
   - type: notebook
     ref: ../Interview_prep/study/agent/05_planning.ipynb
+  - type: url
+    ref: https://github.com/humanlayer/12-factor-agents/blob/main/content/factor-03-own-your-context-window.md
+  - type: url
+    ref: https://github.com/humanlayer/12-factor-agents/blob/main/content/appendix-13-pre-fetch.md
+  - type: url
+    ref: https://github.com/deepseek-ai/dsh-superagent-prototype/blob/main/docs/000-philosophy.md
+  - type: url
+    ref: https://github.com/deepseek-ai/dsh-superagent-prototype/blob/main/docs/001-domain.md
 check:
   type: feynman
   prompt: 讲清 plan-then-execute 与反应式执行的取舍、子任务的状态机管理、失败重试与降级路径的设计；什么时候规划的开销不划算。
