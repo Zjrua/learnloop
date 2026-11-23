@@ -19,16 +19,13 @@
 
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { backup, DatabaseSync } from "node:sqlite";
 import { parse, stringify } from "yaml";
 import { deriveStates, type Atom, type Graph, type MasteryState } from "@learnloop/core";
-import { Workspace, type AtomMastery, type MasteryValue } from "@learnloop/durable";
+import { openSnapshot, type AtomMastery, type MasteryValue } from "@learnloop/durable";
 import { planDay, scheduleOf } from "@learnloop/agent";
-import { createSession } from "@earendil-works/pi-durable";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { loadAtoms } from "../packages/cli/src/loader.ts";
 
 const DAY_MS = 86_400_000;
@@ -144,25 +141,12 @@ function parseOptions(argv: readonly string[]): Options {
 
 async function readMastery(db: string): Promise<MasteryValue> {
   if (!existsSync(db)) return {};
-  // pi-durable 1.5 的 Session/SQLite storage 无 readOnly；schema 迁移与 WAL 写入只能落在副本上。
-  const tempDir = await mkdtemp(join(tmpdir(), "learnloop-export-"));
+  // 只读快照：schema 迁移与 WAL 写入只落在副本上，真库不被写（见 packages/durable/src/snapshot.ts）
+  const reader = await openSnapshot(db);
   try {
-    const snapshot = join(tempDir, "learnloop.sqlite");
-    const source = new DatabaseSync(db, { readOnly: true });
-    try {
-      await backup(source, snapshot);
-    } finally {
-      source.close();
-    }
-    const { openNodeSqliteStorage } = await import("@earendil-works/pi-durable/storage/sqlite/node");
-    const workspace = await Workspace.open(createSession(await openNodeSqliteStorage(snapshot)), BACKGROUND_CONTEXT);
-    try {
-      return await workspace.mastery();
-    } finally {
-      await workspace.close();
-    }
+    return await reader.mastery();
   } finally {
-    await rm(tempDir, { recursive: true, force: true });
+    await reader.close();
   }
 }
 
