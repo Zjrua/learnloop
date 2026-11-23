@@ -35,7 +35,8 @@ learnloop status
 learnloop plan
 ```
 
-其余命令（next / study / check / review / settle / import-done）与全部选项见 `learnloop help`。
+`status` 默认只列需要你处理的事（今日计划、到期复习、未判定项与健康异常），`status --all` 看全部原子；
+`history <slug>` 看单个原子的证据链。其余命令（next / study / check / review / settle / import-done）与全部选项见 `learnloop help`。
 study / check / settle 需要 LLM 配置：`.env.omlx`（本地 oMLX，优先）→ `.env` → `.env.local`，
 键为 `LEARNLOOP_BASE_URL` / `LEARNLOOP_API_KEY` / `LEARNLOOP_MODEL`。
 
@@ -52,7 +53,7 @@ check:
   verify: python ../Interview_prep/leetcode/code/0053_maximum-subarray.py
 ```
 
-掌握规则：**连续 2 次同类型 check 通过 → done**。证据链全量存 durable（rewindable，可回读任意时点）。
+掌握规则：**连续 2 次同类型 check 通过 → done**。证据链全量存 durable（rewindable，可回读任意时点）。判分故障（LLM 不可用等）不记证据，`status` 会提示重检。
 
 ## 状态推导
 

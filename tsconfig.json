@@ -23,6 +23,7 @@
     "packages/*/test/**/*.ts",
     "scripts/**/*.ts",
     "scripts/**/*.mts",
-    "eval/**/*.ts"
+    "eval/**/*.ts",
+    "tests/**/*.ts"
   ]
 }
