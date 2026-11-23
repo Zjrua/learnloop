@@ -2,7 +2,7 @@
 
 import { createInterface } from "node:readline/promises";
 import type { Atom } from "@learnloop/core";
-import type { Workspace } from "@learnloop/durable";
+import type { AtomMastery, Workspace } from "@learnloop/durable";
 import { type LlmConfig, type LlmMessage } from "./llm.ts";
 import { guideTurn, judge, type JudgeResult } from "./tutor.ts";
 import { runCheck } from "./check.ts";
@@ -48,6 +48,21 @@ export class Input {
   }
 }
 
+/** mastery 状态行：fail 反馈是「该补什么」的最佳信号，随 prompt 进 tutor。 */
+export function buildMasteryLine(record: AtomMastery | undefined): string {
+  if (record === undefined) return "未开始（首次学习）";
+  const last = record.evidence.at(-1)?.passed === true ? "通过" : "未通过";
+  let line = `${record.state}，已有 ${record.evidence.length} 条证据，最近: ${last}`;
+  const failNotes = record.evidence
+    .filter((e) => !e.passed && e.note !== undefined && e.note !== "")
+    .slice(-2)
+    .map((e) => e.note);
+  if (failNotes.length > 0) {
+    line += `\n此前未通过的反馈（教学时优先补这些弱项）：\n${failNotes.map((n) => `- ${n}`).join("\n")}`;
+  }
+  return line;
+}
+
 /** study：多轮陪学对话。/check 退出并进入检验，/quit 直接退出。 */
 export async function studyCommand(
   atom: Atom,
@@ -57,10 +72,7 @@ export async function studyCommand(
 ): Promise<void> {
   const mastery = await workspace.mastery();
   const record = mastery[atom.id];
-  const masteryLine =
-    record === undefined
-      ? "未开始（首次学习）"
-      : `${record.state}，已有 ${record.evidence.length} 条证据，最近: ${record.evidence.at(-1)?.passed === true ? "通过" : "未通过"}`;
+  const masteryLine = buildMasteryLine(record);
 
   console.log(`\n📚 ${atom.title} [${atom.kind}] — ${masteryLine}`);
   console.log(`   检验标准: ${atom.check.prompt}`);
