@@ -3,6 +3,7 @@
 import { createInterface } from "node:readline/promises";
 import type { Atom, Verdict } from "@learnloop/core";
 import type { AtomMastery, Workspace } from "@learnloop/durable";
+import { condenseHistory, EMPTY_SUMMARY } from "./history.ts";
 import { type LlmConfig, type LlmMessage } from "./llm.ts";
 import { guideTurn, judge } from "./tutor.ts";
 import { runCheck, type CheckContext, type CheckOutcome } from "./check.ts";
@@ -63,7 +64,7 @@ export function buildMasteryLine(record: AtomMastery | undefined): string {
   return line;
 }
 
-/** study：多轮陪学对话。/check 退出并进入检验，/quit 直接退出。 */
+/** study：多轮陪学对话。/hint 要提示，/check 退出并进入检验，/quit 直接退出。 */
 export async function studyCommand(
   atom: Atom,
   workspace: Workspace,
@@ -76,7 +77,7 @@ export async function studyCommand(
 
   console.log(`\n📚 ${atom.title} [${atom.kind}] — ${masteryLine}`);
   console.log(`   检验标准: ${atom.check.prompt}`);
-  console.log(`   命令: /check 进入检验 · /quit 退出\n`);
+  console.log(`   命令: /hint 要提示 · /check 进入检验 · /quit 退出\n`);
 
   const conversationId = await workspace.newConversation();
   await workspace.appendEntry(conversationId, "meta", [
@@ -84,6 +85,20 @@ export async function studyCommand(
   ]);
 
   const history: LlmMessage[] = [];
+  let summaryState = EMPTY_SUMMARY;
+  /** 一轮师生对话：整理上下文（窗口 + 学生画像）→ 问导师 → 记入 history 与 durable 会话。
+   *  shown 是写进记录的用户输入，asked 是实际问导师的话（/hint 时两者不同）。 */
+  const converse = async (shown: string, asked: string): Promise<string> => {
+    const { recent, state } = await condenseHistory(llm, history, summaryState);
+    summaryState = state;
+    const reply = await guideTurn(llm, atom, recent, asked, masteryLine, summaryState.summary);
+    history.push({ role: "user", content: shown }, { role: "assistant", content: reply });
+    await workspace.appendEntry(conversationId, "turn", [
+      { role: "user", content: shown },
+      { role: "assistant", content: reply },
+    ]);
+    return reply;
+  };
   const input = new Input();
   for (;;) {
     const line = await input.ask("你> ");
@@ -102,12 +117,11 @@ export async function studyCommand(
       await runCheckFlow(atom, workspace, llm, atomsDir, input);
       break;
     }
-    const reply = await guideTurn(llm, atom, history, line, masteryLine);
-    history.push({ role: "user", content: line }, { role: "assistant", content: reply });
-    await workspace.appendEntry(conversationId, "turn", [
-      { role: "user", content: line },
-      { role: "assistant", content: reply },
-    ]);
+    // /hint 是中性求助：只给方向，不落任何证据，按普通对话记录
+    const reply =
+      line === "/hint"
+        ? await converse("/hint", "（学生卡住了，请求一条提示。只给方向性提示或一个引导问题。）")
+        : await converse(line, line);
     console.log(`\n导师> ${reply}\n`);
   }
   input.close();

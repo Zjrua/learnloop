@@ -29,10 +29,13 @@ export async function guideTurn(
   history: readonly LlmMessage[],
   userMessage: string,
   masteryLine: string,
+  summary?: string,
 ): Promise<string> {
+  // 窗口由调用方裁（见 history.ts 的 condenseHistory）：这里拿到什么就送什么
   const messages: LlmMessage[] = [
     { role: "system", content: studySystemPrompt(atom, masteryLine) },
-    ...history.slice(-16),
+    ...(summary === undefined ? [] : [{ role: "user" as const, content: `（此前对话摘要）\n${summary}` }]),
+    ...history,
     { role: "user", content: userMessage },
   ];
   return chat(config, messages, 3072);
