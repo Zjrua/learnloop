@@ -7,7 +7,8 @@
  *   - check 证据 = mastery doc 里的 evidence 数组（追加式）
  */
 
-import type { Context } from "@earendil-works/chord";
+// chord 1.6 起根入口不再转出 context 子模块（pi-durable 自身也从这里引）
+import type { Context } from "@earendil-works/chord/context";
 import type {
   ConversationId,
   EntryId,

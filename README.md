@@ -70,4 +70,4 @@ check:
 
 ## 技术底座
 
-- [pi](https://github.com/franekp/pi) `@earendil-works/pi-durable@1.5.0`：durable conversation/task/document runtime（SQLite 后端，原子 commit，rewindable as-of 读；readOnly 视图与 durable sleeps 为 M6/M7 预留机制）
+- [pi](https://github.com/franekp/pi) `@earendil-works/pi-durable@1.6.0`：durable conversation/task/document runtime（SQLite 后端，原子 commit，rewindable as-of 读；durable sleeps / signals 为 M7 预留机制）
