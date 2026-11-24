@@ -441,10 +441,19 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
     "你是 LearnLoop 的学习助手，在聊天通道里陪学生。用中文回答，简洁直接；不确定就说不确定。" +
     "学生想做题、看计划、丢链接时，提醒可以用命令：「来一题」「计划」「状态」，或直接发链接。";
 
-  async function chatWorker(threadKey: string, text: string): Promise<string> {
+  /** viaVoice：这条消息是学生发的语音转写出来的。模型只看得到文字，不告诉它的话，
+   *  学生问「你能收到我的语音吗」，它会照着「我只看得到文字」回答。 */
+  const VOICE_NOTE =
+    "学生这条消息是一段语音，已经转成了下面的文字——他在用语音跟你说话，你也收到了。" +
+    "别说你收不到语音；只有转写内容本身不清楚时，才请他打字或再说一遍。";
+
+  async function chatWorker(threadKey: string, text: string, viaVoice: boolean): Promise<string> {
     const history = chatHistory.get(threadKey) ?? [];
     const messages: LlmMessage[] = [
       { role: "system", content: CHAT_SYSTEM },
+      ...(viaVoice
+        ? [{ role: "system" as const, content: VOICE_NOTE }]
+        : []),
       ...history.slice(-12),
       { role: "user", content: text },
     ];
@@ -495,7 +504,7 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
   }
 
   /** 路由并分派。返回「回答投给了哪道题」（没有则是 undefined）。 */
-  async function process(threadKey: string, text: string, rerouted: boolean): Promise<TaskId | undefined> {
+  async function process(threadKey: string, text: string, rerouted: boolean, viaVoice: boolean): Promise<TaskId | undefined> {
     const open = (await workspace.threadRoutes())[threadKey];
     const decision = await route(deps.assessor, { text, hasAudio: false, asked: open !== undefined });
 
@@ -510,7 +519,7 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
           const routes = await tx.doc(ThreadRouteDoc);
           if (routes[threadKey]?.taskId === open!.taskId) delete routes[threadKey];
         }, ctx);
-        if (!rerouted) return process(threadKey, text, true);
+        if (!rerouted) return process(threadKey, text, true, viaVoice);
         return undefined;
       }
       if (result === "duplicate") await say(threadKey, "这道题已经收到回答了，正在判。");
@@ -533,7 +542,7 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
         await stopAsk(threadKey);
         break;
       case "chat":
-        await say(threadKey, await chatWorker(threadKey, text));
+        await say(threadKey, await chatWorker(threadKey, text, viaVoice));
         break;
       case "ingest":
         await say(threadKey, await deps.ingest(intent.url));
@@ -602,7 +611,7 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
     // 转写出来的文字按普通文字消息路由：有题在等就是回答，否则可以是「停」「来一题」这样的命令，也可以是问答
     let answered: TaskId | undefined;
     try {
-      if (!skip) answered = await process(msg.threadKey, text, false);
+      if (!skip) answered = await process(msg.threadKey, text, false, msg.audio !== undefined);
     } catch (e) {
       log(`处理消息出错：${(e as Error).message}`);
       await say(msg.threadKey, `处理这条消息时出了点问题：${(e as Error).message}`);

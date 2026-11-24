@@ -7,7 +7,7 @@ import { createSession } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { buildGraph, parseAtom } from "@learnloop/core";
 import { OutboxDoc, RhythmDoc, ThreadRouteDoc, UnjudgedDoc, Workspace, type OutboxItem, type RhythmValue } from "@learnloop/durable";
-import type { JudgeResult, LlmConfig } from "@learnloop/agent";
+import type { JudgeResult, LlmConfig, LlmMessage } from "@learnloop/agent";
 import { MAX_SEND_ATTEMPTS, startDaemon, type Daemon } from "../src/daemon.ts";
 import type { Channel, InboundMessage } from "../src/channel.ts";
 import { IGNORED_COOLDOWN_MS, SETTLE_GRACE_MS } from "../src/rhythm.ts";
@@ -107,6 +107,8 @@ async function fixture(): Promise<{
   retry: { armed(): number; fire(): Promise<number | undefined> };
   /** voice：none = 没配语音识别；否则是转写桩 */
   open(opts?: { unknownHome?: boolean; ttlMs?: number; voice?: VoiceStub }): Promise<Daemon>;
+  /** 问答每次收到的消息（含 system） */
+  chatInputs: readonly (readonly LlmMessage[])[];
 }> {
   const dir = mkdtempSync(join(tmpdir(), "learnloop-daemon-"));
   dirs.push(dir);
@@ -114,6 +116,7 @@ async function fixture(): Promise<{
   const clock = new FakeClock();
   const channel = new FakeChannel();
   const logs: string[] = [];
+  const chatInputs: LlmMessage[][] = [];
 
   // 先用普通的 Workspace 铺一个「A 已掌握且到期、B 学过没通过」的库
   const ws = await Workspace.open(createSession(await openNodeSqliteStorage(db)), BACKGROUND_CONTEXT);
@@ -155,7 +158,10 @@ async function fixture(): Promise<{
       onLog: (line) => logs.push(line),
       overrides: {
         judge: stubJudge,
-        chat: async (messages) => `答：${messages.at(-1)?.content ?? ""}`,
+        chat: async (messages) => {
+          chatInputs.push([...messages]);
+          return `答：${messages.at(-1)?.content ?? ""}`;
+        },
         assessor: async (text) => ({ intent: text.includes("学") ? "learn" : "chat", reason: "stub" }),
         ingest: async (url) => `已拆解 ${url}`,
         ...(voice === "none" ? {} : { transcriber: voice }),
@@ -180,7 +186,7 @@ async function fixture(): Promise<{
     latest = daemon;
     return daemon;
   };
-  return { dir, db, clock, channel, logs, retry, open };
+  return { dir, db, clock, channel, logs, retry, open, chatInputs };
 }
 
 const msg = (id: string, text: string, extra: Partial<InboundMessage> = {}): InboundMessage => ({ id, threadKey: THREAD, text, ...extra });
@@ -259,6 +265,21 @@ describe("daemon：学生主动来（不受门禁约束）", () => {
     await daemon.inbound(msg("v1", "", { audio: VOICE }));
     expect(channel.texts()).toEqual([expect.stringContaining("还没配置语音识别")]);
     expect(channel.texts()[0]).not.toContain("这道题还开着");
+  });
+
+  it("没有题在等时收到语音：转写出来的话进问答，并告诉模型这是语音（别让它以为自己没收到）", async () => {
+    const { open, channel, chatInputs } = await fixture();
+    const daemon = await open();
+    await daemon.inbound(msg("v1", "", { audio: VOICE }));
+    await daemon.inbound(msg("t1", "你能收到我的语音吗"));
+    expect(channel.texts().slice(0, 2)).toEqual(["🎙️ 听到：对的回答", "答：对的回答"]);
+
+    expect(chatInputs).toHaveLength(2);
+    const notes = (messages: readonly LlmMessage[]): string[] =>
+      messages.filter((m) => m.role === "system").map((m) => m.content);
+    expect(notes(chatInputs[0]!).some((c) => c.includes("语音"))).toBe(true);
+    // 打字发来的不带这条说明
+    expect(notes(chatInputs[1]!).some((c) => c.includes("语音"))).toBe(false);
   });
 
   it("「停」放弃这道题；重复的消息 id 只处理一次", async () => {
