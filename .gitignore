@@ -6,3 +6,4 @@ dist/
 .env
 .env.omlx
 .zcode/
+.env.local
