@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { FeishuChannel } from "../src/feishu.ts";
-import { createFeishuChannel, describeError, loadFeishuConfig, parseEvent } from "../src/feishu.ts";
+import { describeError } from "../src/errors.ts";
+import { createFeishuChannel, loadFeishuConfig, parseEvent } from "../src/feishu.ts";
 
 const CONFIG = { appId: "cli_x", appSecret: "sec", defaultChatId: "oc_chat" };
 

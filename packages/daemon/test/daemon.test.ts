@@ -6,7 +6,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createSession } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { buildGraph, parseAtom } from "@learnloop/core";
-import { OutboxDoc, RhythmDoc, ThreadRouteDoc, Workspace, type OutboxItem, type RhythmValue } from "@learnloop/durable";
+import { OutboxDoc, RhythmDoc, ThreadRouteDoc, UnjudgedDoc, Workspace, type OutboxItem, type RhythmValue } from "@learnloop/durable";
 import type { JudgeResult, LlmConfig } from "@learnloop/agent";
 import { MAX_SEND_ATTEMPTS, startDaemon, type Daemon } from "../src/daemon.ts";
 import type { Channel, InboundMessage } from "../src/channel.ts";
@@ -631,6 +631,105 @@ describe("daemon：发件箱投递", () => {
 
     expect(channel.texts()).toEqual([expect.stringContaining("今日计划"), "后进来的"]);
     expect(await outboxOf(daemon)).toEqual([]);
+  });
+});
+
+describe("daemon 与终端里的命令共用一个库", () => {
+  /** 让出事件循环：daemon 用完文档就丢（documentRetentionMs: 0），丢的动作在事件循环的空档里做 */
+  const breathe = async (): Promise<void> => {
+    for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+  };
+
+  it("终端里学了习、记了证据：daemon 读到的是新的，它之后记的证据不盖掉终端里的", async () => {
+    const { open, channel, db } = await fixture();
+    const daemon = await open();
+    await daemon.inbound(msg("s0", "状态")); // daemon 先读过一遍证据链
+
+    // 终端里的 learnloop study / check 是另一个进程：新建学习对话、追加 entry（各占一个 id）、记证据
+    const cli = await Workspace.open(createSession(await openNodeSqliteStorage(db)), BACKGROUND_CONTEXT);
+    const study = await cli.newConversation();
+    await cli.appendEntry(study, "turn", [{ role: "user", content: "讲一下 A" }]);
+    await cli.recordEvidence(A.id, "feynman", true, "终端里通过", "2026-10-15");
+    await cli.close();
+    await breathe();
+    expect((await daemon.workspace.mastery())[A.id]?.evidence.map((e) => e.note)).toEqual(["first", "终端里通过"]);
+
+    // daemon 照常出题、判分：发的 id 不和终端里的会话撞，证据接在终端那条后面
+    await daemon.inbound(msg("q1", "来一题"));
+    expect(channel.texts().at(-1)).toContain("到期 A");
+    await daemon.inbound(msg("a1", "这是对的"));
+    expect(channel.texts().at(-1)).toContain("✅ 通过");
+
+    const after = await Workspace.open(createSession(await openNodeSqliteStorage(db)), BACKGROUND_CONTEXT);
+    expect((await after.mastery())[A.id]?.evidence.map((e) => e.note)).toEqual(["first", "终端里通过", "很好"]);
+    await after.close();
+  });
+
+  it("daemon 启动时把 learnloop 自己的文档一次建齐", async () => {
+    const { open, db } = await fixture();
+    await open();
+    const plain = await Workspace.open(createSession(await openNodeSqliteStorage(db)), BACKGROUND_CONTEXT);
+    expect((await plain.session.snapshot(RhythmDoc, BACKGROUND_CONTEXT))).toBeDefined();
+    expect((await plain.session.snapshot(ThreadRouteDoc, BACKGROUND_CONTEXT))).toBeDefined();
+    expect((await plain.session.snapshot(OutboxDoc, BACKGROUND_CONTEXT))).toBeDefined();
+    expect((await plain.session.snapshot(UnjudgedDoc, BACKGROUND_CONTEXT))).toBeDefined();
+    await plain.close();
+  });
+
+  it("同一个库同一时刻只能有一个 daemon：第二个起不来，并说清楚是谁占着", async () => {
+    const { open } = await fixture();
+    const first = await open();
+    await expect(open()).rejects.toThrow(/另一个 daemon 正在用这个库/);
+    await first.close();
+    daemons.pop();
+    await open(); // 第一个关掉之后就能起了
+  });
+
+  it("会话报废（存储层出了事）：说清楚原因、通知接线的一方，处理消息不留下没人接的异常", async () => {
+    const { dir, db, channel, logs } = await fixture();
+    // 存储层从某一刻起每次写入都出错：pi-durable 把这当作致命错误，会话随之报废
+    let broken = false;
+    const real = await openNodeSqliteStorage(db);
+    const storage = new Proxy(real, {
+      get(target, property) {
+        if (property === "commit" && broken) {
+          return async () => {
+            throw new Error("disk I/O error");
+          };
+        }
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const failed: unknown[] = [];
+    const daemon = await startDaemon({
+      db,
+      atomsDir: dir,
+      graph,
+      channel,
+      llm: LLM,
+      storage,
+      ttlMs: TTL,
+      defaultThreadKey: THREAD,
+      onLog: (line) => logs.push(line),
+      onSessionFailed: (error) => failed.push(error),
+      overrides: {
+        judge: stubJudge,
+        chat: async (messages) => `答：${messages.at(-1)?.content ?? ""}`,
+        assessor: async (text) => ({ intent: text.includes("学") ? "learn" : "chat", reason: "stub" }),
+        ingest: async (url) => `已拆解 ${url}`,
+      },
+    });
+    daemons.push(daemon);
+
+    broken = true;
+    await daemon.inbound(msg("m1", "计划"));
+    // 只动发件箱的提交是延迟落盘的（pi-durable 最多压一秒）：存储层的错误要等它真的去写时才冒出来
+    for (let i = 0; i < 200 && failed.length === 0; i++) await new Promise((r) => setTimeout(r, 25));
+    expect(failed).toHaveLength(1);
+    expect(logs.some((l) => l.includes("daemon 的会话坏了") && l.includes("disk I/O error"))).toBe(true);
+    await expect(daemon.inbound(msg("m2", "状态"))).resolves.toBeUndefined();
+    expect(failed).toHaveLength(1);
   });
 });
 

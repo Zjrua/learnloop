@@ -10,10 +10,9 @@
 
 import { mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { Harness, createRegistry } from "@earendil-works/pi-durable";
 import type { Storage, TaskId } from "@earendil-works/pi-durable";
-import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { deriveStates, type Atom, type Graph } from "@learnloop/core";
 import {
@@ -44,9 +43,11 @@ import {
 } from "@learnloop/agent";
 import { llmAssessor } from "./assessor.ts";
 import type { Channel, InboundMessage } from "./channel.ts";
+import { describeError } from "./errors.ts";
 import { ingestReply, ingestUrl } from "./ingest.ts";
 import { inQuietHours } from "./rhythm.ts";
 import { route, type Assessor } from "./router.ts";
+import { acquireDaemonLock, openSharedStorage } from "./shared-db.ts";
 import {
   LoopTasks,
   SCHEDULER,
@@ -100,6 +101,8 @@ export type DaemonOptions = {
   /** 主动触达发到哪个话题。不传表示还不知道：学生第一次从通道发来「主场」会话的消息后记住 */
   readonly defaultThreadKey?: string;
   readonly onLog?: (line: string) => void;
+  /** 会话报废了：存储层拒绝了某次提交，这个进程不能再读写库。接线的一方据此收尾退出 */
+  readonly onSessionFailed?: (error: unknown) => void;
 };
 
 export type Daemon = {
@@ -204,6 +207,51 @@ function makeDeps(options: DaemonOptions): DaemonDeps {
 
 export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   const ctx = BACKGROUND_CONTEXT;
+  if (options.storage === undefined) await mkdir(dirname(options.db), { recursive: true });
+  // 同一个库同一时刻只能有一个 daemon，用库旁边的锁文件认 PID。测试里传入现成的存储，不认领。
+  const lock = options.storage === undefined ? await acquireDaemonLock(options.db) : undefined;
+  const registry = createRegistry();
+  registry.install(LoopTasks);
+  let harness: Harness;
+  try {
+    harness = await Harness.open(
+      options.storage ?? (await openSharedStorage(options.db)),
+      {
+        models: createModels(),
+        registry,
+        // 这个库不是 daemon 独占的：终端里的 learnloop 命令也在写它。读过的文档用完即丢，下次读回库里取——
+        // 否则 daemon 拿旧证据链判分再写回，会盖掉终端里刚记的证据（见 shared-db.ts）
+        settings: { documentRetentionMs: 0 },
+        ...(options.now === undefined ? {} : { now: options.now }),
+        ...(options.setTimer === undefined ? {} : { setTimer: options.setTimer }),
+      },
+      ctx,
+    );
+  } catch (e) {
+    await lock?.release();
+    throw e;
+  }
+  try {
+    const daemon = await bootDaemon(options, harness, ctx);
+    return {
+      ...daemon,
+      close: async () => {
+        try {
+          await daemon.close();
+        } finally {
+          await lock?.release();
+        }
+      },
+    };
+  } catch (e) {
+    await harness.close(ctx).catch(() => {});
+    await lock?.release();
+    throw e;
+  }
+}
+
+/** Harness 开好之后的接线：工作区、发件箱、入站、启动。 */
+async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context): Promise<Daemon> {
   const ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
   /** 主动触达的去向：显式配置的会话；空串表示还不知道，等学生第一次发来消息时记住 */
   const home0 = options.defaultThreadKey ?? "";
@@ -216,21 +264,15 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     return () => clearTimeout(timer);
   });
 
-  if (options.storage === undefined) await mkdir(dirname(options.db), { recursive: true });
-  const storage = options.storage ?? (await openNodeSqliteStorage(options.db));
-  const registry = createRegistry();
-  registry.install(LoopTasks);
-  const harness = await Harness.open(
-    storage,
-    {
-      models: createModels(),
-      registry,
-      ...(options.now === undefined ? {} : { now: options.now }),
-      ...(options.setTimer === undefined ? {} : { setTimer: options.setTimer }),
-    },
-    ctx,
-  );
   const workspace = await Workspace.open(harness, ctx);
+  // learnloop 自己的文档一次建齐：之后终端里的命令只会改已有的文档，不会抢在 daemon 前面占用 id（见 ALL_DOCS）
+  await workspace.ensureDocs();
+  // 会话一旦报废（存储层拒绝了某次提交），这个进程就不能再用了：说出来，交给接线的对方决定怎么退
+  void harness.closed.then((end) => {
+    if (end.kind !== "failed") return;
+    log(`daemon 的会话坏了，这个进程不能再用了，需要重启：${describeError(end.error)}`);
+    options.onSessionFailed?.(end.error);
+  });
   const deps = makeDeps(options);
   const rootId = workspace.rootConversationId;
 
@@ -587,8 +629,14 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   // 免得两个回答抢同一道题，或者两条回复挤在一起送丢一条。
   let chain: Promise<void> = Promise.resolve();
   const enqueue = (msg: InboundMessage): Promise<void> => {
-    const run = chain.then(() => inbound(msg));
-    chain = run.catch(() => {});
+    const run = chain
+      .then(() => inbound(msg))
+      .catch((e: unknown) => {
+        // 走到这里的只会是会话坏了之类的致命错误（处理消息时的普通错误在 inbound 里已经回给学生了）。
+        // 记下来，不让它变成没人处理的 rejection；进程退不退由 onSessionFailed 的接线决定。
+        log(`处理消息时出错：${describeError(e)}`);
+      });
+    chain = run;
     return run;
   };
 

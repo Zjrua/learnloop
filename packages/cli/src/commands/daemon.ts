@@ -38,6 +38,13 @@ export async function daemonCommand(ctx: CliContext): Promise<void> {
       fail("飞书通道需要 LEARNLOOP_FEISHU_APP_ID / _APP_SECRET（见 docs/usage.md「飞书通道」）");
     }
     const feishu = createFeishuChannel(config, { onLog: log });
+    // 会话报废时 daemon 会记一行原因并调用它：以非零状态码收尾退出，不做连着却什么都答不上来的僵尸
+    let stop: () => void = () => {};
+    const stopped = new Promise<void>((resolve) => {
+      stop = resolve;
+      process.once("SIGINT", resolve);
+      process.once("SIGTERM", resolve);
+    });
     const daemon = await startDaemon({
       db: ctx.db,
       atomsDir: ctx.atomsDir,
@@ -48,6 +55,10 @@ export async function daemonCommand(ctx: CliContext): Promise<void> {
       llm,
       ...(voice === undefined ? {} : { voice }),
       onLog: log,
+      onSessionFailed: () => {
+        process.exitCode = 1;
+        stop();
+      },
     });
     feishu.start();
     const rhythm = await daemon.workspace.rhythm();
@@ -56,10 +67,7 @@ export async function daemonCommand(ctx: CliContext): Promise<void> {
     if (rhythm.homeThreadKey === undefined) {
       console.log("还没指定主动触达发到哪：在单聊里给机器人发一条消息，它会记住那个会话。");
     }
-    await new Promise<void>((resolve) => {
-      process.once("SIGINT", resolve);
-      process.once("SIGTERM", resolve);
-    });
+    await stopped;
     feishu.stop();
     await daemon.close();
     return;
@@ -71,6 +79,8 @@ export async function daemonCommand(ctx: CliContext): Promise<void> {
       console.log(`\n📱 ${msg.text}\n`);
     },
   };
+  // 会话报废时关掉输入：循环随之结束，以非零状态码退出
+  let stop: () => void = () => {};
   const daemon = await startDaemon({
     db: ctx.db,
     atomsDir: ctx.atomsDir,
@@ -80,12 +90,17 @@ export async function daemonCommand(ctx: CliContext): Promise<void> {
     llm,
     ...(voice === undefined ? {} : { voice }),
     onLog: log,
+    onSessionFailed: () => {
+      process.exitCode = 1;
+      stop();
+    },
   });
   const rhythm = await daemon.workspace.rhythm();
   console.log(`daemon 已启动（通道 cli · 主动触达 ${modeLine(rhythm.mode)}${features}）`);
   console.log("直接打字；:audio <文件> 发语音；/quit 退出。\n");
 
   const rl = createInterface({ input: process.stdin, output: process.stderr });
+  stop = () => rl.close();
   let n = 0;
   try {
     for await (const line of rl) {

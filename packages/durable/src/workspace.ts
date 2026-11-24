@@ -169,6 +169,12 @@ export const OutboxDoc = defineDoc<OutboxValue>({
   initial: (): OutboxValue => ({ items: [] }),
 });
 
+/** learnloop 自己的 session 文档，一共这几种。daemon 启动时一次建齐（`Workspace.ensureDocs`）：
+ *  库不是 daemon 独占的，终端里的命令也会用；谁第一个用到一种文档，谁就替它新建一条持久化记录。
+ *  daemon 长开着的时候由终端那边来建，daemon 手里的 id 计数器就会落后（见 daemon 包的 shared-db.ts）。
+ *  新增一种文档必须登记在这里——有测试对着源码数 defineDoc 的个数。 */
+export const ALL_DOCS = [MasteryDoc, UnjudgedDoc, RhythmDoc, ThreadRouteDoc, OutboxDoc] as const;
+
 /** 去掉某原子下与 check 同类型的未判定条目；清空后返回 undefined（文档里不留空数组）。 */
 function withoutCheck(entries: UnjudgedEntry[] | undefined, check: string): UnjudgedEntry[] | undefined {
   if (entries === undefined) return undefined;
@@ -363,6 +369,21 @@ export class Workspace {
       this.#ctx,
     );
     return entry.id;
+  }
+
+  /** 把还没建的文档建起来，别的不动（ALL_DOCS 里每一种；有测试对着）。新建记录用的 id 来自进程内的计数器，
+   *  所以这件事只由 daemon 在启动时做一次；之后终端里的命令只会改已有的文档。 */
+  async ensureDocs(): Promise<void> {
+    await this.session.commit(
+      async (tx) => {
+        await tx.doc(MasteryDoc, this.rootConversationId);
+        await tx.doc(UnjudgedDoc);
+        await tx.doc(RhythmDoc);
+        await tx.doc(ThreadRouteDoc);
+        await tx.doc(OutboxDoc);
+      },
+      this.#ctx,
+    );
   }
 
   async close(): Promise<void> {

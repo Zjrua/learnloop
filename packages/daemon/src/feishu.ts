@@ -14,6 +14,7 @@
  * ⚠️ 这一层需要凭证才能端到端验证：逻辑有单测覆盖，SDK 调用有类型检查，真实收发见 docs/usage.md「飞书通道」。 */
 
 import { EventDispatcher, WSClient } from "@larksuiteoapi/node-sdk";
+import { describeError } from "./errors.ts";
 
 export type FeishuConfig = {
   readonly appId: string;
@@ -139,15 +140,6 @@ function unsupportedChat(event: unknown): string | undefined {
   if (inTopic || m.chat_type !== "p2p") return undefined;
   if (m.message_type === "text" || m.message_type === "audio") return undefined;
   return `feishu:chat:${m.chat_id}`;
-}
-
-/** 错误的说明。Node 的 fetch 在网络层失败时只有一句「fetch failed」，真正的原因（连接被重置、DNS…）在 cause 里。 */
-export function describeError(e: unknown): string {
-  const message = e instanceof Error ? e.message : String(e);
-  const cause = e instanceof Error ? (e.cause as { code?: string; message?: string } | undefined) : undefined;
-  if (cause === undefined || cause === null) return message;
-  const detail = cause.code ?? cause.message;
-  return detail === undefined ? message : `${message}（${detail}）`;
 }
 
 /** 飞书这两个错误码是请求里没带 token、或 token 无效：换一个新的再试一次就有救。 */

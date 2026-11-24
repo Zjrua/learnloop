@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
 import { MemoryStorage, createSession } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { Workspace } from "../src/workspace.ts";
+import { ALL_DOCS, MasteryDoc, OutboxDoc, RhythmDoc, ThreadRouteDoc, UnjudgedDoc, Workspace } from "../src/workspace.ts";
 
 const ctx = BACKGROUND_CONTEXT;
 
@@ -148,6 +149,29 @@ describe("Workspace 未判定项（判分故障 ≠ 证据）", () => {
     await w.recordEvidence("ka/a", "quiz", true);
     expect(await w.unjudged()).toEqual({});
     expect(Object.keys(await w.unjudged())).toHaveLength(0);
+    await w.close();
+  });
+});
+
+describe("ALL_DOCS 与 ensureDocs", () => {
+  it("workspace.ts 里每定义一种文档都登记在 ALL_DOCS 里", () => {
+    const source = readFileSync(new URL("../src/workspace.ts", import.meta.url), "utf8");
+    expect(source.match(/defineDoc</g)).toHaveLength(ALL_DOCS.length);
+  });
+
+  it("ensureDocs 把每一种都建起来，已有的内容不动", async () => {
+    const w = await openWorkspace();
+    await w.recordEvidence("ka/a", "quiz", true, "先记一条");
+    await w.ensureDocs();
+    const defined = async (): Promise<boolean[]> => [
+      (await w.session.snapshot(MasteryDoc, w.rootConversationId, ctx)) !== undefined,
+      (await w.session.snapshot(UnjudgedDoc, ctx)) !== undefined,
+      (await w.session.snapshot(RhythmDoc, ctx)) !== undefined,
+      (await w.session.snapshot(ThreadRouteDoc, ctx)) !== undefined,
+      (await w.session.snapshot(OutboxDoc, ctx)) !== undefined,
+    ];
+    expect(await defined()).toEqual(ALL_DOCS.map(() => true));
+    expect((await w.mastery())["ka/a"]?.evidence).toHaveLength(1);
     await w.close();
   });
 });
