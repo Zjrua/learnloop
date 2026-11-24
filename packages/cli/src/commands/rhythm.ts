@@ -42,7 +42,7 @@ export async function rhythmCommand(ctx: CliContext): Promise<void> {
   console.log(`免打扰 ${r.quietHours.start}–${r.quietHours.end} 点 · 每天上限 ${r.dailyCap} 次 · 连续没理会后退避 ${r.backoffHours} 小时\n`);
 
   if (r.observed.length > 0) {
-    console.log("影子决策（observe 模式下「本会推送什么」，最新在前）:");
+    console.log("影子决策（observe 模式：按 auto 的规则推演「推不推、推哪道」，最新在前）:");
     for (const o of [...r.observed].reverse().slice(0, 10)) {
       console.log(`  ${o.at.slice(0, 16).replace("T", " ")}  ${o.atomId.replace("ka/", "")}  ${o.reason}`);
     }
@@ -50,7 +50,7 @@ export async function rhythmCommand(ctx: CliContext): Promise<void> {
   }
   if (r.pushes.length > 0) {
     console.log("主动触达记录（最新在前）:");
-    const label = { answered: "已回答", ignored: "没理会", stopped: "主动放弃" } as const;
+    const label = { answered: "已回答", ignored: "没理会", stopped: "主动放弃", undelivered: "没送到" } as const;
     for (const p of [...r.pushes].reverse().slice(0, 10)) {
       console.log(`  ${p.at.slice(0, 16).replace("T", " ")}  ${p.atomId.replace("ka/", "")}  ${p.outcome === undefined ? "等回答" : label[p.outcome]}`);
     }

@@ -6,11 +6,12 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createSession } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { buildGraph, parseAtom } from "@learnloop/core";
-import { OutboxDoc, Workspace } from "@learnloop/durable";
+import { OutboxDoc, RhythmDoc, ThreadRouteDoc, Workspace, type OutboxItem, type RhythmValue } from "@learnloop/durable";
 import type { JudgeResult, LlmConfig } from "@learnloop/agent";
-import { startDaemon, type Daemon } from "../src/daemon.ts";
+import { MAX_SEND_ATTEMPTS, startDaemon, type Daemon } from "../src/daemon.ts";
 import type { Channel, InboundMessage } from "../src/channel.ts";
-import { IGNORED_COOLDOWN_MS } from "../src/rhythm.ts";
+import { IGNORED_COOLDOWN_MS, SETTLE_GRACE_MS } from "../src/rhythm.ts";
+import { MicroCheck } from "../src/tasks.ts";
 
 /** 假时钟：时间只在 advance() 时流动，定时器到点才触发。 */
 class FakeClock {
@@ -63,7 +64,10 @@ const LLM: LlmConfig = { baseUrl: "http://unused", apiKey: "unused", model: "unu
 class FakeChannel implements Channel {
   readonly name = "fake";
   readonly sent: { threadKey: string; text: string }[] = [];
+  /** 设了它：每次发送都先等它返回的 promise（模拟通道很慢） */
+  wait: (() => Promise<void>) | undefined;
   async send(threadKey: string, msg: { text: string }): Promise<void> {
+    await this.wait?.();
     this.sent.push({ threadKey, text: msg.text });
   }
   texts(): string[] {
@@ -77,9 +81,18 @@ const stubJudge = async (_q: string, _ref: string, answer: string): Promise<Judg
   return answer.includes("对") ? { verdict: "pass", feedback: "很好" } : { verdict: "fail", feedback: "再想想" };
 };
 
+/** 语音转写桩：none = 没配 DEEPSEEK_API_KEY 那样没有转写 */
+type VoiceStub = "none" | (() => Promise<string>);
+const VOICE_STUB: VoiceStub = async () => "对的回答";
+/** 转不出文字的三种情形：没配、服务出错、转出来是空白 */
+const VOICE_FAILURES: readonly (readonly [string, VoiceStub, string])[] = [
+  ["没配语音识别", "none", "还没配置语音识别"],
+  ["转写服务出错", async () => { throw new Error("ASR 502"); }, "这段语音没听清（ASR 502）"],
+  ["转出来是空白", async () => "   ", "这段语音里没有听出文字"],
+];
+
 const dirs: string[] = [];
-const daemons: Daemon[] = [];
-afterEach(async () => {
+const daemons: Daemon[] = [];afterEach(async () => {
   for (const d of daemons.splice(0)) await d.close().catch(() => {});
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
@@ -90,8 +103,10 @@ async function fixture(): Promise<{
   clock: FakeClock;
   channel: FakeChannel;
   logs: string[];
-  /** unknownHome：像没配 chat_id 的飞书通道那样，启动时还不知道主动触达发到哪 */
-  open(opts?: { unknownHome?: boolean }): Promise<Daemon>;
+  /** 发件箱送失败后的重试定时器（默认实现是 setTimeout；这里由 fire() 手动触发） */
+  retry: { armed(): number; fire(): Promise<number | undefined> };
+  /** voice：none = 没配语音识别；否则是转写桩 */
+  open(opts?: { unknownHome?: boolean; ttlMs?: number; voice?: VoiceStub }): Promise<Daemon>;
 }> {
   const dir = mkdtempSync(join(tmpdir(), "learnloop-daemon-"));
   dirs.push(dir);
@@ -110,7 +125,23 @@ async function fixture(): Promise<{
   await ws.setRhythm({ quietHours: { start: (hour + 3) % 24, end: (hour + 4) % 24 } });
   await ws.close();
 
-  const open = async (opts: { unknownHome?: boolean } = {}): Promise<Daemon> => {
+  /** 重试定时器挂在假时钟上：fire() 把时钟拨过去，它照常触发 */
+  const retryTimers: { cb: () => void; delayMs: number }[] = [];
+  let latest: Daemon | undefined;
+  const retry = {
+    armed: (): number => retryTimers.length,
+    /** 把时钟拨到最早的那个重试定时器上（它照常触发），等那一轮投递结束；返回它当初设的延迟 */
+    fire: async (): Promise<number | undefined> => {
+      const timer = retryTimers[0];
+      if (timer === undefined) return undefined;
+      await clock.advance(timer.delayMs);
+      await latest?.flush();
+      return timer.delayMs;
+    },
+  };
+
+  const open = async (opts: { unknownHome?: boolean; ttlMs?: number; voice?: VoiceStub } = {}): Promise<Daemon> => {
+    const voice: VoiceStub = opts.voice ?? VOICE_STUB;
     const daemon = await startDaemon({
       db,
       atomsDir: dir,
@@ -119,7 +150,7 @@ async function fixture(): Promise<{
       llm: LLM,
       now: clock.now,
       setTimer: clock.setTimer,
-      ttlMs: TTL,
+      ttlMs: opts.ttlMs ?? TTL,
       defaultThreadKey: opts.unknownHome ? "" : THREAD,
       onLog: (line) => logs.push(line),
       overrides: {
@@ -127,16 +158,47 @@ async function fixture(): Promise<{
         chat: async (messages) => `答：${messages.at(-1)?.content ?? ""}`,
         assessor: async (text) => ({ intent: text.includes("学") ? "learn" : "chat", reason: "stub" }),
         ingest: async (url) => `已拆解 ${url}`,
-        transcriber: async () => "对的回答",
+        ...(voice === "none" ? {} : { transcriber: voice }),
+      },
+      setRetryTimer: (cb, delayMs) => {
+        const timer = { cb: () => {
+          // 触发过的不再算「还上着」
+          const i = retryTimers.indexOf(timer);
+          if (i >= 0) retryTimers.splice(i, 1);
+          cb();
+        }, delayMs };
+        retryTimers.push(timer);
+        const cancel = clock.setTimer(timer.cb, delayMs);
+        return () => {
+          cancel();
+          const i = retryTimers.indexOf(timer);
+          if (i >= 0) retryTimers.splice(i, 1);
+        };
       },
     });
     daemons.push(daemon);
+    latest = daemon;
     return daemon;
   };
-  return { dir, db, clock, channel, logs, open };
+  return { dir, db, clock, channel, logs, retry, open };
 }
 
 const msg = (id: string, text: string, extra: Partial<InboundMessage> = {}): InboundMessage => ({ id, threadKey: THREAD, text, ...extra });
+const VOICE = { bytes: new Uint8Array([1]), filename: "a.ogg" };
+
+const outboxOf = async (daemon: Daemon): Promise<OutboxItem[]> =>
+  ((await daemon.workspace.session.snapshot(OutboxDoc, BACKGROUND_CONTEXT)) ?? { items: [] }).items;
+
+/** 绕过 worker，直接往发件箱里塞一条（模拟「写进去了、还没送」）。 */
+const putOutbox = (daemon: Daemon, item: OutboxItem): Promise<unknown> =>
+  daemon.workspace.session.commit(async (tx) => {
+    (await tx.doc(OutboxDoc)).items.push(item);
+  }, BACKGROUND_CONTEXT);
+
+const tick = async (daemon: Daemon): Promise<void> => {
+  await daemon.idle();
+  await daemon.flush();
+};
 
 describe("daemon：学生主动来（不受门禁约束）", () => {
   it("来一题 → 出题 → 回答 → 判分落库 → 回复", async () => {
@@ -171,8 +233,32 @@ describe("daemon：学生主动来（不受门禁约束）", () => {
     const { open, channel } = await fixture();
     const daemon = await open();
     await daemon.inbound(msg("m1", "来一题"));
-    await daemon.inbound(msg("m2", "", { audio: { bytes: new Uint8Array([1]), filename: "a.ogg" } }));
+    await daemon.inbound(msg("m2", "", { audio: VOICE }));
     expect(channel.texts().slice(1)).toEqual(["🎙️ 听到：对的回答", expect.stringContaining("✅ 通过")]);
+  });
+
+  it.each(VOICE_FAILURES)("语音没转出文字（%s）：题目不因此了结，之后打字照样判分", async (_name, voice, notice) => {
+    const { open, channel } = await fixture();
+    const daemon = await open({ voice });
+    await daemon.inbound(msg("q1", "来一题"));
+    await daemon.inbound(msg("v1", "", { audio: VOICE }));
+    // 告诉学生题还开着，并且这道题没有被一个空回答了结
+    expect(channel.texts().at(-1)).toContain(notice);
+    expect(channel.texts().at(-1)).toContain("这道题还开着");
+    expect(await daemon.workspace.threadRoutes()).toMatchObject({ [THREAD]: { atomId: "ka/due-a" } });
+
+    await daemon.inbound(msg("a1", "这是对的"));
+    expect(channel.texts().at(-1)).toContain("✅ 通过");
+    expect((await daemon.workspace.mastery())["ka/due-a"]?.evidence).toHaveLength(2);
+    expect(await daemon.workspace.unjudged()).toEqual({});
+  });
+
+  it("没有题在等时收到转不出来的语音：也回一句，不静默", async () => {
+    const { open, channel } = await fixture();
+    const daemon = await open({ voice: "none" });
+    await daemon.inbound(msg("v1", "", { audio: VOICE }));
+    expect(channel.texts()).toEqual([expect.stringContaining("还没配置语音识别")]);
+    expect(channel.texts()[0]).not.toContain("这道题还开着");
   });
 
   it("「停」放弃这道题；重复的消息 id 只处理一次", async () => {
@@ -181,6 +267,27 @@ describe("daemon：学生主动来（不受门禁约束）", () => {
     await daemon.inbound(msg("m1", "来一题"));
     await daemon.inbound(msg("m1", "来一题"));
     expect(channel.texts()).toHaveLength(1);
+    await daemon.inbound(msg("m2", "停"));
+    expect(channel.texts().at(-1)).toContain("这道题先放着");
+    expect(await daemon.workspace.threadRoutes()).toEqual({});
+  });
+
+  it("话题绑着的那道题其实早就结束了：下一条消息照常处理，绑定顺手清掉", async () => {
+    const { open, channel, clock } = await fixture();
+    const daemon = await open();
+    const stale = { taskId: 424242, atomId: A.id, askedAt: new Date(clock.now()).toISOString() };
+    const bindStale = () =>
+      daemon.workspace.session.commit(async (tx) => {
+        (await tx.doc(ThreadRouteDoc))[THREAD] = stale;
+      }, BACKGROUND_CONTEXT);
+
+    await bindStale();
+    await daemon.inbound(msg("m1", "这是我的回答"));
+    // 那道题早就不在了：回答投不进去，绑定清掉，这句话当作一条新消息（交给问答）
+    expect(channel.texts()).toEqual(["答：这是我的回答"]);
+    expect(await daemon.workspace.threadRoutes()).toEqual({});
+
+    await bindStale();
     await daemon.inbound(msg("m2", "停"));
     expect(channel.texts().at(-1)).toContain("这道题先放着");
     expect(await daemon.workspace.threadRoutes()).toEqual({});
@@ -208,6 +315,45 @@ describe("daemon：主动找人（先 observe 后 auto）", () => {
     expect(rhythm.mode).toBe("observe");
     expect(rhythm.observed).toEqual([expect.objectContaining({ atomId: "ka/due-a" })]);
     expect(rhythm.pushes).toEqual([]);
+  });
+
+  it("observe 按 auto 的规则推演：影子题同样占着等回答的时限、触发冷却与退避", async () => {
+    const { open, channel, clock } = await fixture();
+    const daemon = await open();
+    const reasons = async (): Promise<string[]> => (await daemon.workspace.rhythm()).observed.map((o) => o.reason);
+
+    await clock.advance(0);
+    await daemon.idle();
+    expect(await reasons()).toEqual([expect.stringContaining("本会推送")]);
+
+    // 影子题「在等回答」：时限之内调度器不做任何决定
+    await clock.advance(TTL - 1);
+    await daemon.idle();
+    expect(await reasons()).toHaveLength(1);
+
+    // 过了时限：按没人理会算，于是缓一小时
+    await clock.advance(1 + SETTLE_GRACE_MS);
+    await daemon.idle();
+    expect(await reasons()).toEqual([expect.stringContaining("本会推送"), "不推：上一道题没人理，缓一缓再找"]);
+    expect((await daemon.workspace.rhythm()).shadow).toMatchObject([{ outcome: "ignored" }]);
+
+    // 冷却结束：第二道影子题
+    await clock.advance(IGNORED_COOLDOWN_MS);
+    await daemon.idle();
+    expect(await reasons()).toHaveLength(3);
+    expect((await reasons())[2]).toContain("本会推送");
+
+    // 第二道也没人理：冷却，然后连续两次没理会 → 退避
+    await clock.advance(TTL + SETTLE_GRACE_MS);
+    await daemon.idle();
+    expect((await reasons())[3]).toBe("不推：上一道题没人理，缓一缓再找");
+    await clock.advance(IGNORED_COOLDOWN_MS);
+    await daemon.idle();
+    expect((await reasons())[4]).toBe("不推：连续两次没理会，退避 24 小时");
+
+    // 始终没真推
+    expect(channel.sent).toEqual([]);
+    expect((await daemon.workspace.rhythm()).pushes).toEqual([]);
   });
 
   it("auto 模式：到期推一道题 → 没人答就过期 → 连续两次没理后退避", async () => {
@@ -254,6 +400,71 @@ describe("daemon：主动找人（先 observe 后 auto）", () => {
     expect(channel.texts()).toHaveLength(2);
   });
 
+  it("学生自己要的题还在等回答：主动推送不抢它的位置，等它了结再说", async () => {
+    const { open, channel, clock, logs } = await fixture();
+    // 启动时还不知道主动触达发到哪：调度器先按十分钟一次的节奏回头看，不会一上来就推
+    const daemon = await open({ unknownHome: true });
+    await daemon.workspace.setRhythm({ mode: "auto" });
+    await clock.advance(0);
+    await tick(daemon);
+    expect((await daemon.workspace.rhythm()).pushes).toEqual([]);
+
+    await daemon.inbound(msg("q1", "来一题", { home: true }));
+    expect(channel.texts()).toHaveLength(1);
+    const askedAt = clock.now();
+
+    // 调度器回头看时想推（A 到期），但这个话题上有题在等：不推，也不留触达记录
+    await clock.advance(10 * MIN);
+    await tick(daemon);
+    expect(channel.texts()).toHaveLength(1);
+    expect((await daemon.workspace.rhythm()).pushes).toEqual([]);
+    expect(logs.some((l) => l.includes("上还有一道题在等回答，不推"))).toBe(true);
+
+    // 学生的题超时了结（没人答）：绑定解开
+    await clock.advanceTo(askedAt + TTL);
+    await daemon.idle();
+    expect(await daemon.workspace.threadRoutes()).toEqual({});
+    expect(channel.texts()).toHaveLength(1);
+
+    // 结清的余量过了，调度器才推
+    await clock.advanceTo(askedAt + TTL + SETTLE_GRACE_MS);
+    await tick(daemon);
+    expect(channel.texts()).toHaveLength(2);
+    expect((await daemon.workspace.rhythm()).pushes).toMatchObject([{ atomId: "ka/due-a" }]);
+  });
+
+  it("调度器之外建出来的主动检验，碰上学生自己要的题也让位：不占话题，也不改动别的触达记录", async () => {
+    const { open, channel, clock, logs } = await fixture();
+    const daemon = await open();
+    await daemon.inbound(msg("q1", "来一题"));
+    const mine = (await daemon.workspace.threadRoutes())[THREAD];
+    expect(mine).toBeDefined();
+
+    // 一条还没了结的主动触达记录，属于别的任务
+    await daemon.workspace.session.commit(async (tx) => {
+      (await tx.doc(RhythmDoc)).pushes.push({ at: new Date(clock.now()).toISOString(), atomId: B.id, taskId: 424242 });
+    }, BACKGROUND_CONTEXT);
+    await daemon.workspace.session.commit(
+      (tx) =>
+        tx.createTask(
+          MicroCheck,
+          { threadKey: THREAD, atom: A, proactive: true, ttlMs: TTL },
+          { ownership: { kind: "conversation" }, conversationId: daemon.workspace.rootConversationId },
+        ),
+      BACKGROUND_CONTEXT,
+    );
+    await clock.advance(0);
+    await tick(daemon);
+
+    expect(channel.texts()).toHaveLength(1);
+    expect(logs).toContain(`${THREAD} 上还有一道题在等回答，这次推送作废`);
+    // 学生的题还开着，别的触达记录没被动过
+    expect((await daemon.workspace.threadRoutes())[THREAD]).toMatchObject({ taskId: mine?.taskId });
+    const pushes = (await daemon.workspace.rhythm()).pushes;
+    expect(pushes).toMatchObject([{ atomId: B.id, taskId: 424242 }]);
+    expect(pushes[0]?.outcome).toBeUndefined();
+  });
+
   it("不知道该发到哪时：学生第一次发来消息的会话，成为主动触达的去处", async () => {
     const { open, channel, clock, logs } = await fixture();
     const daemon = await open({ unknownHome: true });
@@ -279,26 +490,19 @@ describe("daemon：主动找人（先 observe 后 auto）", () => {
     expect(channel.sent.at(-1)?.text).toContain("到期 A");
   });
 
-  it("通道送不出去的消息留在发件箱里下次再送，不挡住后面的消息，也不让调用方报错", async () => {
-    const { open, channel } = await fixture();
+  it("主动触达的模式值不认识：宁可什么都不做", async () => {
+    const { open, channel, clock, logs } = await fixture();
     const daemon = await open();
-    const realSend = channel.send.bind(channel);
-    let broken = true;
-    channel.send = async (threadKey, msg) => {
-      if (broken) throw new Error("飞书接口 230001：invalid receive_id");
-      await realSend(threadKey, msg);
-    };
-
-    await daemon.inbound(msg("m1", "来一题"));
+    await daemon.workspace.session.commit(async (tx) => {
+      (await tx.doc(RhythmDoc)).mode = "yolo" as RhythmValue["mode"];
+    }, BACKGROUND_CONTEXT);
+    await clock.advance(0);
+    await tick(daemon);
     expect(channel.sent).toEqual([]);
-    const pending = async () =>
-      ((await daemon.workspace.session.snapshot(OutboxDoc, BACKGROUND_CONTEXT)) ?? { items: [] }).items.length;
-    expect(await pending()).toBe(1);
-
-    broken = false;
-    await daemon.inbound(msg("m2", "计划"));
-    expect(channel.texts()).toEqual([expect.stringContaining("到期 A"), expect.stringContaining("今日计划")]);
-    expect(await pending()).toBe(0);
+    const rhythm = await daemon.workspace.rhythm();
+    expect(rhythm.pushes).toEqual([]);
+    expect(rhythm.observed).toEqual([]);
+    expect(logs.some((l) => l.includes("不认识的主动触达模式"))).toBe(true);
   });
 
   it("auto 模式推的题被回答后：落证据、记为已回答", async () => {
@@ -312,6 +516,121 @@ describe("daemon：主动找人（先 observe 后 auto）", () => {
     expect(channel.texts().at(-1)).toContain("✅ 通过");
     expect((await daemon.workspace.rhythm()).pushes).toMatchObject([{ atomId: "ka/due-a", outcome: "answered" }]);
     expect((await daemon.workspace.mastery())["ka/due-a"]?.evidence).toHaveLength(2);
+  });
+});
+
+describe("daemon：发件箱投递", () => {
+  function brokenChannel(channel: FakeChannel): { fix(): void } {
+    const realSend = channel.send.bind(channel);
+    let broken = true;
+    channel.send = async (threadKey, m) => {
+      if (broken) throw new Error("飞书接口 230001：invalid receive_id");
+      await realSend(threadKey, m);
+    };
+    return { fix: () => (broken = false) };
+  }
+
+  it("送不出去的消息留着下次再送：不挡住后面的消息，不让调用方报错，也不跟着后面的消息立刻重试", async () => {
+    const { open, channel, retry } = await fixture();
+    const daemon = await open();
+    const { fix } = brokenChannel(channel);
+
+    await daemon.inbound(msg("m1", "来一题"));
+    expect(channel.sent).toEqual([]);
+    expect(await outboxOf(daemon)).toMatchObject([{ kind: "ask", attempts: 1 }]);
+    expect(retry.armed()).toBe(1);
+
+    fix();
+    await daemon.inbound(msg("m2", "计划"));
+    // 后面的消息照送；送失败的那条在等自己的退避，没被捎带着重试
+    expect(channel.texts()).toEqual([expect.stringContaining("今日计划")]);
+    expect(await outboxOf(daemon)).toMatchObject([{ kind: "ask", attempts: 1 }]);
+
+    // 重试定时器到点（拨过 5 秒的退避）：补送
+    expect(await retry.fire()).toBe(5_000);
+    expect(channel.texts()).toEqual([expect.stringContaining("今日计划"), expect.stringContaining("到期 A")]);
+    expect(await outboxOf(daemon)).toEqual([]);
+    expect(retry.armed()).toBe(0);
+  });
+
+  it("一直送不出去的题：越试越稀，到上限就放弃——话题解绑，触达记成「没送到」而不是「没理会」", async () => {
+    const { open, channel, clock, logs, retry } = await fixture();
+    const daemon = await open();
+    await daemon.workspace.setRhythm({ mode: "auto" });
+    const { fix } = brokenChannel(channel);
+    await clock.advance(0);
+    await tick(daemon);
+    expect(await outboxOf(daemon)).toMatchObject([{ kind: "ask", attempts: 1 }]);
+    expect(await daemon.workspace.threadRoutes()).toMatchObject({ [THREAD]: { atomId: "ka/due-a" } });
+
+    const delays: number[] = [];
+    for (let attempt = 2; attempt < MAX_SEND_ATTEMPTS; attempt++) {
+      delays.push((await retry.fire()) ?? -1);
+      await daemon.idle();
+      expect((await outboxOf(daemon))[0]).toMatchObject({ kind: "ask", attempts: attempt });
+      expect(retry.armed()).toBe(1);
+    }
+    expect(delays).toEqual([5_000, 15_000, 30_000, 60_000, 120_000, 300_000]);
+
+    // 第 MAX_SEND_ATTEMPTS 次：放弃这条消息，那道题也不用再等回答了
+    await retry.fire();
+    await daemon.idle();
+    expect(await outboxOf(daemon)).toEqual([]);
+    expect(retry.armed()).toBe(0);
+    expect(await daemon.workspace.threadRoutes()).toEqual({});
+    expect((await daemon.workspace.rhythm()).pushes).toMatchObject([{ atomId: "ka/due-a", outcome: "undelivered" }]);
+    expect(logs.some((l) => l.includes(`连续 ${MAX_SEND_ATTEMPTS} 次送不出去`))).toBe(true);
+
+    // 通道恢复后，学生自己要题不受影响
+    fix();
+    await daemon.inbound(msg("m1", "来一题"));
+    expect(channel.texts()).toEqual([expect.stringContaining("到期 A")]);
+  });
+
+  it("题目没送到就到了时限：同样记成「没送到」，题目撤回、话题解绑", async () => {
+    const { open, channel, clock } = await fixture();
+    // 时限只有一分钟：退避重试还没用完，题就到时限了
+    const daemon = await open({ ttlMs: MIN });
+    await daemon.workspace.setRhythm({ mode: "auto" });
+    brokenChannel(channel);
+    await clock.advance(0);
+    await tick(daemon);
+    expect(await outboxOf(daemon)).toHaveLength(1);
+
+    await clock.advance(MIN);
+    await daemon.idle();
+    expect((await daemon.workspace.rhythm()).pushes).toMatchObject([{ atomId: "ka/due-a", outcome: "undelivered" }]);
+    expect(await daemon.workspace.threadRoutes()).toEqual({});
+    expect(await outboxOf(daemon)).toEqual([]);
+  });
+
+  it("投递进行中又进来了消息：合上来的 flush 会再清一轮，不把新消息落下", async () => {
+    const { open, channel } = await fixture();
+    const daemon = await open();
+    let entered: () => void = () => {};
+    let release: () => void = () => {};
+    // 只有第一次发送会卡住
+    channel.wait = () => {
+      channel.wait = undefined;
+      entered();
+      return new Promise<void>((r) => {
+        release = r;
+      });
+    };
+
+    const first = daemon.inbound(msg("m1", "计划"));
+    await new Promise<void>((r) => {
+      entered = r;
+    }); // 第一轮投递卡在通道上
+    // 这时候 worker 又写了一条进发件箱（第一轮的快照里没有它），并且有人调了 flush
+    await putOutbox(daemon, { id: "late", threadKey: THREAD, text: "后进来的", createdAt: "2026-11-23T00:00:00.000Z" });
+    const joined = daemon.flush();
+    release();
+    await joined;
+    await first;
+
+    expect(channel.texts()).toEqual([expect.stringContaining("今日计划"), "后进来的"]);
+    expect(await outboxOf(daemon)).toEqual([]);
   });
 });
 
@@ -352,14 +671,11 @@ describe("daemon：重启之后", () => {
   });
 
   it("没送出去的消息，重启后补送", async () => {
-    const { dir, db, clock, channel, open } = await fixture();
+    const { db, channel, open } = await fixture();
     // 直接往发件箱里塞一条，模拟「写进去了、还没送就崩了」
     const ws = await Workspace.open(createSession(await openNodeSqliteStorage(db)), BACKGROUND_CONTEXT);
-    await ws.session.commit(async (tx) => {
-      (await tx.doc(OutboxDoc)).items.push({ id: "leftover", threadKey: THREAD, text: "上次没送出去的", createdAt: "2026-11-23T00:00:00.000Z" });
-    }, BACKGROUND_CONTEXT);
+    await putOutbox({ workspace: ws } as Daemon, { id: "leftover", threadKey: THREAD, text: "上次没送出去的", createdAt: "2026-11-23T00:00:00.000Z" });
     await ws.close();
-    void dir;
 
     await open();
     expect(channel.texts()).toEqual(["上次没送出去的"]);

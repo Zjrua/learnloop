@@ -11,6 +11,7 @@ import { defineExtension, defineSignal, defineTask } from "@earendil-works/pi-du
 import { obj, str } from "@earendil-works/pi-schema";
 import type { Atom, Graph, Verdict } from "@learnloop/core";
 import {
+  OutboxDoc,
   RhythmDoc,
   RHYTHM_LOG_LIMIT,
   ThreadRouteDoc,
@@ -23,7 +24,7 @@ import {
 } from "@learnloop/durable";
 import type { ConversationId, Tx } from "@earendil-works/pi-durable";
 import { runCheck, type CheckContext, type CheckOutcome } from "@learnloop/agent";
-import { canPush } from "./rhythm.ts";
+import { SETTLE_GRACE_MS, canPush } from "./rhythm.ts";
 
 /** 学生对一道题的回答（语音由 daemon 转写成文字后再投递）。 */
 export const StudentAnswer = defineSignal({
@@ -48,6 +49,8 @@ export type Host = {
   flush(): Promise<void>;
   /** 阶段日志（daemon 打到 stderr） */
   log(line: string): void;
+  /** 一次通过让原子变成 done 之后的事（沉淀教材）。判定与证据此时已经落库，这里失败不影响它们 */
+  settle?(atom: Atom): Promise<void>;
 };
 
 let host: Host | undefined;
@@ -75,7 +78,13 @@ export type MicroCheckInput = {
 };
 
 type MicroState = { phase: "ask" } | { phase: "grade" };
-export type MicroResult = { readonly verdict: Verdict };
+/** expired = 超时没人答；题目根本没送到时也是它（主动触达的记录里会记成 undelivered） */
+export type MicroResult = { readonly verdict: Verdict | "expired" };
+
+/** 把记录裁到上限（最新在末尾）。 */
+function trim<T>(log: T[]): T[] {
+  return log.length > RHYTHM_LOG_LIMIT ? log.slice(log.length - RHYTHM_LOG_LIMIT) : log;
+}
 
 export function microQuestion(atom: Atom): string {
   return `📖 ${atom.title}\n\n${atom.check.prompt}\n\n（回文字或发语音作答；回「停」放弃这道题）`;
@@ -88,7 +97,8 @@ export function gradeReply(outcome: CheckOutcome): string {
   return `${outcome.verdict === "pass" ? "✅ 通过" : "❌ 未通过"}\n${outcome.detail}\n\n回「再来一题」继续。`;
 }
 
-/** 这道题了结了：解掉话题绑定；如果是主动触达，给那条记录补上结果。 */
+/** 这道题了结了：解掉话题绑定（只在绑定还指向这道题时）；撤回还没送出去的题目；给主动触达的记录补上结果。
+ *  题目根本没送到学生手里时记成 undelivered——那不是「没理会」，不该触发退避。 */
 async function settleAsk(
   tx: Tx,
   threadKey: string,
@@ -97,16 +107,25 @@ async function settleAsk(
 ): Promise<void> {
   const routes = await tx.doc(ThreadRouteDoc);
   if (routes[threadKey]?.taskId === taskId) delete routes[threadKey];
+
+  const outbox = await tx.doc(OutboxDoc);
+  const undelivered = outbox.items.some((item) => item.id === `ask:${taskId}`);
+  outbox.items = outbox.items.filter((item) => item.id !== `ask:${taskId}`);
+
   if (pushOutcome === undefined) return;
   const rhythm = await tx.doc(RhythmDoc);
+  // 按任务找记录：别的任务的记录（哪怕还没了结）不能被这道题改掉
   for (let i = rhythm.pushes.length - 1; i >= 0; i--) {
     const push = rhythm.pushes[i];
-    if (push !== undefined && push.outcome === undefined) {
-      push.outcome = pushOutcome;
+    if (push !== undefined && push.outcome === undefined && push.taskId === taskId) {
+      push.outcome = undelivered ? "undelivered" : pushOutcome;
       break;
     }
   }
 }
+
+const askId = (taskId: number): string => `ask:${taskId}`;
+const expired: MicroResult = { verdict: "expired" };
 
 export const MicroCheck = defineTask<MicroCheckInput, MicroState, MicroResult>({
   name: MICRO_CHECK,
@@ -115,15 +134,38 @@ export const MicroCheck = defineTask<MicroCheckInput, MicroState, MicroResult>({
   phases: {
     // 出题 → 等回答。消息、话题绑定、睡眠三者在同一个 commit 里落库。
     ask: async (task, runtime, context) => {
-      const { threadKey, atom, ttlMs } = task.input;
+      const host = requireHost();
+      const { threadKey, atom, proactive, ttlMs } = task.input;
       const now = runtime.now();
+
+      // 这个话题上已经有一道题在等回答（多半是学生自己要的）：主动推送不能抢它的位置，
+      // 否则学生随后的回答会被判到别的题上。调度器那头也查过，这里再拦一道。
+      if (proactive) {
+        const open = (await host.workspace.threadRoutes())[threadKey];
+        if (open !== undefined && open.taskId !== task.id && Date.parse(open.askedAt) + ttlMs > now) {
+          host.log(`${threadKey} 上还有一道题在等回答，这次推送作废`);
+          await runtime.commit(
+            async (tx) => {
+              await settleAsk(tx, threadKey, task.id, "undelivered");
+              return { status: "terminal", outcome: { status: "completed", result: expired } };
+            },
+            context,
+          );
+          return;
+        }
+      }
+
       await runtime.commit(
         async (tx) => {
           await commitOutbox(tx, {
-            id: `ask:${task.id}`,
+            id: askId(task.id),
             threadKey,
             text: microQuestion(atom),
             createdAt: new Date(now).toISOString(),
+            kind: "ask",
+            taskId: task.id,
+            proactive,
+            expiresAt: now + ttlMs,
           });
           (await tx.doc(ThreadRouteDoc))[threadKey] = {
             taskId: task.id,
@@ -139,27 +181,47 @@ export const MicroCheck = defineTask<MicroCheckInput, MicroState, MicroResult>({
         },
         context,
       );
-      await requireHost().flush();
+      await host.flush();
     },
     grade: async (task, runtime, context) => {
       const host = requireHost();
       const { threadKey, atom, proactive } = task.input;
       const signal = await runtime.readSignal(StudentAnswer, "answer", context);
-      const answer = signal !== undefined && "value" in signal ? signal.value.text.trim() : "";
-      const now = new Date(runtime.now()).toISOString();
+      // undefined = 没有回答信号（超时）；"" = 有信号但没有文字
+      const answer = signal !== undefined && "value" in signal ? signal.value.text.trim() : undefined;
+      const now = runtime.now();
+      const at = new Date(now).toISOString().slice(0, 10);
+      const createdAt = new Date(now).toISOString();
+      const timeout = expired;
 
-      if (answer === "") {
-        // 超时没人答：不纠缠，记一笔就走
+      if (answer === undefined) {
+        // 超时没人答（题目如果根本没送到，settleAsk 会把这次触达记成没送到）：不纠缠，记一笔就走
         await runtime.commit(
           async (tx) => {
             await settleAsk(tx, threadKey, task.id, proactive ? "ignored" : undefined);
-            return {
-              status: "terminal",
-              outcome: { status: "completed", result: { verdict: "unavailable" as const } },
-            };
+            return { status: "terminal", outcome: { status: "completed", result: timeout } };
           },
           context,
         );
+        return;
+      }
+      if (answer === "") {
+        // 收到了回答信号却没有文字：没有产生判定。按判分故障记，这道题了结，并告诉学生怎么办。
+        await runtime.commit(
+          async (tx) => {
+            await settleAsk(tx, threadKey, task.id, proactive ? "ignored" : undefined);
+            await commitUnjudged(tx, atom.id, atom.check.type, "nothing_to_answer", "回答里没有文字（语音可能没转出来）", at);
+            await commitOutbox(tx, {
+              id: `grade:${task.id}`,
+              threadKey,
+              text: "这段回答里没有听到文字，这次没有判分（也没记证据）。题目已经结束了：回「来一题」重新开始，或直接打字回答。",
+              createdAt,
+            });
+            return { status: "terminal", outcome: { status: "completed", result: { verdict: "unavailable" as const } } };
+          },
+          context,
+        );
+        await host.flush();
         return;
       }
 
@@ -172,7 +234,7 @@ export const MicroCheck = defineTask<MicroCheckInput, MicroState, MicroResult>({
         async (tx) => {
           await settleAsk(tx, threadKey, task.id, proactive ? "answered" : undefined);
           if (outcome.verdict === "unavailable") {
-            await commitUnjudged(tx, atom.id, atom.check.type, outcome.reason, outcome.detail);
+            await commitUnjudged(tx, atom.id, atom.check.type, outcome.reason, outcome.detail, at);
           } else {
             await commitEvidence(
               tx,
@@ -181,22 +243,21 @@ export const MicroCheck = defineTask<MicroCheckInput, MicroState, MicroResult>({
               atom.check.type,
               outcome.verdict === "pass",
               outcome.detail.slice(0, 200),
+              at,
             );
           }
-          await commitOutbox(tx, {
-            id: `grade:${task.id}`,
-            threadKey,
-            text: gradeReply(outcome),
-            createdAt: now,
-          });
-          return {
-            status: "terminal",
-            outcome: { status: "completed", result: { verdict: outcome.verdict } },
-          };
+          await commitOutbox(tx, { id: `grade:${task.id}`, threadKey, text: gradeReply(outcome), createdAt });
+          return { status: "terminal", outcome: { status: "completed", result: { verdict: outcome.verdict } } };
         },
         context,
       );
       await host.flush();
+
+      // 这次通过让原子变成 done：和 CLI 的检验一样沉淀教材。判定与证据已经落库，这一步失败不影响它们。
+      if (outcome.verdict === "pass" && host.settle !== undefined) {
+        const record = (await host.workspace.mastery())[atom.id];
+        if (record?.state === "done") await host.settle(atom).catch(() => {});
+      }
     },
   },
   abort: async (task, runtime, context) => {
@@ -219,10 +280,13 @@ export const MicroCheck = defineTask<MicroCheckInput, MicroState, MicroResult>({
 export type SchedulerInput = { readonly threadKey: string; readonly ttlMs: number };
 type SchedulerState = { phase: "plan" } | { phase: "nudge"; atomId: string; reason: string };
 
+/** 影子触达过了一道题的等回答时限还没了结的，当作没人理会——取保守：真实情况不会比影子更爱找人。 */
+function ageShadow(shadow: readonly PushRecord[] | undefined, ttlMs: number, nowMs: number): PushRecord[] {
+  return (shadow ?? []).map((p) => (p.outcome === undefined && Date.parse(p.at) + ttlMs <= nowMs ? { ...p, outcome: "ignored" as const } : p));
+}
+
 /** 没有到期项时多久回头看一次：证据在别处（CLI）被写入后，最多这么久之后被发现 */
 export const RECHECK_MS = 10 * 60_000;
-/** observe 模式下，同一个原子一天只记一条影子决策；记完隔多久再看 */
-const OBSERVE_REPEAT_MS = 30 * 60_000;
 
 export const Scheduler = defineTask<SchedulerInput, SchedulerState, null>({
   name: SCHEDULER,
@@ -247,78 +311,105 @@ export const Scheduler = defineTask<SchedulerInput, SchedulerState, null>({
     nudge: async (task, runtime, context) => {
       const host = requireHost();
       const { atomId, reason } = task.state.checkpoint;
+      const ttlMs = task.input.ttlMs;
       const now = new Date(runtime.now());
+      const nowMs = now.getTime();
+      const stamp = now.toISOString();
       const backToPlan = { status: "running" as const, checkpoint: { phase: "plan" as const } };
+      const sleepUntil = (until: number) =>
+        runtime.commit(() => ({ status: "sleeping", until, checkpoint: task.state.checkpoint }), context);
+
+      // 影子决策（本会推送 / 不推及原因）记一笔，顺便把过期的影子触达结清，然后睡到 until：同一个 commit
+      const observe = async (decision: string, until: number): Promise<void> =>
+        runtime.commit(
+          async (tx) => {
+            const r = await tx.doc(RhythmDoc);
+            r.shadow = ageShadow(r.shadow, ttlMs, nowMs);
+            r.observed = trim([...r.observed, { at: stamp, atomId, reason: decision }]);
+            return { status: "sleeping" as const, until, checkpoint: task.state.checkpoint };
+          },
+          context,
+        );
 
       // 醒来时重新算一遍：证据可能在这期间变了
       const next = host.nextDue(await host.workspace.mastery(), now);
-      if (atomId === "" || next === undefined || next.atomId !== atomId || next.at > now.getTime()) {
+      const atom = atomId === "" ? undefined : host.graph.atoms.get(atomId);
+      if (next === undefined || next.atomId !== atomId || next.at > nowMs || atom === undefined) {
         await runtime.commit(() => backToPlan, context);
         return;
       }
+
       const rhythm = await host.workspace.rhythm();
-      const gate = canPush(rhythm, now, host.ttlMs);
-      if (!gate.allowed) {
-        host.log(`scheduler: 不推——${gate.reason}；${new Date(gate.retryAt).toISOString()} 再看`);
-        await runtime.commit(
-          () => ({ status: "sleeping", until: gate.retryAt, checkpoint: task.state.checkpoint }),
-          context,
-        );
-        return;
-      }
-      const atom = host.graph.atoms.get(atomId);
-      if (atom === undefined) {
-        await runtime.commit(() => backToPlan, context);
-        return;
-      }
-
-      if (rhythm.mode === "observe") {
-        // 影子模式：只记「本会推送什么」，不打扰人；人看过日志觉得对了再切 auto
-        const today = now.toISOString().slice(0, 10);
-        if (!rhythm.observed.some((o) => o.atomId === atomId && o.at.slice(0, 10) === today)) {
-          await runtime.commit(
-            async (tx) => {
-              const r = await tx.doc(RhythmDoc);
-              r.observed.push({ at: now.toISOString(), atomId, reason: `本会推送：${reason}` });
-              if (r.observed.length > RHYTHM_LOG_LIMIT) {
-                r.observed.splice(0, r.observed.length - RHYTHM_LOG_LIMIT);
-              }
-              return undefined;
-            },
-            context,
-          );
-        }
-        host.log(`scheduler: observe——本会推送 ${atomId}（${reason}）`);
-        await runtime.commit(
-          () => ({ status: "sleeping", until: runtime.now() + OBSERVE_REPEAT_MS, checkpoint: task.state.checkpoint }),
-          context,
-        );
-        return;
-      }
-
-      // auto：真推。触达记录与任务在同一个 commit 里落库，调度器不会为同一道题连推两次。
       // 发到哪里：库里记住的会话优先于建调度器时的配置；空串 = 还不知道
       const threadKey = rhythm.homeThreadKey ?? task.input.threadKey;
       if (threadKey === "") {
         host.log("scheduler: 想推送，但还不知道发到哪个会话——等学生在通道里发来一条消息");
+        await sleepUntil(runtime.now() + RECHECK_MS);
+        return;
+      }
+
+      // 这个会话上已经有一道题在等回答（多半是学生自己要的）：不抢位置，等它到时限。
+      // 门禁只看主动触达的记录，看不见学生自己要的题，所以在这里单独查话题绑定。
+      const open = (await host.workspace.threadRoutes())[threadKey];
+      if (open !== undefined) {
+        // 留出结清的余量：那道题的判分提交可能紧跟着超时的那一刻
+        const until = Date.parse(open.askedAt) + ttlMs + SETTLE_GRACE_MS;
+        if (until > nowMs) {
+          host.log(`scheduler: ${threadKey} 上还有一道题在等回答，不推；${new Date(until).toISOString()} 再看`);
+          await observe(`不推：这个会话上已有一道题在等回答`, until);
+          return;
+        }
+      }
+
+      if (rhythm.mode === "auto") {
+        const gate = canPush(rhythm, now, ttlMs);
+        if (!gate.allowed) {
+          host.log(`scheduler: 不推——${gate.reason}；${new Date(gate.retryAt).toISOString()} 再看`);
+          await sleepUntil(gate.retryAt);
+          return;
+        }
+        host.log(`scheduler: 推送 ${atomId}（${reason}）`);
+        // 触达记录与任务在同一个 commit 里落库，调度器不会为同一道题连推两次。
         await runtime.commit(
-          () => ({ status: "sleeping", until: runtime.now() + RECHECK_MS, checkpoint: task.state.checkpoint }),
+          async (tx) => {
+            const taskId = await tx.createTask(
+              MicroCheck,
+              { threadKey, atom, proactive: true, ttlMs },
+              { ownership: { kind: "conversation" }, conversationId: host.rootId },
+            );
+            const r = await tx.doc(RhythmDoc);
+            r.pushes = trim([...r.pushes, { at: stamp, atomId, taskId }]);
+            return backToPlan;
+          },
           context,
         );
         return;
       }
-      host.log(`scheduler: 推送 ${atomId}（${reason}）`);
+      if (rhythm.mode !== "observe") {
+        // 模式值不认识：宁可什么都不做。宁可少推，不可乱推。
+        host.log(`scheduler: 不认识的主动触达模式「${String(rhythm.mode)}」，暂不推送`);
+        await sleepUntil(runtime.now() + RECHECK_MS);
+        return;
+      }
+
+      // 影子模式：不真推，但按 auto 的同一套规则在影子记录上走一遍——影子触达同样占着「等回答」的
+      // 时限、每日上限、冷却与退避（每条都当作没人理会来算，取保守）。这样看到的频率，就是切到
+      // auto 之后的频率。人看过觉得对了再切。
+      const shadow = ageShadow(rhythm.shadow, ttlMs, nowMs);
+      const gate = canPush({ ...rhythm, pushes: shadow }, now, ttlMs);
+      if (!gate.allowed) {
+        host.log(`scheduler: observe——不推（${gate.reason}）`);
+        await observe(`不推：${gate.reason}`, gate.retryAt);
+        return;
+      }
+      host.log(`scheduler: observe——本会推送 ${atomId}（${reason}）`);
       await runtime.commit(
         async (tx) => {
-          await tx.createTask(
-            MicroCheck,
-            { threadKey, atom, proactive: true, ttlMs: task.input.ttlMs },
-            { ownership: { kind: "conversation" }, conversationId: host.rootId },
-          );
           const r = await tx.doc(RhythmDoc);
-          r.pushes.push({ at: now.toISOString(), atomId });
-          if (r.pushes.length > RHYTHM_LOG_LIMIT) r.pushes.splice(0, r.pushes.length - RHYTHM_LOG_LIMIT);
-          return backToPlan;
+          r.shadow = trim([...shadow, { at: stamp, atomId }]);
+          r.observed = trim([...r.observed, { at: stamp, atomId, reason: `本会推送：${reason}` }]);
+          // 影子触达也占着等回答的时限：到它「超时结清」为止不再看
+          return { status: "sleeping" as const, until: nowMs + ttlMs + SETTLE_GRACE_MS, checkpoint: task.state.checkpoint };
         },
         context,
       );

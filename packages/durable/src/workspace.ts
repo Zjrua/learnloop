@@ -71,11 +71,14 @@ export type ObservedDecision = {
   reason: string;
 };
 
-/** 一次主动触达（daemon 主动找人做一道到期复习）。outcome 在学生回答或超时后补上。 */
+/** 一次主动触达（daemon 主动找人做一道到期复习）。outcome 在学生回答或超时后补上。
+ *  undelivered = 题目根本没送到学生手里：不是「没理会」，不触发退避。 */
 export type PushRecord = {
   at: string; // ISO 时间戳
   atomId: string;
-  outcome?: "answered" | "ignored" | "stopped";
+  /** 那道题的任务 id：投递失败时据此回写结果 */
+  taskId?: number;
+  outcome?: "answered" | "ignored" | "stopped" | "undelivered";
 };
 
 /** 主动触达的节奏（RhythmDoc，全库一份）。 */
@@ -91,6 +94,8 @@ export type RhythmValue = {
   observed: ObservedDecision[];
   /** 主动触达记录（有界，最新在末尾） */
   pushes: PushRecord[];
+  /** observe 模式下的影子触达：按 auto 的规则模拟出来的，不真推（有界）。 */
+  shadow?: PushRecord[];
   /** 主动触达发到哪个话题。没显式配置时，daemon 在学生第一次从通道发来消息后记住它 */
   homeThreadKey?: string;
 };
@@ -106,6 +111,7 @@ export function defaultRhythm(): RhythmValue {
     backoffHours: 24,
     observed: [],
     pushes: [],
+    shadow: [],
   };
 }
 
@@ -142,6 +148,15 @@ export type OutboxItem = {
   threadKey: string;
   text: string;
   createdAt: string; // ISO 时间戳
+  /** kind = ask：这是一道题。它有自己的寿命——过期或落进免打扰时段就不再送。 */
+  kind?: "ask";
+  taskId?: number;
+  proactive?: boolean;
+  expiresAt?: number; // 毫秒时间戳
+  /** 已经连续送失败几次 */
+  attempts?: number;
+  /** 下一次重试的时刻（毫秒时间戳）：送失败、正在等退避的消息才有 */
+  retryAt?: number;
 };
 
 export type OutboxValue = { items: OutboxItem[] };

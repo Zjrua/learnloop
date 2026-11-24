@@ -16,7 +16,15 @@ import type { Storage, TaskId } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { deriveStates, type Atom, type Graph } from "@learnloop/core";
-import { OutboxDoc, ThreadRouteDoc, Workspace, type MasteryValue, type UnjudgedValue } from "@learnloop/durable";
+import {
+  OutboxDoc,
+  RhythmDoc,
+  ThreadRouteDoc,
+  Workspace,
+  type MasteryValue,
+  type OutboxItem,
+  type UnjudgedValue,
+} from "@learnloop/durable";
 import {
   answerableInFragment,
   chat,
@@ -26,6 +34,7 @@ import {
   planDay,
   planFragment,
   scheduleOf,
+  settleAtom,
   webChat,
   type CheckContext,
   type LlmConfig,
@@ -36,14 +45,15 @@ import {
 import { llmAssessor } from "./assessor.ts";
 import type { Channel, InboundMessage } from "./channel.ts";
 import { ingestReply, ingestUrl } from "./ingest.ts";
+import { inQuietHours } from "./rhythm.ts";
 import { route, type Assessor } from "./router.ts";
 import {
   LoopTasks,
-  MICRO_CHECK,
   SCHEDULER,
   Scheduler,
   StudentAnswer,
   MicroCheck,
+  type MicroResult,
   setHost,
 } from "./tasks.ts";
 
@@ -55,6 +65,10 @@ const MICRO_MINUTES = 5;
 const SEEN_LIMIT = 500;
 /** 等任务安静的真实时间上限 */
 const IDLE_TIMEOUT_MS = 30_000;
+/** 一条消息送不出去时，一次比一次等得久再重试 */
+const RETRY_BACKOFF_MS = [5_000, 15_000, 30_000, 60_000, 120_000, 300_000] as const;
+/** 连续这么多次送不出去就放弃这条消息 */
+export const MAX_SEND_ATTEMPTS = 8;
 
 export type DaemonDeps = {
   readonly judge: NonNullable<CheckContext["judge"]>;
@@ -79,6 +93,8 @@ export type DaemonOptions = {
   readonly storage?: Storage;
   readonly now?: () => number;
   readonly setTimer?: NonNullable<Parameters<typeof Harness.open>[1]["setTimer"]>;
+  /** 测试用：发件箱送不出去时的重试定时器（默认 setTimeout，不阻止进程退出） */
+  readonly setRetryTimer?: (callback: () => void, delayMs: number) => () => void;
   /** 一道题等回答的时限，默认 30 分钟 */
   readonly ttlMs?: number;
   /** 主动触达发到哪个话题。不传表示还不知道：学生第一次从通道发来「主场」会话的消息后记住 */
@@ -88,7 +104,7 @@ export type DaemonOptions = {
 
 export type Daemon = {
   readonly workspace: Workspace;
-  /** 一条外部消息进来 */
+  /** 一条外部消息进来。调用之间是串行的：后一条等前一条处理完 */
   inbound(msg: InboundMessage): Promise<void>;
   /** 把发件箱里没送出去的都送掉 */
   flush(): Promise<void>;
@@ -106,6 +122,8 @@ export function nextDue(mastery: MasteryValue, graph: Graph, now: Date): { at: n
     const s = scheduleOf(record, now);
     if (s === undefined) continue;
     const at = Date.parse(record.lastPassedAt) + s.intervalDays * DAY_MS;
+    // 日期写坏了（解析不出时间）的记录不参与调度，否则睡到 NaN 会把调度器带偏
+    if (!Number.isFinite(at)) continue;
     if (best === undefined || at < best.at) {
       best = {
         at,
@@ -190,6 +208,13 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   /** 主动触达的去向：显式配置的会话；空串表示还不知道，等学生第一次发来消息时记住 */
   const home0 = options.defaultThreadKey ?? "";
   const log = options.onLog ?? (() => {});
+  /** 时钟与 Harness 共用同一个（测试里是假钟）：发件箱里题目的「过期」按它算 */
+  const nowMs = options.now ?? Date.now;
+  const setRetryTimer = options.setRetryTimer ?? ((callback: () => void, delayMs: number) => {
+    const timer = setTimeout(callback, delayMs);
+    timer.unref();
+    return () => clearTimeout(timer);
+  });
 
   if (options.storage === undefined) await mkdir(dirname(options.db), { recursive: true });
   const storage = options.storage ?? (await openNodeSqliteStorage(options.db));
@@ -209,35 +234,128 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   const deps = makeDeps(options);
   const rootId = workspace.rootConversationId;
 
-  // ---- 发件箱：同一时刻只投一轮，避免任务阶段与入站处理同时送同一条 ----
-  let flushing: Promise<void> | undefined;
+  // ---- 发件箱 ----
+  // 同一时刻只跑一轮投递。一轮结束时会再看一眼发件箱：在它的快照之后、结束之前放进来的消息，
+  // 不能因为「刚好赶上别人在送」就一直等着没人送。
+  // 送失败的消息等一会儿再试，一次比一次久；连续失败到上限就放弃这条。
+  let draining: Promise<void> | undefined;
+  let rerun = false;
+  let cancelRetry: (() => void) | undefined;
+
+  const outboxItems = async (): Promise<OutboxItem[]> =>
+    ((await harness.snapshot(OutboxDoc, ctx)) ?? { items: [] }).items.map((item) => ({ ...item }));
+
+  const retryDelay = (attempts: number): number =>
+    RETRY_BACKOFF_MS[Math.min(attempts, RETRY_BACKOFF_MS.length) - 1] ?? RETRY_BACKOFF_MS[0];
+
+  /** 给还没送出去的消息里最早的那次重试上定时器 */
+  const armRetry = (items: readonly OutboxItem[]): void => {
+    cancelRetry?.();
+    cancelRetry = undefined;
+    const first = items.reduce<number | undefined>(
+      (min, item) => (item.retryAt !== undefined && (min === undefined || item.retryAt < min) ? item.retryAt : min),
+      undefined,
+    );
+    if (first === undefined) return;
+    cancelRetry = setRetryTimer(
+      () => {
+        cancelRetry = undefined;
+        void flush().catch(() => {});
+      },
+      Math.max(0, first - nowMs()),
+    );
+  };
+
   const flush = (): Promise<void> => {
-    if (flushing !== undefined) return flushing;
-    flushing = (async () => {
-      const outbox: { items: readonly { id: string; threadKey: string; text: string }[] } =
-        (await harness.snapshot(OutboxDoc, ctx)) ?? { items: [] };
-      const delivered: string[] = [];
-      for (const item of outbox.items) {
-        try {
-          await options.channel.send(item.threadKey, { text: item.text });
-        } catch (e) {
-          // 送不出去的留在发件箱里下次再送，也不挡住后面的消息：通道的故障不该拖垮任务
-          log(`有一条消息送不出去，稍后重试（${(e as Error).message}）：${item.text.split("\n")[0] ?? ""}`);
-          continue;
+    if (draining !== undefined) {
+      rerun = true;
+      return draining;
+    }
+    draining = (async () => {
+      try {
+        for (let round = 0; round < 50; round++) {
+          rerun = false;
+          const items = await outboxItems();
+          const now = nowMs();
+          // 上一轮送失败、还在等退避的先不动
+          const ready = items.filter((item) => item.retryAt === undefined || item.retryAt <= now);
+          if (ready.length === 0) {
+            if (!rerun) {
+              armRetry(items);
+              return;
+            }
+            continue;
+          }
+          const remove: string[] = [];
+          const kept: OutboxItem[] = [];
+          const notDelivered: number[] = [];
+          const giveUp = (item: OutboxItem, why: string): void => {
+            remove.push(item.id);
+            if (item.taskId !== undefined) notDelivered.push(item.taskId);
+            log(`${why}，不再送这条消息：${item.text.split("\n")[0] ?? ""}`);
+          };
+          // 消息可能在发件箱里等过一会儿：主动推送的题目此刻若落在免打扰时段，不再往外送
+          const quiet =
+            ready.some((item) => item.kind === "ask" && item.proactive === true) &&
+            inQuietHours(await workspace.rhythm(), new Date(now));
+          for (const item of ready) {
+            const stale = item.kind === "ask" && ((item.expiresAt !== undefined && item.expiresAt <= now) || (item.proactive === true && quiet));
+            if (stale) {
+              giveUp(item, item.proactive === true && quiet ? "此刻是免打扰时段" : "题目已经过期");
+              continue;
+            }
+            try {
+              await options.channel.send(item.threadKey, { text: item.text });
+            } catch (e) {
+              const attempts = (item.attempts ?? 0) + 1;
+              const head = item.text.split("\n")[0] ?? "";
+              if (attempts >= MAX_SEND_ATTEMPTS) {
+                giveUp(item, `连续 ${attempts} 次送不出去（${(e as Error).message}）`);
+              } else {
+                log(`有一条消息送不出去，稍后再试（已 ${attempts} 次；${(e as Error).message}）：${head}`);
+                kept.push({ ...item, attempts, retryAt: now + retryDelay(attempts) });
+              }
+              continue;
+            }
+            remove.push(item.id);
+            log(`→ [${item.threadKey}] ${item.text.split("\n")[0] ?? ""}`);
+          }
+          if (remove.length > 0 || kept.length > 0) {
+            await harness.commit(
+              async (tx) => {
+                const doc = await tx.doc(OutboxDoc);
+                doc.items = doc.items
+                  .map((item) => kept.find((k) => k.id === item.id) ?? item)
+                  .filter((item) => !remove.includes(item.id));
+                if (notDelivered.length > 0) {
+                  // 题目没送到学生手里：回写触达记录，别让它算成「没理会」
+                  const r = await tx.doc(RhythmDoc);
+                  for (const push of r.pushes) {
+                    if (push.outcome === undefined && push.taskId !== undefined && notDelivered.includes(push.taskId)) {
+                      push.outcome = "undelivered";
+                    }
+                  }
+                }
+              },
+              ctx,
+            );
+          }
+          // 没送到的题不用再等回答：学生没看到题，绑定着只会把他后面的话当成这道题的回答
+          for (const taskId of notDelivered) await harness.abortTask(taskId as TaskId, ctx).catch(() => {});
+          if (rerun) continue;
+          armRetry(items.filter((item) => !ready.includes(item)).concat(kept));
+          return;
         }
-        delivered.push(item.id);
-        log(`→ [${item.threadKey}] ${item.text.split("\n")[0] ?? ""}`);
-      }
-      if (delivered.length > 0) {
-        await harness.commit(async (tx) => {
-          const doc = await tx.doc(OutboxDoc);
-          doc.items = doc.items.filter((i) => !delivered.includes(i.id));
-        }, ctx);
+        log("发件箱清了 50 轮还没清空，先停手");
+      } catch (e) {
+        log(`发件箱投递出错：${(e as Error).message}`);
       }
     })().finally(() => {
-      flushing = undefined;
+      draining = undefined;
+      // 在最后一轮快照之后、这里交还之前进来的调用：它们的消息还没被看到，再清一轮
+      if (rerun) void flush().catch(() => {});
     });
-    return flushing;
+    return draining;
   };
 
   const say = async (threadKey: string, text: string): Promise<void> => {
@@ -260,16 +378,17 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     nextDue: (mastery, now) => nextDue(mastery, options.graph, now),
     flush,
     log,
+    // 与 CLI 的 settle 同一约定：atoms 目录同级 content/
+    settle: async (atom) => {
+      const r = await settleAtom(atom, workspace, options.llm, join(options.atomsDir, "..", "content"));
+      if (r.written) log(`已沉淀教材: ${r.path}`);
+    },
   });
 
   const createMicroCheck = (input: { threadKey: string; atom: Atom; proactive: boolean }): Promise<unknown> =>
     harness.commit(
       (tx) =>
-        tx.createTask(
-          MicroCheck,
-          { ...input, ttlMs },
-          { ownership: { kind: "conversation" }, conversationId: rootId },
-        ),
+        tx.createTask(MicroCheck, { ...input, ttlMs }, { ownership: { kind: "conversation" }, conversationId: rootId }),
       ctx,
     );
 
@@ -298,10 +417,15 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     return reply;
   }
 
+  /** 停掉一道题。它可能早就不在了（进程在它了结的那一步退出，绑定留了下来）：找得到才停。 */
+  async function abortIfPresent(taskId: number): Promise<void> {
+    if (await harness.getTask(taskId as TaskId, ctx) !== undefined) await harness.abortTask(taskId as TaskId, ctx);
+  }
+
   /** 学生自己要一道题：按 5 分钟的碎片挑。同一话题上还有题在等就先撤掉它。 */
   async function startMicro(threadKey: string): Promise<void> {
     const open = (await workspace.threadRoutes())[threadKey];
-    if (open !== undefined) await harness.abortTask(open.taskId as TaskId, ctx);
+    if (open !== undefined) await abortIfPresent(open.taskId);
     const mastery = await workspace.mastery();
     const states = deriveStates(options.graph, directOf(mastery));
     const plan = planFragment({ graph: options.graph, states, mastery, minutes: MICRO_MINUTES });
@@ -319,28 +443,38 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       await say(threadKey, "现在没有在等的题。回「来一题」随时开始。");
       return;
     }
-    await harness.abortTask(open.taskId as TaskId, ctx);
+    await abortIfPresent(open.taskId);
+    // 那道题其实早就结束了、绑定却还在（比如进程在它了结的那一步退出）：顺手清掉
+    await harness.commit(async (tx) => {
+      const routes = await tx.doc(ThreadRouteDoc);
+      if (routes[threadKey]?.taskId === open.taskId) delete routes[threadKey];
+    }, ctx);
     await say(threadKey, "好，这道题先放着。");
   }
 
-  async function process(threadKey: string, text: string, hasAudio: boolean, rerouted: boolean): Promise<void> {
+  /** 路由并分派。返回「回答投给了哪道题」（没有则是 undefined）。 */
+  async function process(threadKey: string, text: string, rerouted: boolean): Promise<TaskId | undefined> {
     const open = (await workspace.threadRoutes())[threadKey];
-    const decision = await route(deps.assessor, { text, hasAudio, asked: open !== undefined });
+    const decision = await route(deps.assessor, { text, hasAudio: false, asked: open !== undefined });
 
     if (decision.action === "attach") {
-      const result = await harness.signal(open!.taskId as TaskId, StudentAnswer, "answer", { text }, ctx);
+      const taskId = open!.taskId as TaskId;
+      // 没有内容可投：什么都不做，题目继续等着
+      if (text === "") return taskId;
+      const result = await harness.signal(taskId, StudentAnswer, "answer", { text }, ctx);
       if (result === "closed" || result === "not_found") {
-        // 那道题已经结束（比如刚好超时）：清掉过期的绑定，当作新消息重新路由
+        // 那道题已经结束（比如刚好超时）：只清掉仍指向它的绑定，当作新消息重新路由
         await harness.commit(async (tx) => {
-          delete (await tx.doc(ThreadRouteDoc))[threadKey];
+          const routes = await tx.doc(ThreadRouteDoc);
+          if (routes[threadKey]?.taskId === open!.taskId) delete routes[threadKey];
         }, ctx);
-        if (!rerouted) await process(threadKey, text, hasAudio, true);
-        return;
+        if (!rerouted) return process(threadKey, text, true);
+        return undefined;
       }
       if (result === "duplicate") await say(threadKey, "这道题已经收到回答了，正在判。");
-      return;
+      return taskId;
     }
-    if (decision.action === "ignore") return;
+    if (decision.action === "ignore") return undefined;
 
     const { intent } = decision;
     switch (intent.kind) {
@@ -363,6 +497,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
         await say(threadKey, await deps.ingest(intent.url));
         break;
     }
+    return undefined;
   }
 
   /** 显式配置过的去向优先；否则学生第一次从「主场」会话发来消息时记住它。 */
@@ -399,29 +534,63 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     if (msg.home === true) await rememberHome(msg.threadKey);
 
     let text = msg.text;
+    let skip = false;
     if (msg.audio !== undefined) {
+      const questionOpen = (await workspace.threadRoutes())[msg.threadKey] !== undefined;
+      const still = questionOpen ? "这道题还开着，" : "";
       if (deps.transcriber === undefined) {
-        await say(msg.threadKey, "还没配置语音识别（需要 DEEPSEEK_API_KEY），先打字回答吧。");
+        await say(msg.threadKey, `还没配置语音识别（需要 DEEPSEEK_API_KEY），${still}请打字。`);
+        skip = true;
       } else {
         try {
           text = (await deps.transcriber(msg.audio)).trim();
-          await say(msg.threadKey, `🎙️ 听到：${text}`);
         } catch (e) {
-          await say(msg.threadKey, `这段语音没听清（${(e as Error).message}），再发一次或直接打字。`);
-          text = "";
+          // 没转出文字就不投：空白回答会把题目了结。题目留着，让学生再说一次或打字。
+          await say(msg.threadKey, `这段语音没听清（${(e as Error).message}）。${still}再发一次，或直接打字。`);
+          skip = true;
         }
+        if (!skip && text === "") {
+          await say(msg.threadKey, `这段语音里没有听出文字。${still}再发一次，或直接打字。`);
+          skip = true;
+        }
+        if (!skip) await say(msg.threadKey, `🎙️ 听到：${text}`);
       }
     }
 
+    // 转写出来的文字按普通文字消息路由：有题在等就是回答，否则可以是「停」「来一题」这样的命令，也可以是问答
+    let answered: TaskId | undefined;
     try {
-      await process(msg.threadKey, text, msg.audio !== undefined, false);
+      if (!skip) answered = await process(msg.threadKey, text, false);
     } catch (e) {
       log(`处理消息出错：${(e as Error).message}`);
       await say(msg.threadKey, `处理这条消息时出了点问题：${(e as Error).message}`);
+    } finally {
+      // 不管上面顺不顺利，都要把回复送出去
+      try {
+        await idle();
+      } catch (e) {
+        log(`${(e as Error).message}`);
+      }
+      // 回答投出去了，那道题却在我读到之前就已经按「没人答」了结（时限边缘的几毫秒）：告诉学生
+      if (answered !== undefined) {
+        const settled = await harness.getTask<MicroResult>(answered as TaskId<MicroResult>, ctx);
+        const state = settled?.state;
+        if (state?.status === "terminal" && state.outcome.status === "completed" && state.outcome.result.verdict === "expired") {
+          await say(msg.threadKey, "你来晚了一步：这道题刚好过期，回答没有被判定。回「来一题」再答一次。");
+        }
+      }
+      await flush().catch((e: unknown) => log(`发件箱投递出错：${(e as Error).message}`));
     }
-    await idle();
-    await flush();
   }
+
+  // 入站串行处理：两条消息几乎同时到（聊天通道里很常见）时，后一条等前一条处理完再走，
+  // 免得两个回答抢同一道题，或者两条回复挤在一起送丢一条。
+  let chain: Promise<void> = Promise.resolve();
+  const enqueue = (msg: InboundMessage): Promise<void> => {
+    const run = chain.then(() => inbound(msg));
+    chain = run.catch(() => {});
+    return run;
+  };
 
   // ---- 启动 ----
   const page = await harness.commit(
@@ -445,20 +614,15 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   if (home0 !== "") await workspace.setRhythm({ homeThreadKey: home0 });
 
   // 推模式通道（飞书）：每收到一条消息就走同一条入站路径
-  options.channel.onMessage?.(async (msg) => {
-    try {
-      await inbound(msg);
-    } catch (e) {
-      log(`处理消息出错：${(e as Error).message}`);
-    }
-  });
+  options.channel.onMessage?.((msg) => enqueue(msg));
 
   return {
     workspace,
-    inbound,
+    inbound: enqueue,
     flush,
     idle,
     close: async () => {
+      cancelRetry?.();
       setHost(undefined);
       await harness.close(ctx);
     },

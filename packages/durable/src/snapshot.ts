@@ -15,7 +15,7 @@ import { backup, DatabaseSync } from "node:sqlite";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createSession } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { type MasteryValue, type RhythmValue, type UnjudgedValue, Workspace } from "./workspace.ts";
+import { Workspace, defaultRhythm, type MasteryValue, type RhythmValue, type UnjudgedValue } from "./workspace.ts";
 
 /** 只读视图：只暴露读方法，读路径上在类型层面就调不到任何写操作。 */
 export type MasteryReader = {
@@ -29,14 +29,7 @@ export type MasteryReader = {
 export const EMPTY_READER: MasteryReader = {
   mastery: async () => ({}),
   unjudged: async () => ({}),
-  rhythm: async () => ({
-    mode: "observe",
-    quietHours: { start: 23, end: 8 },
-    dailyCap: 3,
-    backoffHours: 24,
-    observed: [],
-    pushes: [],
-  }),
+  rhythm: async () => defaultRhythm(),
   close: async () => {},
 };
 
@@ -59,10 +52,20 @@ export async function openSnapshot(db: string, options?: { readonly dir?: string
   } finally {
     source.close();
   }
-  const workspace = await Workspace.open(
-    createSession(await openNodeSqliteStorage(snapshot)),
-    BACKGROUND_CONTEXT,
-  );
+  let workspace: Workspace;
+  try {
+    workspace = await Workspace.open(createSession(await openNodeSqliteStorage(snapshot)), BACKGROUND_CONTEXT);
+  } catch (e) {
+    // 打开失败也别把快照留在临时目录里
+    for (const name of [snapshot, `${snapshot}-wal`, `${snapshot}-shm`]) {
+      try {
+        rmSync(name, { force: true });
+      } catch {
+        // 留给系统清理临时目录
+      }
+    }
+    throw e;
+  }
   return {
     mastery: () => workspace.mastery(),
     unjudged: () => workspace.unjudged(),
