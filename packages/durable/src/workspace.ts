@@ -61,10 +61,10 @@ export const UnjudgedDoc = defineDoc<UnjudgedValue>({
   initial: (): UnjudgedValue => ({}),
 });
 
-/** 主动触达的模式：observe 只记录「本会推送什么」不真推，人审无误后再切 auto。 */
+/** 主动触达的模式：observe 按 auto 的同一套规则在影子记录上推演、记下每一步，但不真推；人审无误后再切 auto。 */
 export type ProactiveMode = "observe" | "auto";
 
-/** observe 模式下记下的一条影子决策。 */
+/** observe 模式下记下的一条影子决策（本会推送哪道 / 为什么先不推）。 */
 export type ObservedDecision = {
   at: string; // ISO 时间戳
   atomId: string;

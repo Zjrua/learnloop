@@ -1,5 +1,5 @@
 /** learnloop rhythm：主动触达的节奏设置与影子决策日志。
- *  默认 observe：daemon 只记录「本会推送什么」；看过日志觉得对了，再 --mode auto。 */
+ *  默认 observe：daemon 不真推，只按 auto 的规则在影子记录上推演，每一步都记在这里；看过觉得对了，再 --mode auto。 */
 
 import type { RhythmValue } from "@learnloop/durable";
 import { fail, openWritable, optionValue, readState, type CliContext } from "../shared.ts";
@@ -35,16 +35,23 @@ export async function rhythmCommand(ctx: CliContext): Promise<void> {
   }
 
   const r = (await readState(ctx)).rhythm;
-  console.log(`主动触达: ${r.mode === "observe" ? "observe（只记录「本会推送什么」，不真推）" : "auto（会真推）"}`);
+  console.log(`主动触达: ${r.mode === "observe" ? "observe（不真推；按 auto 的规则推演，每一步都记在下面）" : "auto（会真推）"}`);
   console.log(
     `发到: ${r.homeThreadKey === undefined ? "还没确定——学生在通道里发来第一条消息后自动记住" : r.homeThreadKey}`,
   );
   console.log(`免打扰 ${r.quietHours.start}–${r.quietHours.end} 点 · 每天上限 ${r.dailyCap} 次 · 连续没理会后退避 ${r.backoffHours} 小时\n`);
 
+  /** 本地时间：每日上限、免打扰都按本地时钟算，日志也按本地时钟看 */
+  const localTime = (iso: string): string => {
+    const d = new Date(iso);
+    const pad = (n: number): string => String(n).padStart(2, "0");
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
+
   if (r.observed.length > 0) {
     console.log("影子决策（observe 模式：按 auto 的规则推演「推不推、推哪道」，最新在前）:");
     for (const o of [...r.observed].reverse().slice(0, 10)) {
-      console.log(`  ${o.at.slice(0, 16).replace("T", " ")}  ${o.atomId.replace("ka/", "")}  ${o.reason}`);
+      console.log(`  ${localTime(o.at)}  ${o.atomId.replace("ka/", "")}  ${o.reason}`);
     }
     console.log();
   }
@@ -52,7 +59,7 @@ export async function rhythmCommand(ctx: CliContext): Promise<void> {
     console.log("主动触达记录（最新在前）:");
     const label = { answered: "已回答", ignored: "没理会", stopped: "主动放弃", undelivered: "没送到" } as const;
     for (const p of [...r.pushes].reverse().slice(0, 10)) {
-      console.log(`  ${p.at.slice(0, 16).replace("T", " ")}  ${p.atomId.replace("ka/", "")}  ${p.outcome === undefined ? "等回答" : label[p.outcome]}`);
+      console.log(`  ${localTime(p.at)}  ${p.atomId.replace("ka/", "")}  ${p.outcome === undefined ? "等回答" : label[p.outcome]}`);
     }
     console.log();
   }

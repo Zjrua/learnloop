@@ -6,7 +6,7 @@
  * 消息怎么走：
  *   通道 → 去重 →（语音先转写）→ Router（先 Gate，判不了才 Assessor）→ Worker
  *   Worker 不直接回话，只写发件箱；daemon 把发件箱投递回通道。
- * 主动找人（到期复习）只由 Scheduler 发起，默认 observe：只记影子决策，不真推。 */
+ * 主动找人（到期复习）只由 Scheduler 发起，默认 observe：按 auto 的规则推演并记录，不真推。 */
 
 import { mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";

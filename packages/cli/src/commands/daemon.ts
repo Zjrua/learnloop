@@ -29,6 +29,8 @@ export async function daemonCommand(ctx: CliContext): Promise<void> {
   const voice = loadVoiceConfig();
   const log = (line: string): void => console.error(`  ${line}`);
   const features = voice === undefined ? " · 未配置语音与联网" : " · 语音与联网已开启";
+  const modeLine = (mode: "observe" | "auto"): string =>
+    mode === "observe" ? "observe（只推演不真推，learnloop rhythm 看）" : "auto（会真推）";
 
   if (channelName === "feishu") {
     const config = loadFeishuConfig();
@@ -48,8 +50,10 @@ export async function daemonCommand(ctx: CliContext): Promise<void> {
       onLog: log,
     });
     feishu.start();
-    console.log(`daemon 已启动（通道 feishu · 主动触达 ${(await daemon.workspace.rhythm()).mode}${features}）。Ctrl-C 退出。`);
-    if (config.defaultChatId === undefined) {
+    const rhythm = await daemon.workspace.rhythm();
+    console.log(`daemon 已启动（通道 feishu · 主动触达 ${modeLine(rhythm.mode)}${features}）。Ctrl-C 退出。`);
+    // 库里记住的会话也算数：之前在单聊里发过消息的话，这里就不用再提示
+    if (rhythm.homeThreadKey === undefined) {
       console.log("还没指定主动触达发到哪：在单聊里给机器人发一条消息，它会记住那个会话。");
     }
     await new Promise<void>((resolve) => {
@@ -78,7 +82,7 @@ export async function daemonCommand(ctx: CliContext): Promise<void> {
     onLog: log,
   });
   const rhythm = await daemon.workspace.rhythm();
-  console.log(`daemon 已启动（通道 cli · 主动触达 ${rhythm.mode}${features}）`);
+  console.log(`daemon 已启动（通道 cli · 主动触达 ${modeLine(rhythm.mode)}${features}）`);
   console.log("直接打字；:audio <文件> 发语音；/quit 退出。\n");
 
   const rl = createInterface({ input: process.stdin, output: process.stderr });
