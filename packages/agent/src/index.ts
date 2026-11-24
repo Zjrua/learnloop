@@ -5,3 +5,4 @@ export * from "./study.ts";
 export * from "./review.ts";
 export * from "./settle.ts";
 export * from "./plan.ts";
+export * from "./voice.ts";

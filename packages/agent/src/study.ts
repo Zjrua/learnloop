@@ -187,10 +187,35 @@ export async function runCheckFlow(
     ...(answer === undefined ? {} : { answer }),
   });
 
-  return applyOutcome(atom, workspace, outcome, async () => {
+  return applyOutcome(atom, workspace, outcome, settleInto(atom, workspace, llm, atomsDir));
+}
+
+/** done 之后自动沉淀教材章节的那一步（LLM 不可用时静默降级）。 */
+function settleInto(atom: Atom, workspace: Workspace, llm: LlmConfig, atomsDir: string): () => Promise<void> {
+  return async () => {
+    const { join } = await import("node:path");
     const { settleAtom } = await import("./settle.ts");
     // 与 CLI settle 同一约定：atoms 目录同级 content/
     const r = await settleAtom(atom, workspace, llm, join(atomsDir, "..", "content")).catch(() => ({ path: "", written: false }));
-    if (r.written) console.log(`→ 已沉淀教材: ${r.path}\n`);
+    if (r.written) console.log(`→ 已沉淀教材: ${r.path}
+`);
+  };
+}
+
+/** 已有作答内容时直接检验并落库——语音转写之后走这里。与 runCheckFlow 的区别只在作答从哪来。 */
+export async function checkAnswered(
+  atom: Atom,
+  workspace: Workspace,
+  llm: LlmConfig,
+  atomsDir: string,
+  answer: string,
+): Promise<CheckOutcome> {
+  const { join } = await import("node:path");
+  const outcome = await runCheck(atom, {
+    cwd: join(atomsDir, ".."),
+    judge: (q, ref, a) => judge(llm, q, ref, a),
+    answer,
   });
+  await applyOutcome(atom, workspace, outcome, settleInto(atom, workspace, llm, atomsDir));
+  return outcome;
 }

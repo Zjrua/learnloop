@@ -149,3 +149,58 @@ export function planDay(input: PlanInput): DailyPlan {
 
   return { today, suggested, otherDue, reasons, progressRow };
 }
+
+/** 一道碎片题大约要几分钟（读题、口头或文字作答、看反馈） */
+export const MINUTES_PER_ITEM = 3;
+
+/** 这个原子的检验能不能在碎片里作答：quiz / feynman 几句话就能答；
+ *  code-problem 要在电脑前，derivation 要动手推导。 */
+export const answerableInFragment = (atom: Atom): boolean =>
+  atom.check.type === "quiz" || atom.check.type === "feynman";
+
+export type FragmentItem =
+  | { readonly atom: Atom; readonly why: "due"; readonly dueInDays: number }
+  | { readonly atom: Atom; readonly why: "learning" }
+  | { readonly atom: Atom; readonly why: "ready" };
+
+export type FragmentPlan = {
+  readonly minutes: number;
+  readonly items: readonly FragmentItem[];
+};
+
+/** 碎片时间（几分钟）里做什么：只挑答得完的检验，按「最该做」排序。
+ *
+ *  候选顺序：到期复习（最逾期的在前）→ 学过但还没通过的 → 窄到能在碎片里学完的新原子（最短的在前）。
+ *  条数上限 = 分钟数 / 每题分钟数。宏观上今天学哪条线仍由 planDay 决定，这里只在已到期的
+ *  复习和已开始的学习里挑，不打乱四线节奏。 */
+export function planFragment(input: PlanInput & { readonly minutes: number }): FragmentPlan {
+  const cap = Math.max(1, Math.floor(input.minutes / MINUTES_PER_ITEM));
+  const now = new Date(input.today ?? new Date().toISOString().slice(0, 10));
+  const due: Extract<FragmentItem, { why: "due" }>[] = [];
+  const learning: Extract<FragmentItem, { why: "learning" }>[] = [];
+  const ready: Extract<FragmentItem, { why: "ready" }>[] = [];
+
+  for (const atomId of input.graph.topoOrder) {
+    const atom = input.graph.atoms.get(atomId);
+    if (atom === undefined || !answerableInFragment(atom)) continue;
+    const record = input.mastery[atomId];
+    if (record !== undefined && record.evidence.length > 0) {
+      const s = scheduleOf(record, now);
+      if (s !== undefined) {
+        // 通过过的：按遗忘曲线走，到期才复习
+        if (s.dueInDays <= 0) due.push({ atom, why: "due", dueInDays: s.dueInDays });
+        continue;
+      }
+      if (record.state === "learning") learning.push({ atom, why: "learning" });
+      continue;
+    }
+    // 没学过的：只有窄到能在碎片里学完的才算
+    if (input.states.get(atomId) === "ready" && atom.estimateMin <= input.minutes) {
+      ready.push({ atom, why: "ready" });
+    }
+  }
+
+  due.sort((a, b) => a.dueInDays - b.dueInDays);
+  ready.sort((a, b) => a.atom.estimateMin - b.atom.estimateMin);
+  return { minutes: input.minutes, items: [...due, ...learning, ...ready].slice(0, cap) };
+}

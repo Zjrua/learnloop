@@ -1,21 +1,16 @@
 /** LearnLoop 的 durable 层：封装 pi-durable，定义 loop 用的文档与记录。
  *
- * 核心映射（M1 范围）：
+ * 核心映射：
  *   - 一个 LearnLoop 工作区 = 一个 Session（storage 由调用方注入）
  *   - mastery 状态 = 根会话上的 rewindable conversation doc（可按 entry 回读历史）
  *   - 学习对话 = conversation + entries
  *   - check 证据 = mastery doc 里的 evidence 数组（追加式）
- *   - 判分故障（unavailable）= UnjudgedDoc（session 级）：证据链只存真实判定，故障另记，status 据此提示重检
+ *   - 未判定项 / 节奏 / 话题路由 / 发件箱 = 全库各一份的 session doc
  */
 
 // chord 1.6 起根入口不再转出 context 子模块（pi-durable 自身也从这里引）
 import type { Context } from "@earendil-works/chord/context";
-import type {
-  ConversationId,
-  EntryId,
-  JsonObject,
-  Session,
-} from "@earendil-works/pi-durable";
+import type { ConversationId, EntryId, Session, Tx } from "@earendil-works/pi-durable";
 import { defineDoc } from "@earendil-works/pi-durable";
 import type { CheckType, UnavailableReason } from "@learnloop/core";
 
@@ -66,11 +61,166 @@ export const UnjudgedDoc = defineDoc<UnjudgedValue>({
   initial: (): UnjudgedValue => ({}),
 });
 
+/** 主动触达的模式：observe 只记录「本会推送什么」不真推，人审无误后再切 auto。 */
+export type ProactiveMode = "observe" | "auto";
+
+/** observe 模式下记下的一条影子决策。 */
+export type ObservedDecision = {
+  at: string; // ISO 时间戳
+  atomId: string;
+  reason: string;
+};
+
+/** 一次主动触达（daemon 主动找人做一道到期复习）。outcome 在学生回答或超时后补上。 */
+export type PushRecord = {
+  at: string; // ISO 时间戳
+  atomId: string;
+  outcome?: "answered" | "ignored" | "stopped";
+};
+
+/** 主动触达的节奏（RhythmDoc，全库一份）。 */
+export type RhythmValue = {
+  mode: ProactiveMode;
+  /** 免打扰时段（本地小时，0–23 的小数）；start > end 表示跨午夜 */
+  quietHours: { start: number; end: number };
+  /** 每天最多主动触达几次 */
+  dailyCap: number;
+  /** 连续两次没人理之后，退避多少小时 */
+  backoffHours: number;
+  /** observe 模式下的影子决策（有界，最新在末尾） */
+  observed: ObservedDecision[];
+  /** 主动触达记录（有界，最新在末尾） */
+  pushes: PushRecord[];
+};
+
+export const RHYTHM_LOG_LIMIT = 50;
+
+/** 每次返回一份新的：文档是可变 JSON，不能让初始值共享同一个对象。 */
+export function defaultRhythm(): RhythmValue {
+  return {
+    mode: "observe",
+    quietHours: { start: 23, end: 8 },
+    dailyCap: 3,
+    backoffHours: 24,
+    observed: [],
+    pushes: [],
+  };
+}
+
+export const RhythmDoc = defineDoc<RhythmValue>({
+  kind: "learnloop.rhythm",
+  version: 1,
+  scope: "session",
+  checkpointWhen: () => false,
+  initial: (): RhythmValue => defaultRhythm(),
+});
+
+/** 话题路由（ThreadRouteDoc）：外部话题 key → 正在这个话题上等回答的那次检验。
+ *  话题的第一条消息走 Router；绑定之后，同一话题的后续消息直投给那次检验，不再打扰 Router。 */
+export type ThreadRoute = {
+  taskId: number;
+  atomId: string;
+  askedAt: string; // ISO 时间戳
+};
+
+export type ThreadRouteValue = { [threadKey: string]: ThreadRoute };
+
+export const ThreadRouteDoc = defineDoc<ThreadRouteValue>({
+  kind: "learnloop.thread-routes",
+  version: 1,
+  scope: "session",
+  checkpointWhen: () => false,
+  initial: (): ThreadRouteValue => ({}),
+});
+
+/** 发件箱（OutboxDoc）：worker 不直接给人发消息，只往这里写，由 daemon 投递后删除。
+ *  写入与任务状态在同一个 commit 里落库——进程崩溃重启后，没送出去的不会丢。 */
+export type OutboxItem = {
+  id: string;
+  threadKey: string;
+  text: string;
+  createdAt: string; // ISO 时间戳
+};
+
+export type OutboxValue = { items: OutboxItem[] };
+
+export const OutboxDoc = defineDoc<OutboxValue>({
+  kind: "learnloop.outbox",
+  version: 1,
+  scope: "session",
+  checkpointWhen: () => false,
+  initial: (): OutboxValue => ({ items: [] }),
+});
+
 /** 去掉某原子下与 check 同类型的未判定条目；清空后返回 undefined（文档里不留空数组）。 */
 function withoutCheck(entries: UnjudgedEntry[] | undefined, check: string): UnjudgedEntry[] | undefined {
   if (entries === undefined) return undefined;
   const rest = entries.filter((e) => e.check !== check);
   return rest.length > 0 ? rest : undefined;
+}
+
+/** 在一个事务里追加证据并推进状态（规则见 recordEvidence）。
+ *  recordEvidence 与 daemon 的碎片检验共用：后者要把它和任务的终态放进同一个 commit，
+ *  重启才不会重复记证据。 */
+export async function commitEvidence(
+  tx: Tx,
+  rootId: ConversationId,
+  atomId: string,
+  check: CheckType,
+  passed: boolean,
+  note?: string,
+  at?: string,
+): Promise<void> {
+  const today = at ?? new Date().toISOString().slice(0, 10);
+  const m = await tx.doc(MasteryDoc, rootId);
+  const prev = m[atomId];
+  const prevEvidence = prev?.evidence ?? [];
+  const entry = {
+    at: today,
+    check,
+    passed,
+    ...(note === undefined ? {} : { note }),
+  };
+  let state: "learning" | "done" = prev?.state ?? "learning";
+  let lastPassedAt = prev?.lastPassedAt;
+  if (passed) {
+    // 规则：上一条证据是同类型通过 + 本次通过 → done（连续 2 次）
+    const last = prevEvidence.at(-1);
+    if (last !== undefined && last.passed && last.check === check) {
+      state = "done";
+    }
+    lastPassedAt = today;
+  }
+  m[atomId] = {
+    state,
+    evidence: [...prevEvidence, entry],
+    ...(lastPassedAt === undefined ? {} : { lastPassedAt }),
+  };
+
+  // 有了真实判定就不再「未判定」
+  const u = await tx.doc(UnjudgedDoc);
+  const pending = withoutCheck(u[atomId], check);
+  if (pending === undefined) delete u[atomId];
+  else u[atomId] = pending;
+}
+
+/** 在一个事务里登记一次判分故障（没有产生判定，不是证据）。 */
+export async function commitUnjudged(
+  tx: Tx,
+  atomId: string,
+  check: string,
+  reason: UnavailableReason,
+  detail: string,
+  at?: string,
+): Promise<void> {
+  const today = at ?? new Date().toISOString().slice(0, 10);
+  const u = await tx.doc(UnjudgedDoc);
+  u[atomId] = [...(withoutCheck(u[atomId], check) ?? []), { at: today, check, reason, detail }];
+}
+
+/** 追加一条待投递的消息。 */
+export async function commitOutbox(tx: Tx, item: OutboxItem): Promise<void> {
+  (await tx.doc(OutboxDoc)).items.push(item);
 }
 
 /** LearnLoop 工作区：持有一个 durable Session 和根会话。 */
@@ -114,10 +264,30 @@ export class Workspace {
     return (await this.session.snapshot(UnjudgedDoc, this.#ctx)) ?? {};
   }
 
+  /** 读主动触达的节奏设置与记录（没设置过就是默认值）。 */
+  async rhythm(): Promise<RhythmValue> {
+    return (await this.session.snapshot(RhythmDoc, this.#ctx)) ?? defaultRhythm();
+  }
+
+  /** 改节奏设置（模式、免打扰时段、每日上限、退避时长）。 */
+  async setRhythm(patch: Partial<Pick<RhythmValue, "mode" | "quietHours" | "dailyCap" | "backoffHours">>): Promise<void> {
+    await this.session.commit(async (tx) => {
+      const r = await tx.doc(RhythmDoc);
+      if (patch.mode !== undefined) r.mode = patch.mode;
+      if (patch.quietHours !== undefined) r.quietHours = { ...patch.quietHours };
+      if (patch.dailyCap !== undefined) r.dailyCap = patch.dailyCap;
+      if (patch.backoffHours !== undefined) r.backoffHours = patch.backoffHours;
+    }, this.#ctx);
+  }
+
+  /** 当前的话题路由（话题 key → 等回答的检验）。 */
+  async threadRoutes(): Promise<ThreadRouteValue> {
+    return (await this.session.snapshot(ThreadRouteDoc, this.#ctx)) ?? {};
+  }
+
   /** 记录一条 check 证据并更新状态。passed→按规则推进 state。
    * at：证据日期（YYYY-MM-DD），默认今天；历史导入时传实际完成日。
-   * 有了真实判定就不再「未判定」：同一个 commit 里清掉该原子同类型 check 的未判定条目，
-   * CLI check / import-done / scripts/record-check.mts 三条写路径因此行为一致。 */
+   * CLI check / import-done / scripts/record-check.mts 都走这里。 */
   async recordEvidence(
     atomId: string,
     check: CheckType,
@@ -125,41 +295,7 @@ export class Workspace {
     note?: string,
     at?: string,
   ): Promise<void> {
-    const today = at ?? new Date().toISOString().slice(0, 10);
-    await this.session.commit(async (tx) => {
-      const m = await tx.doc(MasteryDoc, this.rootConversationId);
-      const prev = m[atomId];
-      const prevEvidence = prev?.evidence ?? [];
-      const nextNote = note === undefined ? undefined : note;
-      const entry = {
-        at: today,
-        check,
-        passed,
-        ...(nextNote === undefined ? {} : { note: nextNote }),
-      };
-      let state: "learning" | "done" = prev?.state ?? "learning";
-      let lastPassedAt = prev?.lastPassedAt;
-      if (passed) {
-        // 规则：上一条证据是同类型通过 + 本次通过 → done（连续 2 次）
-        const last = prevEvidence.at(-1);
-        if (last !== undefined && last.passed && last.check === check) {
-          state = "done";
-        }
-        lastPassedAt = today;
-      }
-      const evidence = [...prevEvidence, entry];
-      const record: AtomMastery = {
-        state,
-        evidence,
-        ...(lastPassedAt === undefined ? {} : { lastPassedAt }),
-      };
-      m[atomId] = record;
-
-      const u = await tx.doc(UnjudgedDoc);
-      const pending = withoutCheck(u[atomId], check);
-      if (pending === undefined) delete u[atomId];
-      else u[atomId] = pending;
-    }, this.#ctx);
+    await this.session.commit((tx) => commitEvidence(tx, this.rootConversationId, atomId, check, passed, note, at), this.#ctx);
   }
 
   /** 登记一次判分故障——没有产生判定，不是证据：mastery 与「连续 2 次通过」计数都不动。
@@ -171,11 +307,7 @@ export class Workspace {
     detail: string,
     at?: string,
   ): Promise<void> {
-    const today = at ?? new Date().toISOString().slice(0, 10);
-    await this.session.commit(async (tx) => {
-      const u = await tx.doc(UnjudgedDoc);
-      u[atomId] = [...(withoutCheck(u[atomId], check) ?? []), { at: today, check, reason, detail }];
-    }, this.#ctx);
+    await this.session.commit((tx) => commitUnjudged(tx, atomId, check, reason, detail, at), this.#ctx);
   }
 
   /** 显式改状态（如「重新学习中」回退 done→learning）。 */
