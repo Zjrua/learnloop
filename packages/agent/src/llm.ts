@@ -25,35 +25,48 @@ export function loadLlmConfig(env: Record<string, string | undefined> = process.
   return { baseUrl: baseUrl.replace(/\/$/, ""), apiKey, model };
 }
 
-/** 非流式补全。reasoning 模型的思考内容被剥离，只取 content。 */
+/** 去掉正文里内联的思考块（<think>…</think>）：那是模型的草稿，不是给学生的回答。
+ *  没有闭合的思考块说明输出在思考阶段就被截断了，整段都算草稿。 */
+export function stripThinking(text: string): string {
+  const rest = text.replace(/<think>[\s\S]*?<\/think>/gi, "");
+  return /<think>/i.test(rest) ? "" : rest.trim();
+}
+
+/** 非流式补全：只取正文（content）。
+ *
+ *  绝不把 reasoning_content 当回答返回。思考占满输出额度时正文为空，以前会把一大段英文推理
+ *  当成导师的话回给学生，还会被记进对话历史。现在：确实是被截断（finish_reason = length，
+ *  网关没给时也按此处理）就加倍额度重试一次；仍然没有正文就抛错，由调用方决定怎么向学生解释。 */
 export async function chat(config: LlmConfig, messages: readonly LlmMessage[], maxTokens = 2048): Promise<string> {
-  const res = await fetch(`${config.baseUrl}/chat/completions`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${config.apiKey}`,
-    },
-    body: JSON.stringify({
-      model: config.model,
-      messages,
-      max_tokens: maxTokens,
-      temperature: 0.7,
-    }),
-  });
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    throw new Error(`LLM ${res.status}: ${body.slice(0, 200)}`);
+  let budget = maxTokens;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const res = await fetch(`${config.baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${config.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: config.model,
+        messages,
+        max_tokens: budget,
+        temperature: 0.7,
+      }),
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => "");
+      throw new Error(`LLM ${res.status}: ${body.slice(0, 200)}`);
+    }
+    const data = (await res.json()) as {
+      choices?: { finish_reason?: string; message?: { content?: string | null } }[];
+    };
+    const choice = data.choices?.[0];
+    const content = typeof choice?.message?.content === "string" ? stripThinking(choice.message.content) : "";
+    if (content !== "") return content;
+    if (choice?.finish_reason === "stop") break;
+    budget *= 2;
   }
-  const data = (await res.json()) as {
-    choices?: { message?: { content?: string | null; reasoning_content?: string | null } }[];
-  };
-  const msg = data.choices?.[0]?.message;
-  if (msg?.content === undefined || msg.content === null || msg.content === "") {
-    // 有些 reasoning 模型把正文放 reasoning_content；都空才算失败
-    if (msg?.reasoning_content) return msg.reasoning_content;
-    throw new Error("LLM 返回空内容");
-  }
-  return msg.content;
+  throw new Error("LLM 没有给出正文（思考占满了输出额度）");
 }
 
 /** 从 .env / .env.omlx 加载配置到 process.env（不覆盖已有）。 */

@@ -64,6 +64,23 @@ export function buildMasteryLine(record: AtomMastery | undefined): string {
   return line;
 }
 
+/** 问导师一次。模型没给出正文（思考占满额度、网关抖动）时返回提示而不是抛错——
+ *  一轮答不上来不该让整个陪学会话崩掉。 */
+export async function askTutor(
+  llm: LlmConfig,
+  atom: Atom,
+  history: readonly LlmMessage[],
+  asked: string,
+  masteryLine: string,
+  summary: string | undefined,
+): Promise<{ readonly ok: true; readonly reply: string } | { readonly ok: false; readonly notice: string }> {
+  try {
+    return { ok: true, reply: await guideTurn(llm, atom, history, asked, masteryLine, summary) };
+  } catch (e) {
+    return { ok: false, notice: `（导师这次没答上来：${(e as Error).message}。再发一次，或者换个问法。）` };
+  }
+}
+
 /** study：多轮陪学对话。/hint 要提示，/check 退出并进入检验，/quit 直接退出。 */
 export async function studyCommand(
   atom: Atom,
@@ -91,7 +108,10 @@ export async function studyCommand(
   const converse = async (shown: string, asked: string): Promise<string> => {
     const { recent, state } = await condenseHistory(llm, history, summaryState);
     summaryState = state;
-    const reply = await guideTurn(llm, atom, recent, asked, masteryLine, summaryState.summary);
+    const turn = await askTutor(llm, atom, recent, asked, masteryLine, summaryState.summary);
+    // 这一轮没答上来就不记进历史：问题还悬着，学生可以再问
+    if (!turn.ok) return turn.notice;
+    const reply = turn.reply;
     history.push({ role: "user", content: shown }, { role: "assistant", content: reply });
     await workspace.appendEntry(conversationId, "turn", [
       { role: "user", content: shown },
