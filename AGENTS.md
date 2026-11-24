@@ -41,10 +41,13 @@ daemon 摄取链接生成的只是**候选**，放在 `atoms/.candidates/`（加
 - `harness.waitForIdle()` 在有常驻任务时永不返回（调度器永远活着，睡着也算）。等任务安静要扫 `tx.scanTasks()` 的状态并按真实时间设上限，见 `daemon.ts` 的 `idle()`；空转固定次数在真实时钟下不够。
 - durable task 的定义是模块级的（`defineTask`），拿不到运行时对象：daemon 启动时 `setHost()` 登记依赖，任务阶段里 `requireHost()` 取。一个进程只跑一个 daemon。
 - tsconfig 的 lib 是 ES2022：`findLast` / `toSorted` 这类 ES2023 方法没有类型，用倒序循环。
-- 主动找人的规则都在 `packages/daemon/src/rhythm.ts` 的 `canPush`，默认 observe（只记影子决策）。新增任何会主动触达的路径都必须先过它。题超时与调度器醒来可能在同一瞬间，门禁里「刚超时、还没结清」那条就是防调度器抢在前面再推一道的。
+- 主动找人的规则都在 `packages/daemon/src/rhythm.ts` 的 `canPush`，默认 observe（不真推，但拿同一套规则在影子记录上推演，`learnloop rhythm` 能看到每一步）。新增任何会主动触达的路径都必须先过它。题超时与调度器醒来可能在同一瞬间，门禁里「刚超时、还没结清」那条就是防调度器抢在前面再推一道的。学生自己要的题不在触达记录里，所以调度器 `nudge` 与 `MicroCheck.ask` 各另查一遍话题绑定：有题在等就让位。题目没送到记成 `undelivered`，不算「没理会」、不累计退避。
 - Node 的 fetch 不走系统代理：daemon 里丢 GitHub 之类的链接可能抓取超时，需要 `NODE_USE_ENV_PROXY=1` 或直连网络。
-- 飞书通道（`packages/daemon/src/feishu.ts`）：SDK 只用于长连接；收发、取 token、下载语音走开放平台的 HTTP 接口。逻辑有单测（假传输层），SDK 调用有类型检查。2026-11-24 用真实应用验证了**凭证有效、长连接能建立**；真实收发与语音下载未验证。机器人身份需要的三项权限：`im:message.p2p_msg:readonly`（收单聊消息事件）、`im:message:send_as_bot`（发消息、回复）、`im:message:readonly`（下载消息里的资源——官方文档列的是 `im:message` / `im:message:readonly` / `im:message.history:readonly` 三选一，**不是** `im:resource`，那是上传用的）。
+- 飞书通道（`packages/daemon/src/feishu.ts`）：SDK 只用于长连接；收发、取 token、下载语音走开放平台的 HTTP 接口。逻辑有单测（假传输层），SDK 调用有类型检查。2026-11-24 用真实应用验证了**凭证、长连接、文字消息的真实收发**（单聊里收「状态」「来一题」，回状态与题目）；**语音下载、飞书里「回答→判分」完整走一遍**还没有验证。机器人身份需要的三项权限：`im:message.p2p_msg:readonly`（收单聊消息事件）、`im:message:send_as_bot`（发消息、回复）、`im:message:readonly`（下载消息里的资源——官方文档列的是 `im:message` / `im:message:readonly` / `im:message.history:readonly` 三选一，**不是** `im:resource`，那是上传用的）。订阅方式选长连接**并且**要加事件 `im.message.receive_v1`：只开了长连接、没加事件时，日志里一样只有 `ws client ready`，却一条消息也收不到。`LEARNLOOP_FEISHU_OPEN_ID` 可选，配了就只理这个人（open_id 会打印在 daemon 日志的入站行里）。
 - 主动触达发到哪（`RhythmDoc.homeThreadKey`）：显式配置的会话优先；否则 daemon 把学生第一次发来消息的「主场」会话（终端默认话题、飞书单聊，`InboundMessage.home`）记住。不知道去向时调度器只等不推。
+- **daemon 里凡是和时间有关的判断都走 Harness 的时钟**（`startDaemon` 的 `options.now`，测试里是假钟）：任务里的 `runtime.now()`、发件箱里的过期与退避重试时刻都算在内。混进 `Date.now()` 在生产里看不出差别，测试里两套时钟对不上——题目刚写进发件箱就被当成过期丢掉。发件箱的重试定时器因此也经 `options.setRetryTimer` 注入，测试把它挂在假钟上。
+- **睡到「过去某一刻」的任务不等定时器，下一次 commit 就醒**：调度器 `plan` 睡到 `min(到期时刻, now + RECHECK)`，到期时刻已经过去时就是这样。学生发「来一题」的那几个 commit 可能把调度器叫醒，它在题目落库前读到「话题上没有题」而建了推送任务——由 `MicroCheck.ask` 的第二道检查作废（记成没送到）。想让测试确定，先让调度器睡到一个未来的时刻（比如启动时不知道去向，它会等十分钟）。
+- Router 的显式命令（来一题 / 计划 / 状态 / 停）先于话题绑定匹配：有题在等时发「计划」，题照旧等着。清掉话题绑定只认「绑定仍指向这道题」，并且那道题找不到时不能抛错（绑定可能是它了结的那一步进程退出时留下的）。
 
 ## 代码地图
 
@@ -82,12 +85,14 @@ daemon 摄取链接生成的只是**候选**，放在 `atoms/.candidates/`（加
   - Router：零 token 的确定性门禁（话题已绑定→直投、链接→摄取、显式命令、语音），判不了的才交模型评估
   - Worker 不直接回话，只写发件箱（`OutboxDoc`），与任务状态在同一个 commit 里落库，崩溃不丢
   - 碎片检验 `MicroCheck`（durable task）：出题 → 睡下等回答的 signal 或超时 → 判分；证据与任务终态在同一个 commit 里，重启不重复记证据
-  - 调度器 `Scheduler`（durable task）：下一个到期时刻纯从证据链推，睡到那时；**默认 observe**（只记影子决策，`learnloop rhythm` 看），确认后 `--mode auto`
-  - 主动触达门禁 `canPush`：有题在等就不追加、免打扰时段、每日上限、上一题没人理冷却一小时、连续两次没理退避、刚超时未结清先等
+  - 调度器 `Scheduler`（durable task）：下一个到期时刻纯从证据链推，睡到那时；**默认 observe**（按 auto 的规则在影子记录上推演——影子题同样占着时限、每日上限、冷却与退避，每一步决策都记，`learnloop rhythm` 看），确认后 `--mode auto`；模式值不认识时什么都不做
+  - 主动触达门禁 `canPush`：有题在等就不追加、免打扰时段、每日上限（按本地日期）、上一题没人理冷却一小时、连续两次没理退避、刚超时未结清先等；学生自己要的题还在等回答时，主动推送让位
   - 话题绑定 `ThreadRouteDoc`：同一话题的后续消息直投，绕过 Router
-  - 通道抽象 + 终端通道（本地端到端验证过）+ 飞书通道（凭证与长连接已用真实应用验证；真实收发**未验证**）
-  - 发件箱投递失败不丢也不挡：送不出去的消息留到下一次，一条坏了不影响后面的
-- 未做：飞书凭证下的真实收发；`InterestDoc`（从问答里收集薄弱点信号）；语音回复；hermes 接管例行判分；`scripts/record-check.mts` 的 observe→auto（daemon 自己的写路径已受门禁与三态保护，脚本那条还没动）。
+  - 通道抽象 + 终端通道（本地端到端验证过）+ 飞书通道（文字消息的真实收发已用真实应用验证；语音下载未验证；可选发送人白名单）
+  - 发件箱投递失败不丢也不挡：同一时刻只跑一轮，送不出去的消息按退避重试（5 秒起，一次比一次久），连续 8 次放弃；题目被放弃时连同那道题一起撤回，主动触达记成「没送到」；入站消息串行处理
+  - 语音没转出文字（没配、服务出错、空白）不了结题目：告诉学生怎么说，题继续等着
+- 2026-11-24 第二阶段（独立评审之后的修复）：主动推送不抢学生自己要的题、没送到 ≠ 没理会、observe 真正按规则推演、每日上限按本地日期、发件箱并发投递不丢消息、飞书 token 失效自动换新 / 语音下载失败直接回复学生 / 发送人白名单
+- 未做：飞书里的语音下载与完整答题链路验证；`InterestDoc`（从问答里收集薄弱点信号）；语音回复；hermes 接管例行判分；`scripts/record-check.mts` 的 observe→auto（daemon 自己的写路径已受门禁与三态保护，脚本那条还没动）。
 - 架构取舍：Router-Worker 用 learnloop 自己的模块加 pi-durable 的 task / sleep / signal 实现，**不是** pi 的 Extension / agent loop——study 与 judge 仍走自有 `chat()`（见「不做」）。
 
 **M9 / M10（Web 工作台 / Electron 桌面端）**：未开始。碎片学习目前靠终端通道验证、飞书通道承载；Web 与桌面端是否还需要，等飞书真实用起来再定。
