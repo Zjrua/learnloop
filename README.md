@@ -13,9 +13,10 @@ diagnose → recommend → guide → verify → settle → (回到 diagnose)
 | 包 | 职责 |
 |---|---|
 | `@learnloop/core` | Knowledge Atom schema（check 驱动 mastery）+ 依赖图（拓扑/环检测/状态推导） |
-| `@learnloop/durable` | pi-durable 封装：Workspace、rewindable mastery doc、证据链状态机 |
-| `@learnloop/agent` | loop 五动作实现 |
+| `@learnloop/durable` | pi-durable 封装：Workspace、rewindable mastery doc、证据链状态机、只读快照 |
+| `@learnloop/agent` | loop 五动作实现 + 碎片计划 + 语音与联网 |
 | `@learnloop/cli` | 命令行入口 |
+| `@learnloop/daemon` | 常驻的 Router-Worker：聊天通道里做题、问答、丢链接；到期时主动找人（先 observe 后 auto） |
 
 ## 快速开始
 
@@ -40,6 +41,10 @@ learnloop plan
 study / check / settle 需要 LLM 配置：`.env.omlx`（本地 oMLX，优先）→ `.env` → `.env.local`，
 键为 `LEARNLOOP_BASE_URL` / `LEARNLOOP_API_KEY` / `LEARNLOOP_MODEL`。
 
+碎片时间与聊天通道（进行中）：`learnloop next --minutes 5` 挑一道几分钟能答完的检验；`learnloop daemon` 启动常驻的
+Router-Worker（终端通道，或 `--channel feishu`）；`learnloop rhythm` 管它什么时候主动找你。语音作答与联网问答另需
+`DEEPSEEK_API_KEY`，飞书另需 `LEARNLOOP_FEISHU_*`。详见 [日常使用](docs/usage.md)。
+
 ## 原子格式（atoms/*.yaml）
 
 ```yaml
@@ -63,12 +68,13 @@ check:
 
 ## 文档
 
-- [日常使用](docs/usage.md) — 五线学习节奏与 Interview_prep 结合：plan/study/review 怎么转、历史进度怎么导入
+- [日常使用](docs/usage.md) — 五线学习节奏与 Interview_prep 结合：plan/study/review 怎么转、历史进度怎么导入、碎片时间与聊天通道怎么用
 - [Obsidian 投影](docs/obsidian.md) — 原子库与 vault 的兼容性、字段映射、CLI 学习法（原型 `scripts/export-obsidian.ts`）
 - [v3 Super-Harness 架构与演进路线图](docs/architecture-v3-roadmap.md) — DeepSeek 全套 API 整合、`pi-durable@1.5` 与 `dsh`/`dsh-superagent` 架构对齐及 M6–M10 规划
-- [里程碑](docs/milestones.md) — M1–M5 阶段交付记录（append-only）
+- [里程碑](docs/milestones.md) — M1–M6 已交付，M7 / M8 第一阶段（append-only）
 - [AGENTS.md](AGENTS.md) — 仓内维护约定与 gotchas，改代码前读
 
 ## 技术底座
 
-- [pi](https://github.com/franekp/pi) `@earendil-works/pi-durable@1.6.0`：durable conversation/task/document runtime（SQLite 后端，原子 commit，rewindable as-of 读；durable sleeps / signals 为 M7 预留机制）
+- [pi](https://github.com/franekp/pi) `@earendil-works/pi-durable@1.6.0`：durable conversation/task/document runtime（SQLite 后端，原子 commit，rewindable as-of 读；daemon 的碎片检验与调度器建在它的 durable sleeps / signals 上）
+- [飞书开放平台 Node SDK](https://github.com/larksuite/nodejs-sdk) `@larksuiteoapi/node-sdk`：只用于长连接接收事件

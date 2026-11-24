@@ -10,6 +10,8 @@ npm run check                          # tsc --noEmit，提交前的类型门
 npx vitest run                         # 测试
 learnloop <cmd>                        # npm link（packages/cli 里，一次性）后可用
 node packages/cli/src/index.ts <cmd>   # 未 link 时的等价形式
+learnloop daemon                       # 常驻的 Router-Worker（终端通道；--channel feishu 见 docs/usage.md）
+learnloop rhythm                       # 主动触达的节奏设置与影子决策日志
 node --experimental-strip-types eval/run.ts self-check   # eval stats 自检（快，不调 LLM）
 node --experimental-strip-types eval/run.ts judge        # M4 judge 回归，真实 LLM（.env）；加 --dry-run 走桩
 ```
@@ -20,49 +22,73 @@ node --experimental-strip-types eval/run.ts judge        # M4 judge 回归，真
 
 四线原子（`ml-*` / `agent-*` / `eval-*` / `arch-*` / `quant-*` 前缀）由 `scripts/gen-atoms.ts` 的 `ROWS` 数据表生成，重跑幂等覆盖同名文件。**改这些原子改 `ROWS` 再重跑脚本**——直接编辑这些 yaml 会在下次生成时被静默覆盖。leetcode 与前置概念原子（`lc*` 及无前缀）是手写的，直接改 yaml。
 
+daemon 摄取链接生成的只是**候选**，放在 `atoms/.candidates/`（加载器不读这个子目录）。入库要么并进 `ROWS`，要么作为手写原子拆进 `atoms/`。
+
 ## gotchas
 
 - code-problem 的 `verify` 相对路径以 atoms 目录的**父目录**为 cwd 解析——`../Interview_prep/...` 依赖该仓与本仓同级 clone。
 - `~/.learnloop/learnloop.sqlite` 是真实掌握状态（rewindable 证据链）。调试一律 `--db <临时路径>`，真库保持原样。
-- 纯读命令（status / next / review / plan / history）与导出脚本一律经 `openSnapshot`（`packages/durable/src/snapshot.ts`）：node:sqlite 只读连接 → `backup()` 成临时快照 → pi-durable 打开快照。pi-durable 的 open 会迁移 schema、写 WAL，又没有可用的只读 session（`createSession` 无 `readOnly` 选项；存储层 `mode: "read-only"` 初始化即失败）——别为了「只是读」直接 `Workspace.open` 真库。
-- 真库首次被 pi-durable ≥1.4 打开会自动迁移 SQLite schema 到 v2，**之后不可回滚**到 ≤1.3.0——动基座版本前先备份真库。1.5 ↔ 1.6 同为 v2：learnloop 只写自有 doc，实测两版互相可读写（2026-11-23 副本验证）；官方不保证的是「1.6 写过 `pi.tool` v4 / `pi.generation` v3 的库」，用到 pi 自有 task 文档（M7）后此结论需重验。
+- 纯读命令（status / next / review / plan / history / rhythm）与导出脚本一律经 `openSnapshot`（`packages/durable/src/snapshot.ts`）：node:sqlite 只读连接 → `backup()` 成临时快照 → pi-durable 打开快照。pi-durable 的 open 会迁移 schema、写 WAL，又没有可用的只读 session（`createSession` 无 `readOnly` 选项；存储层 `mode: "read-only"` 初始化即失败）——别为了「只是读」直接 `Workspace.open` 真库。
+- 真库首次被 pi-durable ≥1.4 打开会自动迁移 SQLite schema 到 v2，**之后不可回滚**到 ≤1.3.0——动基座版本前先备份真库。1.5 ↔ 1.6 同为 v2：learnloop 只写自有 doc，实测两版互相可读写（2026-11-23 副本验证）；官方不保证的是「1.6 写过 `pi.tool` v4 / `pi.generation` v3 的库」。
+- 真库第一次被 `learnloop daemon` 打开：迁移 schema v2，并写入 pi-durable 自己的任务文档（经 Harness 创建的会话带 `pi.agent` 文档）。此后上一条「1.5 ↔ 1.6 互相可读写」的结论需重验。
 - chord 1.6 起根入口不再转出 context 子模块：`Context` / `BACKGROUND_CONTEXT` 一律从 `@earendil-works/chord/context` 引。
 - `content/` 是 settle 的 LLM 生成产物；`imports.yaml` 导入幂等（已有证据自动跳过）。两者都可安全重生成。
 - `.env.omlx` → `.env` → `.env.local` 按序加载且不覆盖已有 key（本地 oMLX 优先、远端 fallback）；前两个在 `.gitignore` 里。
-- 判分故障是判定三态里的 `unavailable`（原因词表在 `packages/core/src/verdict.ts`）：不写证据链，记在 `UnjudgedDoc`。新增任何写证据的路径都走 `recordEvidence`——它会顺手清掉该原子同类型的未判定项。
+- 判分故障是判定三态里的 `unavailable`（原因词表在 `packages/core/src/verdict.ts`）：不写证据链，记在 `UnjudgedDoc`。新增任何写证据的路径都走 `recordEvidence`（要和别的东西放进同一个 commit 时用 `commitEvidence`）——它会顺手清掉该原子同类型的未判定项。
+- daemon 是单库：pi-durable 的 `Harness` 继承自 `Session`，`Workspace.open(harness, ctx)` 让 durable task 与证据读写共用一个会话。任务挂在 mastery 的根会话上，**daemon 不要调 `harness.root()`**——根会话的约定是「最小的 ownerless conversation」（见 `Workspace.open`），多出一个更小的会话 mastery 就读丢了。
+- `harness.waitForIdle()` 在有常驻任务时永不返回（调度器永远活着，睡着也算）。等任务安静要扫 `tx.scanTasks()` 的状态并按真实时间设上限，见 `daemon.ts` 的 `idle()`；空转固定次数在真实时钟下不够。
+- durable task 的定义是模块级的（`defineTask`），拿不到运行时对象：daemon 启动时 `setHost()` 登记依赖，任务阶段里 `requireHost()` 取。一个进程只跑一个 daemon。
+- tsconfig 的 lib 是 ES2022：`findLast` / `toSorted` 这类 ES2023 方法没有类型，用倒序循环。
+- 主动找人的规则都在 `packages/daemon/src/rhythm.ts` 的 `canPush`，默认 observe（只记影子决策）。新增任何会主动触达的路径都必须先过它。题超时与调度器醒来可能在同一瞬间，门禁里「刚超时、还没结清」那条就是防调度器抢在前面再推一道的。
+- Node 的 fetch 不走系统代理：daemon 里丢 GitHub 之类的链接可能抓取超时，需要 `NODE_USE_ENV_PROXY=1` 或直连网络。
+- 飞书通道没有凭证无法端到端验证：`packages/daemon/src/feishu.ts` 的逻辑有单测（假传输层），SDK 调用有类型检查，真实收发需要自建飞书应用（见 docs/usage.md「飞书通道」）。SDK 只用于长连接；收发、取 token、下载语音走开放平台的 HTTP 接口。
 
 ## 代码地图
 
 | 路径 | 职责 |
 |---|---|
 | `packages/core` | atom schema + 校验、依赖图（拓扑/环检测/状态推导）、判定三态词表（`verdict.ts`）——纯函数，无 IO |
-| `packages/durable` | pi-durable 封装：Workspace、证据链状态机（`recordEvidence` 带 `at` 支持历史导入）、未判定记录（`UnjudgedDoc`）、只读快照（`snapshot.ts`） |
-| `packages/agent` | loop 动作：study 陪学（fail 反馈注入 / `/hint` / 渐进摘要）、check 检验（三态）、plan 节奏调度、review 遗忘曲线、settle 沉淀 |
+| `packages/durable` | pi-durable 封装：Workspace、证据链状态机（`recordEvidence` 带 `at` 支持历史导入；`commitEvidence` / `commitUnjudged` 供事务内调用）、未判定 / 节奏 / 话题路由 / 发件箱四份 session doc、只读快照（`snapshot.ts`） |
+| `packages/agent` | loop 动作：study 陪学（fail 反馈注入 / `/hint` / 渐进摘要）、check 检验（三态）、plan 节奏调度与碎片计划（`planFragment`）、review 遗忘曲线、settle 沉淀、语音与联网（`voice.ts`：DeepSeek 语音识别 / 合成 / 带联网工具的问答，接口形态照官方文档） |
 | `packages/cli` | 参数解析与命令分发（`index.ts`，help 文本也在这里）；命令实现在 `commands/`，status / plan / history 的纯计算在 `view.ts` |
-| `packages/daemon` | 常驻的 Router-Worker：Router（门禁 + 评估器）、碎片检验与调度器的 durable task、主动触达门禁、通道抽象、摄取 |
+| `packages/daemon` | 常驻的 Router-Worker：Router（`router.ts` 确定性门禁 + `assessor.ts` 模型评估）、主动触达门禁（`rhythm.ts`）、durable task（`tasks.ts`：碎片检验 `MicroCheck`、调度器 `Scheduler`）、摄取（`ingest.ts`）、通道抽象（`channel.ts`）、飞书（`feishu.ts`）、接线（`daemon.ts`） |
 | `eval/` | judge 回归体系（accuracy / κ；判分故障的样本单独计数，不进混淆矩阵） |
 | `scripts/gen-atoms.ts` | 四线原子策展层（见上节） |
 | `tests/` | 仓库级一致性测试：代码地图 ↔ 目录、docs 内链、milestones 格式、README 版本行 ↔ lockfile |
 
 ## 推进方向（2026-11 定）
 
-主线：从人驱动 CLI 走向可信的半自动学习系统，按四级台阶——**判定可信 → 状态可信 → 行为可信 → 运行可信**，顺序不可换：自主性必须建立在判定完备与写路径受控之上。任务级判据见 [docs/plans/](./docs/plans/)；设计纪律参考 [dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype)（docs 000/001）与 pi-durable changelog。
+主线：从人驱动 CLI 走向可信的半自动学习系统，按四级台阶——**判定可信 → 状态可信 → 行为可信 → 运行可信**，顺序不可换：自主性必须建立在判定完备与写路径受控之上。任务级判据见 [docs/plans/](./docs/plans/)；M7 起的范围与编号以 [v3 路线图](./docs/architecture-v3-roadmap.md) 为准；设计纪律参考 [dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype)（docs 000/001）与 pi-durable changelog。
 
 **M6 · 判定与状态可信 ✅**（2026-11-23 交付，记录见 [docs/milestones.md](./docs/milestones.md)）——原定范围与落地方式：
 
 - judge 三态 `pass / fail / unavailable`（12fa Task 2 升格）：判分故障不落证据、不清「连续 2 次」计数，记入 `UnjudgedDoc`，由 status / plan 的「未判定」提示重检；原因词表对齐 pi `runFailure`（`no_model` / `model_error` / `nothing_to_answer` / `faulted`）
-- 纯读命令走只读快照 `openSnapshot`——「真库只读」从约定变机制（原计划的 `createSession(storage, { readOnly: true })` 不是真实 API，见 gotchas）
+- 纯读命令走只读快照 `openSnapshot`——「真库只读」从约定变机制
 - status / plan 按「需要我做什么（今日 plan + 到期 review + 未判定项）→ 健康概览」排序，健康态不占版面；完整清单在 `status --all`，单原子历史是 `history <atom>`
 - 文档一致性 vitest（`tests/`）：代码地图↔实际目录、docs 内链、milestones 格式、README 版本行↔lockfile
 - agent / eval 线原子补素材引用：12fa 各章与 dsh docs 000/001（`ROWS` 的 `extraMaterials`）；arch 线原子讲 LLM 架构，与 dsh 无关，未挂
 
-**M7 · 行为与运行可信**（底座已随 pi-durable 1.5 / 1.6 就位，勿提前启动）：
+**M7 · 多模态与语音 🚧**（2026-11-24 第一阶段落地）：
 
-- 自动写库路径（record-check 等 cron/agent 路径）一律 observe→auto：先 dry-run 记录「会写什么证据」，样本人审后再真写
-- 复习调度 daemon 化：pi durable sleeps + `onWake` 替代 cron 硬扫，到期即达；crash-loop 防护由 pi 内置
-- hermes 接管 loop 例行判分，人只处理需要人决定的事项
+- 已落地：碎片计划 `learnloop next --minutes N`（只挑几分钟里答得完的检验，到期复习优先）；语音作答 `learnloop check <slug> --voice <音频文件>`（DeepSeek 语音识别，需要 `DEEPSEEK_API_KEY`）；链接摄取——daemon 通道里丢一个链接，拆成候选原子写进 `atoms/.candidates/`；有 `DEEPSEEK_API_KEY` 时通道里的问答走带联网工具的问答。接口形态照 DeepSeek 官方文档核实（`/v1/tools/asr`、`/v1/tools/tts`、`deepseek_web_search` / `deepseek_read_url`）。
+- 未做：语音回复（合成只有函数，没接进通道，现在只回文字）；拍照批改推导（OCR / 图像理解）；独立的 DeepSeek SDK 包与流式输出；**真实的 DeepSeek 语音与联网接口没有用 key 实测过**，只用桩验证了请求形态。
 
-**视图层 · Obsidian 投影（按需，不占 M6/M7 排期）**：原型 `scripts/export-obsidian.ts` + [docs/obsidian.md](./docs/obsidian.md) 已验证（幂等、无双源真相）。收编成 `learnloop export`（Phase 1）的触发条件 = **连续两周真实在 vault 里复习/看图**——投影的价值由打开频率证明；未触发则原型归档。导出与纯读命令共用只读快照 `openSnapshot`。
+**M8 · 主动调度与 superagent 式协调 🚧**（原本文档的「M7 行为与运行可信」并入这里；2026-11-24 第一阶段落地）：
+
+- 已落地（`packages/daemon`，入口 `learnloop daemon`）：
+  - Router：零 token 的确定性门禁（话题已绑定→直投、链接→摄取、显式命令、语音），判不了的才交模型评估
+  - Worker 不直接回话，只写发件箱（`OutboxDoc`），与任务状态在同一个 commit 里落库，崩溃不丢
+  - 碎片检验 `MicroCheck`（durable task）：出题 → 睡下等回答的 signal 或超时 → 判分；证据与任务终态在同一个 commit 里，重启不重复记证据
+  - 调度器 `Scheduler`（durable task）：下一个到期时刻纯从证据链推，睡到那时；**默认 observe**（只记影子决策，`learnloop rhythm` 看），确认后 `--mode auto`
+  - 主动触达门禁 `canPush`：有题在等就不追加、免打扰时段、每日上限、上一题没人理冷却一小时、连续两次没理退避、刚超时未结清先等
+  - 话题绑定 `ThreadRouteDoc`：同一话题的后续消息直投，绕过 Router
+  - 通道抽象 + 终端通道（本地端到端验证过）+ 飞书通道（**未端到端验证**）
+- 未做：飞书凭证下的真实收发；`InterestDoc`（从问答里收集薄弱点信号）；语音回复；hermes 接管例行判分；`scripts/record-check.mts` 的 observe→auto（daemon 自己的写路径已受门禁与三态保护，脚本那条还没动）。
+- 架构取舍：Router-Worker 用 learnloop 自己的模块加 pi-durable 的 task / sleep / signal 实现，**不是** pi 的 Extension / agent loop——study 与 judge 仍走自有 `chat()`（见「不做」）。
+
+**M9 / M10（Web 工作台 / Electron 桌面端）**：未开始。碎片学习目前靠终端通道验证、飞书通道承载；Web 与桌面端是否还需要，等飞书真实用起来再定。
+
+**视图层 · Obsidian 投影（按需，不占排期）**：原型 `scripts/export-obsidian.ts` + [docs/obsidian.md](./docs/obsidian.md) 已验证（幂等、无双源真相）。收编成 `learnloop export`（Phase 1）的触发条件 = **连续两周真实在 vault 里复习/看图**——投影的价值由打开频率证明；未触发则原型归档。导出与纯读命令共用只读快照 `openSnapshot`。
 
 **不做**（否决记录，防重议；有新证据再翻案并更新此处）：
 
@@ -70,7 +96,7 @@ node --experimental-strip-types eval/run.ts judge        # M4 judge 回归，真
 - vault 作为原子源（方案 B / Phase 3）——除非「在 Obsidian 里创作原子」成为真实周常需求
 - study/check 迁 pi agent runtime——自有 `chat()` 封装够用，只借它的失败词表
 - 数值化掌握分数——证据推导的 done/learning 二态 + 遗忘曲线已覆盖，分数引入校准负担
-- 提前做常驻 daemon——M6 前置未齐时自动化会建在脏判定上
+- M6 前置未齐时做常驻 daemon——自动化会建在脏判定上（M6 交付之后才启动，2026-11-24）
 
 ## 提交约定
 

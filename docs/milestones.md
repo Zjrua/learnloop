@@ -1,6 +1,6 @@
 # 里程碑
 
-learnloop 的阶段交付记录，append-only：完成的阶段打 ✅，新阶段往下追加。
+learnloop 的阶段交付记录，append-only：完成的阶段打 ✅，进行中的打 🚧，新阶段往下追加。
 
 - **M1 ✅** core + durable + CLI 只读命令（status/next）+ 17 个真实原子（10 algorithm + 7 concept，挂接 interview-prep 真实题解代码）
 - **M2 ✅** study/check 对话命令 + code-problem/quiz 检验闭环
@@ -11,3 +11,8 @@ learnloop 的阶段交付记录，append-only：完成的阶段打 ✅，新阶�
 - **M6 ✅** 判定与状态可信：judge 三态（判分故障 `unavailable` 不落证据、记入 `UnjudgedDoc`，status/plan 提示重检）、
   study 注入 fail 反馈与 `/hint`、长对话渐进摘要、纯读命令走只读快照（原库零写入）、
   status/plan「需要我做什么 → 健康概览」与 `history <slug>`、原子补 12fa / dsh 素材、文档一致性 vitest；基座升到 pi-durable 1.6.0
+- **M7 🚧** 多模态与语音（第一阶段）：碎片计划 `next --minutes`、语音作答 `check --voice`（DeepSeek 语音识别）、
+  链接摄取（daemon 通道里丢链接 → 候选原子）；语音回复、拍照批改未做，真实的 DeepSeek 接口没有用 key 实测
+- **M8 🚧** 主动调度与 superagent 式协调（第一阶段）：`learnloop daemon`——Router（确定性门禁 + 模型评估）、发件箱、
+  碎片检验与调度器两个 durable task、先 observe 后 auto 的主动触达门禁、话题绑定；终端通道已端到端验证，
+  飞书通道已实现但未用凭证验证；薄弱点信号、语音回复、hermes 接管未做
