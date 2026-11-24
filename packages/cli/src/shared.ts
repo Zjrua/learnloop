@@ -7,6 +7,7 @@ import { type Atom, deriveStates, type Graph, type MasteryState } from "@learnlo
 import {
   EMPTY_READER,
   type MasteryValue,
+  type RhythmValue,
   type UnjudgedValue,
   Workspace,
   openSnapshot,
@@ -29,6 +30,7 @@ export type ReadState = {
   readonly mastery: MasteryValue;
   readonly states: ReadonlyMap<string, MasteryState>;
   readonly unjudged: UnjudgedValue;
+  readonly rhythm: RhythmValue;
 };
 
 export function fail(msg: string): never {
@@ -48,7 +50,10 @@ export function atomBySlug(graph: Graph, slug: string): Atom {
 }
 
 /** 后面跟一个值的选项。 */
-const VALUE_FLAGS = new Set(["--atoms", "--db", "--limit", "--line", "--lines", "--manifest"]);
+const VALUE_FLAGS = new Set([
+  "--atoms", "--db", "--limit", "--line", "--lines", "--manifest",
+  "--minutes", "--voice", "--channel", "--mode", "--cap", "--quiet",
+]);
 
 /** 命令的位置参数：第一个既不是选项、也不是选项值的参数。 */
 export function positional(rest: readonly string[]): string | undefined {
@@ -81,6 +86,7 @@ export async function readState(ctx: CliContext): Promise<ReadState> {
       mastery,
       states: deriveStates(ctx.graph, direct),
       unjudged: await reader.unjudged(),
+      rhythm: await reader.rhythm(),
     };
   } finally {
     await reader.close();

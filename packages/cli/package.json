@@ -11,6 +11,7 @@
     "@learnloop/core": "*",
     "@learnloop/durable": "*",
     "@learnloop/agent": "*",
+    "@learnloop/daemon": "*",
     "yaml": "2.8.2"
   }
 }

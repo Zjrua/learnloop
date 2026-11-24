@@ -39,6 +39,7 @@ node --experimental-strip-types eval/run.ts judge        # M4 judge 回归，真
 | `packages/durable` | pi-durable 封装：Workspace、证据链状态机（`recordEvidence` 带 `at` 支持历史导入）、未判定记录（`UnjudgedDoc`）、只读快照（`snapshot.ts`） |
 | `packages/agent` | loop 动作：study 陪学（fail 反馈注入 / `/hint` / 渐进摘要）、check 检验（三态）、plan 节奏调度、review 遗忘曲线、settle 沉淀 |
 | `packages/cli` | 参数解析与命令分发（`index.ts`，help 文本也在这里）；命令实现在 `commands/`，status / plan / history 的纯计算在 `view.ts` |
+| `packages/daemon` | 常驻的 Router-Worker：Router（门禁 + 评估器）、碎片检验与调度器的 durable task、主动触达门禁、通道抽象、摄取 |
 | `eval/` | judge 回归体系（accuracy / κ；判分故障的样本单独计数，不进混淆矩阵） |
 | `scripts/gen-atoms.ts` | 四线原子策展层（见上节） |
 | `tests/` | 仓库级一致性测试：代码地图 ↔ 目录、docs 内链、milestones 格式、README 版本行 ↔ lockfile |
