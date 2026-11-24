@@ -84,8 +84,8 @@ daemon 摄取链接生成的只是**候选**，放在 `atoms/.candidates/`（加
 
 **M7 · 多模态与语音 🚧**（2026-11-24 第一阶段落地）：
 
-- 已落地：碎片计划 `learnloop next --minutes N`（只挑几分钟里答得完的检验，到期复习优先）；语音作答 `learnloop check <slug> --voice <音频文件>`（DeepSeek 语音识别，需要 `DEEPSEEK_API_KEY`）；链接摄取——daemon 通道里丢一个链接，拆成候选原子写进 `atoms/.candidates/`；有 `DEEPSEEK_API_KEY` 时通道里的问答走带联网工具的问答。接口形态照 DeepSeek 官方文档核实（`/v1/tools/asr`、`/v1/tools/tts`、`deepseek_web_search` / `deepseek_read_url`）。
-- 未做：语音回复（合成只有函数，没接进通道，现在只回文字）；拍照批改推导（OCR / 图像理解）；独立的 DeepSeek SDK 包与流式输出；**真实的 DeepSeek 语音与联网接口没有用 key 实测过**，只用桩验证了请求形态。
+- 已落地：碎片计划 `learnloop next --minutes N`（只挑几分钟里答得完的检验，到期复习优先）；语音作答 `learnloop check <slug> --voice <音频文件>`（DeepSeek 语音识别，需要 `DEEPSEEK_API_KEY`）；链接摄取——daemon 通道里丢一个链接，拆成候选原子写进 `atoms/.candidates/`；有 `DEEPSEEK_API_KEY` 时通道里的问答走带联网工具的问答。接口形态照 DeepSeek 官方文档核实（`/v1/tools/asr`、`/v1/tools/tts`、`deepseek_web_search` / `deepseek_read_url`），2026-11-24 又用真实 key 实测三个接口都通：合成出 wav、同一段再识别回来逐字一致、联网问答带来源。
+- 未做：语音回复（合成已通，但还没接进通道，现在只回文字）；拍照批改推导（OCR / 图像理解）；独立的 DeepSeek SDK 包与流式输出；飞书语音条的格式能不能直接送识别还没试（要等真发一条）。
 
 **M8 · 主动调度与 superagent 式协调 🚧**（原本文档的「M7 行为与运行可信」并入这里；2026-11-24 第一阶段落地）：
 

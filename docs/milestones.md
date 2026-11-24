@@ -12,7 +12,7 @@ learnloop 的阶段交付记录，append-only：完成的阶段打 ✅，进行�
   study 注入 fail 反馈与 `/hint`、长对话渐进摘要、纯读命令走只读快照（原库零写入）、
   status/plan「需要我做什么 → 健康概览」与 `history <slug>`、原子补 12fa / dsh 素材、文档一致性 vitest；基座升到 pi-durable 1.6.0
 - **M7 🚧** 多模态与语音（第一阶段）：碎片计划 `next --minutes`、语音作答 `check --voice`（DeepSeek 语音识别）、
-  链接摄取（daemon 通道里丢链接 → 候选原子）；语音回复、拍照批改未做，真实的 DeepSeek 接口没有用 key 实测
+  链接摄取（daemon 通道里丢链接 → 候选原子）；DeepSeek 的合成 / 识别 / 联网问答已用真实 key 实测；语音回复、拍照批改未做
 - **M8 🚧** 主动调度与 superagent 式协调（第一阶段）：`learnloop daemon`——Router（确定性门禁 + 模型评估）、发件箱、
   碎片检验与调度器两个 durable task、先 observe 后 auto 的主动触达门禁、话题绑定；终端通道已端到端验证，
   飞书通道文字消息的真实收发已用真实应用验证（语音下载未验证）；薄弱点信号、语音回复、hermes 接管未做
