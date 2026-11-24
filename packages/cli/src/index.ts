@@ -46,7 +46,7 @@ const HELP = `learnloop — 非线性学习闭环 Agent
   learnloop rhythm [--mode observe|auto] [--quiet 23-8] [--cap N]
                                 主动触达的节奏与影子决策日志（默认 observe：按 auto 的规则推演并记录，不真推）
   learnloop daemon [--channel cli|feishu] [--mode observe|auto]
-                                常驻的 Router-Worker：聊天通道里做题、问答、丢链接；到期时主动找人
+                                常驻的 Router-Worker：聊天通道里做题、陪学讲解、问答、丢链接；到期时主动找人
   learnloop settle [slug]       把 done 原子沉淀为教材（无 slug = 全部）
   learnloop import-done [--manifest <file>]  按 imports.yaml 把历史进度导入为 done 证据
   learnloop help

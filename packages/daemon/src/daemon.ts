@@ -8,7 +8,7 @@
  *   Worker 不直接回话，只写发件箱；daemon 把发件箱投递回通道。
  * 主动找人（到期复习）只由 Scheduler 发起，默认 observe：按 auto 的规则推演并记录，不真推。 */
 
-import { mkdir } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { Harness, createRegistry } from "@earendil-works/pi-durable";
@@ -20,25 +20,35 @@ import {
   RhythmDoc,
   ThreadRouteDoc,
   Workspace,
+  cardAsText,
   type MasteryValue,
+  type OutboundCard,
   type OutboxItem,
   type UnjudgedValue,
 } from "@learnloop/durable";
 import {
   answerableInFragment,
+  buildMasteryLine,
   chat,
+  condenseHistory,
   deepseekAsr,
+  EMPTY_SUMMARY,
   fetchPageText,
   judge,
   planDay,
   planFragment,
   scheduleOf,
+  settledChapterPath,
   settleAtom,
+  tutorFollowUpTurn,
+  tutorOpeningTurn,
   webChat,
   type CheckContext,
   type LlmConfig,
   type LlmMessage,
+  type SummaryState,
   type Transcriber,
+  type TutorOpening,
   type VoiceConfig,
 } from "@learnloop/agent";
 import { llmAssessor } from "./assessor.ts";
@@ -77,6 +87,16 @@ export type DaemonDeps = {
   readonly assessor: Assessor;
   /** 一条链接 → 给学生的汇报 */
   readonly ingest: (url: string) => Promise<string>;
+  /** 陪学的开场：把这块知识讲清楚（学生刚答过就结合着讲） */
+  readonly tutorOpening: (atom: Atom, opening: TutorOpening) => Promise<string>;
+  /** 陪学进行中的一轮答疑（直接讲解模式） */
+  readonly tutorFollowUp: (
+    atom: Atom,
+    history: readonly LlmMessage[],
+    asked: string,
+    masteryLine: string,
+    summary?: string,
+  ) => Promise<string>;
   readonly transcriber?: Transcriber;
 };
 
@@ -200,6 +220,9 @@ function makeDeps(options: DaemonOptions): DaemonDeps {
         return ingestReply(url, { accepted: 0, rejected: 0 }, (e as Error).message);
       }
     },
+    tutorOpening: (atom, opening) => tutorOpeningTurn(llm, atom, opening),
+    tutorFollowUp: (atom, history, asked, masteryLine, summary) =>
+      tutorFollowUpTurn(llm, atom, history, asked, masteryLine, summary),
     ...(voice === undefined ? {} : { transcriber: deepseekAsr(voice) }),
   };
   return { ...defaults, ...options.overrides };
@@ -347,7 +370,7 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
               continue;
             }
             try {
-              await options.channel.send(item.threadKey, { text: item.text });
+              await options.channel.send(item.threadKey, { text: item.text, ...(item.card === undefined ? {} : { card: item.card }) });
             } catch (e) {
               const attempts = (item.attempts ?? 0) + 1;
               const head = item.text.split("\n")[0] ?? "";
@@ -400,16 +423,21 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
     return draining;
   };
 
-  const say = async (threadKey: string, text: string): Promise<void> => {
-    await harness.commit(async (tx) => {
+  let said = 0;
+  /** 写进发件箱。Worker 不直接回话，都从这里走。 */
+  const post = (threadKey: string, msg: { readonly text: string; readonly card?: OutboundCard }): Promise<unknown> =>
+    harness.commit(async (tx) => {
       (await tx.doc(OutboxDoc)).items.push({
-        id: `say:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`,
+        id: `say:${Date.now()}:${(said += 1)}`,
         threadKey,
-        text,
+        text: msg.text,
+        ...(msg.card === undefined ? {} : { card: msg.card }),
         createdAt: new Date().toISOString(),
       });
     }, ctx);
-  };
+  const say = (threadKey: string, text: string): Promise<unknown> => post(threadKey, { text });
+  const sayCard = (threadKey: string, card: OutboundCard): Promise<unknown> =>
+    post(threadKey, { text: cardAsText(card), card });
 
   setHost({
     rootId,
@@ -439,7 +467,7 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
   const chatHistory = new Map<string, LlmMessage[]>();
   const CHAT_SYSTEM =
     "你是 LearnLoop 的学习助手，在聊天通道里陪学生。用中文回答，简洁直接；不确定就说不确定。" +
-    "学生想做题、看计划、丢链接时，提醒可以用命令：「来一题」「计划」「状态」，或直接发链接。";
+    "学生想学某块知识、想做题、看计划、丢链接时，提醒可以用命令：「讲解 <知识点>」「来一题」「计划」「状态」，或直接发链接。";
 
   /** viaVoice：这条消息是学生发的语音转写出来的。模型只看得到文字，不告诉它的话，
    *  学生问「你能收到我的语音吗」，它会照着「我只看得到文字」回答。 */
@@ -473,33 +501,179 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
     if (await harness.getTask(taskId as TaskId, ctx) !== undefined) await harness.abortTask(taskId as TaskId, ctx);
   }
 
-  /** 学生自己要一道题：按 5 分钟的碎片挑。同一话题上还有题在等就先撤掉它。 */
+  /** 那道题已经不在了，绑定却还指着它：清掉（只清仍指向它的）。 */
+  async function clearRoute(threadKey: string, taskId: number): Promise<void> {
+    await harness.commit(async (tx) => {
+      const routes = await tx.doc(ThreadRouteDoc);
+      if (routes[threadKey]?.taskId === taskId) delete routes[threadKey];
+    }, ctx);
+  }
+
+  // ---- 陪学（「学」的意图）----
+  // 学生想弄懂一块知识时进来：导师先把这块讲清楚（他刚答过题就结合着讲），之后他在这个话题上接着问，
+  // 都在这块知识的上下文里答。来一题、停、或者改学别的知识点，这段陪学就结束了。
+  type Tutoring = { atom: Atom; startedAt: number; history: LlmMessage[]; summary: SummaryState };
+  const tutoring = new Map<string, Tutoring>();
+
+  /** 这个话题上还在进行的陪学。之后又出过题（比如主动推送）的话，它已经过去了。 */
+  async function activeTutoring(threadKey: string): Promise<Tutoring | undefined> {
+    const t = tutoring.get(threadKey);
+    if (t === undefined) return undefined;
+    const askedAt = (await workspace.tutorMemory())[threadKey]?.askedAt;
+    if (askedAt !== undefined && Date.parse(askedAt) > t.startedAt) {
+      tutoring.delete(threadKey);
+      return undefined;
+    }
+    return t;
+  }
+
+  /** 「讲讲这一块」里的指代词：说的是这个话题上最近问的那道题。 */
+  const THIS = new Set(["这一块", "这块", "这个", "这道题", "这题", "刚才那道题", "刚才那个", "上面那个", "它", "刚才的", "这个知识点", "这块知识"]);
+  /** 多久之内答过的题还算「刚才」：陪学开场会提到他当时怎么答的。 */
+  const RECENT_ANSWER_MS = 2 * 3_600_000;
+
+  const normalize = (s: string): string => s.toLowerCase().replace(/[^\p{Script=Han}a-z0-9]+/gu, "");
+
+  /** 按话题在原子库里找：id、标题，或者去掉符号后互相包含（「tool call」也认得「函数调用（tool_calls 协议）」）。 */
+  function findAtom(topic: string): Atom | undefined {
+    const key = normalize(topic);
+    if (key === "") return undefined;
+    const atoms = [...options.graph.atoms.values()];
+    return (
+      atoms.find((a) => a.id === topic || a.id === `ka/${topic}`) ??
+      atoms.find((a) => normalize(a.title).includes(key)) ??
+      atoms.find((a) => {
+        const title = normalize(a.title);
+        return title.length >= 2 && key.includes(title);
+      })
+    );
+  }
+
+  /** 最近的作答还站得住吗：陪学的上下文里要带「他刚才是怎么答的」。 */
+  function recentAnswer(threadKey: string, memory: Awaited<ReturnType<Workspace["tutorMemory"]>>): TutorOpening["last"] {
+    const m = memory[threadKey];
+    if (
+      m === undefined ||
+      m.answer === undefined ||
+      m.feedback === undefined ||
+      m.settledAt === undefined ||
+      (m.verdict !== "pass" && m.verdict !== "fail") ||
+      nowMs() - Date.parse(m.settledAt) > RECENT_ANSWER_MS
+    ) {
+      return undefined;
+    }
+    return { answer: m.answer, verdict: m.verdict, feedback: m.feedback };
+  }
+
+  /** 「讲讲这一块」说的是哪一块：带话题的按话题找；是指代或没说，就是这个话题上最近问的那道题；
+   *  话题认不出来但这个话题上刚有过题，多半是在追问它。都认不出来返回 undefined。 */
+  async function resolveStudyAtom(threadKey: string, topic: string | undefined): Promise<Atom | undefined> {
+    const asked = (await workspace.tutorMemory())[threadKey];
+    const last = asked === undefined ? undefined : options.graph.atoms.get(asked.atomId);
+    if (topic === undefined || THIS.has(topic)) return last;
+    return findAtom(topic) ?? last;
+  }
+
+  /** 已沉淀的教材章节（done 的原子才有）：讲解以它为准。 */
+  async function settledChapter(atom: Atom): Promise<string | undefined> {
+    try {
+      const raw = await readFile(settledChapterPath(atom, join(options.atomsDir, "..", "content")), "utf8");
+      const body = raw.replace(/^---[\s\S]*?---\s*/u, "").trim();
+      return body.length > 4000 ? `${body.slice(0, 4000)}…` : body;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** 陪学开场：把这个知识点讲清楚。这个话题上还有题在等的话先收掉——看过讲解再答就不算数了。 */
+  async function study(threadKey: string, atom: Atom, question?: string): Promise<void> {
+    const open = (await workspace.threadRoutes())[threadKey];
+    if (open !== undefined) {
+      await abortIfPresent(open.taskId);
+      await clearRoute(threadKey, open.taskId);
+    }
+    const memory = await workspace.tutorMemory();
+    const last = recentAnswer(threadKey, memory);
+    const material = await settledChapter(atom);
+    const opening: TutorOpening = {
+      masteryLine: buildMasteryLine((await workspace.mastery())[atom.id]),
+      ...(question === undefined ? {} : { question }),
+      ...(material === undefined ? {} : { material }),
+      // 上下文里的作答必须是在讲同一个知识点时留下的
+      ...(last === undefined || memory[threadKey]?.atomId !== atom.id ? {} : { last }),
+    };
+    let text: string;
+    try {
+      text = await deps.tutorOpening(atom, opening);
+    } catch (e) {
+      await say(threadKey, `讲解暂时拿不到（${describeError(e)}）。稍后再说一次「讲解」。`);
+      return;
+    }
+    tutoring.set(threadKey, {
+      atom,
+      startedAt: nowMs(),
+      history: [
+        { role: "user", content: question ?? "给我讲讲这块。" },
+        { role: "assistant", content: text },
+      ],
+      summary: EMPTY_SUMMARY,
+    });
+    const putAway = open !== undefined ? "刚才那道题已经收起来了——看过讲解再答就不算数。" : "";
+    await sayCard(threadKey, {
+      title: `📖 讲解：${atom.title}`,
+      tone: "neutral",
+      body: text,
+      atomId: atom.id,
+      actions: [{ id: "again", label: "🔁 我试试", primary: true }],
+      note: `${putAway}接着问就行；想检验一下就回「来一题」。`,
+    });
+  }
+
+  /** 陪学中的一轮答疑。窗口长了会压成摘要（见 history.ts）。 */
+  async function tutorTurn(threadKey: string, t: Tutoring, asked: string): Promise<string> {
+    const { recent, state } = await condenseHistory(options.llm, t.history, t.summary);
+    t.summary = state;
+    const masteryLine = buildMasteryLine((await workspace.mastery())[t.atom.id]);
+    let reply: string;
+    try {
+      reply = await deps.tutorFollowUp(t.atom, recent, asked, masteryLine, t.summary.summary);
+    } catch (e) {
+      return `导师这次没答上来（${describeError(e)}）。再发一次，或者换个问法。`;
+    }
+    const turns: LlmMessage[] = [...t.history, { role: "user", content: asked }, { role: "assistant", content: reply }];
+    t.history = turns.length > 24 ? turns.slice(-24) : turns;
+    return reply;
+  }
+
+  /** 学生自己要一道题：按 5 分钟的碎片挑，刚学完的那块优先。同一话题上还有题在等就先撤掉它。 */
   async function startMicro(threadKey: string): Promise<void> {
     const open = (await workspace.threadRoutes())[threadKey];
     if (open !== undefined) await abortIfPresent(open.taskId);
+    // 先记下来：出了题，这段陪学就结束了
+    const tutored = (await activeTutoring(threadKey))?.atom;
+    tutoring.delete(threadKey);
     const mastery = await workspace.mastery();
     const states = deriveStates(options.graph, directOf(mastery));
     const plan = planFragment({ graph: options.graph, states, mastery, minutes: MICRO_MINUTES });
-    const first = plan.items[0];
-    if (first === undefined) {
+    // 刚陪学过的那块优先出——学完就想试试是自然的下一步。它得是能在碎片里答的题，也没被依赖锁住
+    const atom =
+      tutored !== undefined && answerableInFragment(tutored) && states.get(tutored.id) !== "locked" ? tutored : plan.items[0]?.atom;
+    if (atom === undefined) {
       await say(threadKey, "眼下没有适合碎片时间做的检验。在电脑前用 learnloop plan 看今天的计划，或丢个链接给我拆成候选原子。");
       return;
     }
-    await createMicroCheck({ threadKey, atom: first.atom, proactive: false });
+    await createMicroCheck({ threadKey, atom, proactive: false });
   }
 
   async function stopAsk(threadKey: string): Promise<void> {
+    tutoring.delete(threadKey);
     const open = (await workspace.threadRoutes())[threadKey];
     if (open === undefined) {
       await say(threadKey, "现在没有在等的题。回「来一题」随时开始。");
       return;
     }
     await abortIfPresent(open.taskId);
-    // 那道题其实早就结束了、绑定却还在（比如进程在它了结的那一步退出）：顺手清掉
-    await harness.commit(async (tx) => {
-      const routes = await tx.doc(ThreadRouteDoc);
-      if (routes[threadKey]?.taskId === open.taskId) delete routes[threadKey];
-    }, ctx);
+    await clearRoute(threadKey, open.taskId);
     await say(threadKey, "好，这道题先放着。");
   }
 
@@ -541,14 +715,63 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
       case "stop":
         await stopAsk(threadKey);
         break;
-      case "chat":
-        await say(threadKey, await chatWorker(threadKey, text, viaVoice));
+      case "study": {
+        // 点名了知识点、并且真找得到的，才是 named；「讲讲这一块」「我想学得更深一点」都不算点名
+        const named = intent.topic === undefined || THIS.has(intent.topic) ? undefined : findAtom(intent.topic);
+        const active = await activeTutoring(threadKey);
+        if (active !== undefined && (named === undefined || named.id === active.atom.id)) {
+          // 陪学进行中、没换话题（或者点的还是这块）：这就是这段陪学里的追问，接着在这块知识的上下文里答
+          await say(threadKey, await tutorTurn(threadKey, active, text));
+          break;
+        }
+        // 没在陪学（或者点了别的知识点）：开一段新的陪学
+        const atom = named ?? (await resolveStudyAtom(threadKey, intent.topic));
+        if (atom === undefined) {
+          // 认不出要学哪一块：先把问题当普通提问答了，再告诉他怎么说才认得出
+          await say(
+            threadKey,
+            `${await chatWorker(threadKey, text, viaVoice)}\n\n（库里没有对应的知识点，上面是通用回答。想学计划里的内容就回「讲解」，或者「讲解 <知识点名字>」。）`,
+          );
+          break;
+        }
+        // 没点名话题的（评估器判出来的「想弄懂」），把他的原话带给导师
+        await study(threadKey, atom, named === undefined ? text : undefined);
         break;
+      }
+      case "chat": {
+        const active = await activeTutoring(threadKey);
+        if (active === undefined) await say(threadKey, await chatWorker(threadKey, text, viaVoice));
+        else await say(threadKey, await tutorTurn(threadKey, active, text));
+        break;
+      }
       case "ingest":
         await say(threadKey, await deps.ingest(intent.url));
         break;
     }
     return undefined;
+  }
+
+  /** 卡片上的按钮：不花 token，直接分派。按钮的标识由 gradeCard / study 写在卡片上。 */
+  async function runButton(threadKey: string, button: NonNullable<InboundMessage["button"]>): Promise<void> {
+    switch (button.id) {
+      case "study": {
+        // 卡片上带着知识点：点的就是哪张卡片，就讲哪一块
+        const atomId = button.value?.atom;
+        const atom = typeof atomId === "string" ? options.graph.atoms.get(atomId) : undefined;
+        const target = atom ?? (await resolveStudyAtom(threadKey, undefined));
+        if (target === undefined) await say(threadKey, "想学哪一块？回「讲解 <知识点名字>」；不知道名字就先回「来一题」。");
+        else await study(threadKey, target);
+        return;
+      }
+      case "again":
+        await startMicro(threadKey);
+        return;
+      case "stop":
+        await stopAsk(threadKey);
+        return;
+      default:
+        log(`不认识的按钮：${button.id}`);
+    }
   }
 
   /** 显式配置过的去向优先；否则学生第一次从「主场」会话发来消息时记住它。 */
@@ -584,6 +807,18 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
     // 学生第一次从「主场」会话发来消息：记住它，主动触达以后发到这里
     if (msg.home === true) await rememberHome(msg.threadKey);
 
+    // 点按钮和发消息走同一条路（去重、串行、收尾都一样），只是不用过 Router
+    if (msg.button !== undefined) {
+      try {
+        await runButton(msg.threadKey, msg.button);
+      } catch (e) {
+        log(`处理按钮出错：${describeError(e)}`);
+        await say(msg.threadKey, `点这个按钮时出了点问题：${(e as Error).message}`);
+      }
+      await finish();
+      return;
+    }
+
     let text = msg.text;
     let skip = false;
     if (msg.audio !== undefined) {
@@ -616,12 +851,6 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
       log(`处理消息出错：${(e as Error).message}`);
       await say(msg.threadKey, `处理这条消息时出了点问题：${(e as Error).message}`);
     } finally {
-      // 不管上面顺不顺利，都要把回复送出去
-      try {
-        await idle();
-      } catch (e) {
-        log(`${(e as Error).message}`);
-      }
       // 回答投出去了，那道题却在我读到之前就已经按「没人答」了结（时限边缘的几毫秒）：告诉学生
       if (answered !== undefined) {
         const settled = await harness.getTask<MicroResult>(answered as TaskId<MicroResult>, ctx);
@@ -630,8 +859,18 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
           await say(msg.threadKey, "你来晚了一步：这道题刚好过期，回答没有被判定。回「来一题」再答一次。");
         }
       }
-      await flush().catch((e: unknown) => log(`发件箱投递出错：${(e as Error).message}`));
+      await finish();
     }
+  }
+
+  /** 一条消息处理完的收尾：等任务安静下来，再把回复送出去。不管上面顺不顺利都要走到这里。 */
+  async function finish(): Promise<void> {
+    try {
+      await idle();
+    } catch (e) {
+      log(`${(e as Error).message}`);
+    }
+    await flush().catch((e: unknown) => log(`发件箱投递出错：${(e as Error).message}`));
   }
 
   // 入站串行处理：两条消息几乎同时到（聊天通道里很常见）时，后一条等前一条处理完再走，

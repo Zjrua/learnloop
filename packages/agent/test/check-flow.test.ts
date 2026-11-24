@@ -71,15 +71,15 @@ describe("applyOutcome（拿到判定结果之后做什么）", () => {
     expect(record?.evidence).toHaveLength(1);
     expect(record?.evidence[0]).toEqual({ at: expect.any(String), check: "feynman", passed: true, note: "讲清楚了" });
     expect(await w.unjudged()).toEqual({});
-    expect(log.text()).toContain("✅ 通过");
+    expect(log.text()).toContain("✅ 答对了");
     expect(log.text()).toContain("证据已记录");
     expect(settle).not.toHaveBeenCalled();
     await w.close();
   });
 
-  it("fail：同样追加证据（真实判定），note 截到 200 字", async () => {
+  it("fail：同样追加证据（真实判定），note 截到 200 字；标题不写成判官宣判", async () => {
     const w = await openWorkspace();
-    captureLog();
+    const log = captureLog();
     const settle = vi.fn(async () => {});
     await w.recordUnjudged(atom.id, "feynman", "model_error", "judge 输出无法解析");
 
@@ -92,6 +92,8 @@ describe("applyOutcome（拿到判定结果之后做什么）", () => {
     expect(record?.evidence[0]?.note).toHaveLength(200);
     expect(await w.unjudged()).toEqual({});
     expect(settle).not.toHaveBeenCalled();
+    expect(log.text()).toContain("这次没答对");
+    expect(log.text()).not.toContain("未通过");
     await w.close();
   });
 

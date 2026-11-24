@@ -1,19 +1,24 @@
 /** 飞书通道：碎片学习的主战场——手机上发一句话或一段语音，就能完成一道检验。
  *
  * 分两层，都可在测试里替换：
- *  - 长连接（收事件）用飞书官方 SDK 的 WSClient，不需要公网回调地址；
- *  - 发消息 / 回话题 / 取 token / 下载语音，直接走开放平台的 HTTP 接口。
+ *  - 长连接（收事件、收卡片回调）用飞书官方 SDK 的 WSClient，不需要公网回调地址；
+ *  - 发消息 / 发卡片 / 更新卡片 / 回话题 / 取 token / 下载语音，直接走开放平台的 HTTP 接口。
  *
  * 话题 key 的约定：单聊是 feishu:chat:<chat_id>，话题（root_id）是 feishu:topic:<root_id>。
  * 主动触达发到哪里：配置了 LEARNLOOP_FEISHU_CHAT_ID 就发到那个单聊；没配的话，学生第一次在单聊里
  * 发来消息时，daemon 记住那个会话。群里的顶层消息不处理——那多半不是对助手说的，更不能当成某道题的回答。
  *
+ * 卡片：发件箱里带卡片的消息发成交互卡片，按钮的 value 里放着分派用的标识（act）、发到哪个话题（thread）、
+ * 说的是哪个知识点（atom）。学生点按钮 → 飞书经长连接推来 card.action.trigger 回调 → 转成一条入站消息交给
+ * daemon（和发消息走同一条路）。点过的卡片把按钮收掉：一张卡片只做一次决定。
+ *
  * 谁算「学生」：默认谁能给机器人发消息谁就是——这是单人工具。机器人能被谁看到由应用的可控范围决定；
  * 想再加一道保险，配 LEARNLOOP_FEISHU_OPEN_ID，别人的消息一律不理。
  *
- * ⚠️ 这一层需要凭证才能端到端验证：逻辑有单测覆盖，SDK 调用有类型检查，真实收发见 docs/usage.md「飞书通道」。 */
+ * ⚠️ 卡片能显示不需要额外配置；按钮要有反应，开发者后台里「回调配置」的订阅方式也得是长连接。 */
 
 import { EventDispatcher, WSClient } from "@larksuiteoapi/node-sdk";
+import type { OutboundCard } from "@learnloop/durable";
 import { describeError } from "./errors.ts";
 
 export type FeishuConfig = {
@@ -48,10 +53,11 @@ export function loadFeishuConfig(env: Record<string, string | undefined> = proce
 
 /** 适配器依赖的外部能力。默认实现：SDK 长连接 + 全局 fetch。 */
 export type FeishuTransport = {
-  /** 建立长连接；每收到一个事件就调用 handler */
+  /** 建立长连接；每收到一条消息事件就调用 handler，每收到一次卡片回调就调用 onAction */
   listen(
     config: FeishuConfig,
     handler: (event: unknown) => void,
+    onAction: (event: unknown) => void,
     onError: (error: Error) => void,
     onConnected: () => void,
   ): { close(): void };
@@ -59,7 +65,7 @@ export type FeishuTransport = {
 };
 
 const sdkTransport: FeishuTransport = {
-  listen: (config, handler, onError, onConnected) => {
+  listen: (config, handler, onAction, onError, onConnected) => {
     const dispatcher = new EventDispatcher({
       ...(config.encryptKey === undefined ? {} : { encryptKey: config.encryptKey }),
       ...(config.verificationToken === undefined ? {} : { verificationToken: config.verificationToken }),
@@ -67,6 +73,10 @@ const sdkTransport: FeishuTransport = {
     dispatcher.register({
       "im.message.receive_v1": async (data) => {
         handler(data);
+      },
+      // 卡片按钮的回调走同一条长连接（SDK 自己的 Channel 模块也是这么注册的）
+      "card.action.trigger": async (data: unknown) => {
+        onAction(data);
       },
     });
     const ws = new WSClient({ appId: config.appId, appSecret: config.appSecret });
@@ -142,6 +152,71 @@ function unsupportedChat(event: unknown): string | undefined {
   return `feishu:chat:${m.chat_id}`;
 }
 
+/** 一次卡片按钮点击（card.action.trigger 回调）。 */
+export type CardAction = {
+  /** 被点的那张卡片的消息 id：更新卡片用 */
+  readonly messageId: string;
+  readonly chatId: string;
+  /** 谁点的 */
+  readonly openId: string | undefined;
+  /** 按钮随身带的参数：act / thread / atom（见 cardJson） */
+  readonly value: Readonly<Record<string, unknown>>;
+};
+
+const isObject = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null;
+
+/** 从 card.action.trigger 回调里取出一次点击。SDK 把事件体交给处理器；也兼容整个事件包着传进来的形态。
+ *  不是按钮点击、或认不出是哪张卡片，返回 undefined。纯函数。 */
+export function parseCardAction(event: unknown): CardAction | undefined {
+  if (!isObject(event)) return undefined;
+  const body = isObject(event.event) ? event.event : event;
+  const action = isObject(body.action) ? body.action : undefined;
+  const context = isObject(body.context) ? body.context : undefined;
+  const operator = isObject(body.operator) ? body.operator : undefined;
+  const messageId = context?.open_message_id ?? body.open_message_id;
+  const chatId = context?.open_chat_id ?? body.open_chat_id;
+  if (action === undefined || typeof messageId !== "string" || typeof chatId !== "string") return undefined;
+  return {
+    messageId,
+    chatId,
+    openId: typeof operator?.open_id === "string" ? operator.open_id : undefined,
+    value: isObject(action.value) ? action.value : {},
+  };
+}
+
+const CARD_TONE = { pass: "green", fail: "orange", warn: "grey", neutral: "wathet" } as const;
+/** 卡片标题的上限：再长会被飞书截断，不如自己截得体面。 */
+const TITLE_MAX = 40;
+
+/** lark_md 不认代码围栏和标题：围栏行去掉（代码留着），标题加粗。列表项照原样留着（渲染成带「-」「1.」的普通行）。 */
+export function toLarkMd(body: string): string {
+  return body
+    .replace(/^[ \t]*```[^\n]*$/gm, "")
+    .replace(/^#{1,6}[ \t]+(.+)$/gm, "**$1**")
+    .replace(/\n{3,}/g, "\n\n");
+}
+
+/** 把 learnloop 的卡片渲染成飞书卡片（JSON 1.0 结构）。按钮的 value 里带着分派要用的三样东西：
+ *  act（哪个按钮）、thread（回到哪个话题）、atom（说的是哪个知识点）。纯函数。 */
+export function cardJson(card: OutboundCard, threadKey: string): Record<string, unknown> {
+  const title = card.title.length > TITLE_MAX ? `${card.title.slice(0, TITLE_MAX)}…` : card.title;
+  const buttons = (card.actions ?? []).map((a) => ({
+    tag: "button",
+    text: { tag: "plain_text", content: a.label },
+    type: a.primary === true ? "primary" : "default",
+    value: { act: a.id, thread: threadKey, ...(card.atomId === undefined ? {} : { atom: card.atomId }) },
+  }));
+  return {
+    config: { wide_screen_mode: true },
+    header: { title: { tag: "plain_text", content: title }, template: CARD_TONE[card.tone] },
+    elements: [
+      { tag: "div", text: { tag: "lark_md", content: toLarkMd(card.body) } },
+      ...(buttons.length === 0 ? [] : [{ tag: "action", actions: buttons }]),
+      ...(card.note === undefined ? [] : [{ tag: "note", elements: [{ tag: "plain_text", content: card.note }] }]),
+    ],
+  };
+}
+
 /** 飞书这两个错误码是请求里没带 token、或 token 无效：换一个新的再试一次就有救。 */
 const TOKEN_ERRORS = new Set([99991661, 99991663]);
 
@@ -153,9 +228,11 @@ export type FeishuChannel = {
 };
 
 const TOKEN_SKEW_MS = 60_000;
+/** 记得住多少次点击（飞书会重推同一次点击） */
+const SEEN_CLICKS_LIMIT = 1000;
 
 /** 飞书接口的响应外壳：code 为 0 才算成功。 */
-type FeishuResponse = { code?: number; msg?: string; tenant_access_token?: string; expire?: number };
+type FeishuResponse = { code?: number; msg?: string; tenant_access_token?: string; expire?: number; data?: { message_id?: string } };
 
 export function createFeishuChannel(
   config: FeishuConfig,
@@ -206,7 +283,7 @@ export function createFeishuChannel(
     return pending;
   }
 
-  async function call(method: "GET" | "POST", path: string, body?: unknown, freshToken = false): Promise<FeishuResponse> {
+  async function call(method: "GET" | "POST" | "PATCH", path: string, body?: unknown, freshToken = false): Promise<FeishuResponse> {
     if (freshToken) cached = undefined;
     const used = await tenantToken();
     const res = await fetchOrThrow(`${base}${path}`, {
@@ -249,14 +326,14 @@ export function createFeishuChannel(
     if (parsed === undefined) {
       // 处理不了的消息类型：单聊里回一句，免得学生对着沉默的机器人等
       const threadKey = unsupportedChat(event);
-      if (threadKey !== undefined && allowed(event)) {
+      if (threadKey !== undefined && allowedOpenId(sender)) {
         void channel
           .send(threadKey, { text: "这种消息我还看不懂，发文字或语音就好。" })
           .catch((e: unknown) => log(`回复失败：${describeError(e)}`));
       }
       return;
     }
-    if (!allowed(event)) {
+    if (!allowedOpenId(sender)) {
       log(`不理 ${parsed.threadKey}${who} 的消息：不是允许的那个人`);
       return;
     }
@@ -286,35 +363,81 @@ export function createFeishuChannel(
     deliver();
   }
 
-  /** 配了 LEARNLOOP_FEISHU_OPEN_ID 就只理这个人的消息。 */
-  function allowed(event: unknown): boolean {
-    return config.allowOpenId === undefined || senderOpenId(event) === config.allowOpenId;
+  /** 配了 LEARNLOOP_FEISHU_OPEN_ID 就只理这个人的消息和点击。 */
+  function allowedOpenId(openId: string | undefined): boolean {
+    return config.allowOpenId === undefined || openId === config.allowOpenId;
+  }
+
+  // 发出去的卡片：按钮点回来时把这张卡片的按钮收掉。进程重启后就找不到了——那时只是不收按钮，功能照常。
+  const sentCards = new Map<string, OutboundCard>();
+  const seenClicks = new Set<string>();
+
+  function handleAction(event: unknown): void {
+    const click = parseCardAction(event);
+    if (click === undefined) return;
+    const act = click.value.act;
+    if (typeof act !== "string" || act === "") return;
+    // 飞书会重推同一次点击
+    const key = `${click.messageId}:${click.openId ?? ""}:${act}`;
+    if (seenClicks.has(key)) return;
+    seenClicks.add(key);
+    if (seenClicks.size > SEEN_CLICKS_LIMIT) seenClicks.clear();
+    // 回到发这张卡片的话题上（value 里带着）；老卡片没带的话，就当它在这个单聊里
+    const threadKey = typeof click.value.thread === "string" && click.value.thread !== "" ? click.value.thread : `feishu:chat:${click.chatId}`;
+    if (!allowedOpenId(click.openId)) {
+      log(`不理 ${threadKey}${click.openId === undefined ? "" : `（${click.openId}）`} 的点击：不是允许的那个人`);
+      return;
+    }
+    if (inbound === undefined) return;
+    log(`← [${threadKey}] 点了「${act}」`);
+    const card = sentCards.get(click.messageId);
+    if (card !== undefined) {
+      sentCards.delete(click.messageId);
+      const label = card.actions?.find((a) => a.id === act)?.label.replace(/^[^\p{Script=Han}A-Za-z0-9]+/u, "");
+      void updateCard(click.messageId, {
+        ...card,
+        actions: [],
+        note: `已选：${label ?? act}${card.note === undefined ? "" : `\n${card.note}`}`,
+      }).catch((e: unknown) => log(`更新卡片失败：${describeError(e)}`));
+    }
+    void inbound!({
+      id: `card:${key}`,
+      threadKey,
+      text: "",
+      button: { id: act, value: click.value },
+      // feishu:chat: 开头的就是与机器人的单聊（群里的顶层消息从来不处理，不会出现别的 chat 话题）
+      ...(threadKey.startsWith("feishu:chat:") ? { home: true } : {}),
+    }).catch((e: unknown) => log(`处理卡片按钮出错：${describeError(e)}`));
+  }
+
+  /** 更新一张已发出的卡片（点过之后收掉按钮）。 */
+  function updateCard(messageId: string, card: OutboundCard): Promise<FeishuResponse> {
+    return call("PATCH", `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`, { content: JSON.stringify(cardJson(card, "")) });
   }
 
   const channel: import("./channel.ts").Channel = {
     name: "feishu",
     send: async (threadKey, msg) => {
-      const content = JSON.stringify({ text: msg.text });
+      // 带卡片就发交互卡片（按钮点回来时按 value 分派）；否则发文字
+      const card = msg.card;
+      const content = JSON.stringify(card === undefined ? { text: msg.text } : cardJson(card, threadKey));
+      const msg_type = card === undefined ? "text" : "interactive";
       const topic = /^feishu:topic:(.+)$/.exec(threadKey);
-      if (topic !== null) {
-        // 回到同一个话题里：问题与回答挨在一起
-        await call("POST", `/open-apis/im/v2/messages/${encodeURIComponent(topic[1]!)}/reply`, {
-          msg_type: "text",
-          content,
-          reply_in_thread: true,
-        });
-        return;
-      }
-      const chat = /^feishu:chat:(.+)$/.exec(threadKey);
-      if (chat !== null) {
-        await call("POST", "/open-apis/im/v1/messages?receive_id_type=chat_id", {
-          receive_id: chat[1],
-          msg_type: "text",
-          content,
-        });
-        return;
-      }
-      throw new Error(`不认识的话题 ${threadKey}`);
+      const sent =
+        topic !== null
+          ? // 回到同一个话题里：问题与回答挨在一起
+            await call("POST", `/open-apis/im/v2/messages/${encodeURIComponent(topic[1]!)}/reply`, {
+              msg_type,
+              content,
+              reply_in_thread: true,
+            })
+          : await call("POST", "/open-apis/im/v1/messages?receive_id_type=chat_id", {
+              receive_id: chatIdOf(threadKey),
+              msg_type,
+              content,
+            });
+      const messageId = sent.data?.message_id;
+      if (card !== undefined && typeof messageId === "string") sentCards.set(messageId, card);
     },
     onMessage: (handler) => {
       inbound = handler;
@@ -331,6 +454,7 @@ export function createFeishuChannel(
       connection = transport.listen(
         config,
         handleEvent,
+        handleAction,
         (e) => log(`飞书长连接出错：${e.message}`),
         () => log("已连上飞书长连接，等待消息"),
       );
@@ -340,4 +464,11 @@ export function createFeishuChannel(
       connection = undefined;
     },
   };
+}
+
+/** feishu:chat:<chat_id> → <chat_id>；别的话题 key 发不出去。 */
+function chatIdOf(threadKey: string): string {
+  const chat = /^feishu:chat:(.+)$/.exec(threadKey);
+  if (chat === null) throw new Error(`不认识的话题 ${threadKey}`);
+  return chat[1]!;
 }

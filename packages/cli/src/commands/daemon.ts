@@ -97,7 +97,7 @@ export async function daemonCommand(ctx: CliContext): Promise<void> {
   });
   const rhythm = await daemon.workspace.rhythm();
   console.log(`daemon 已启动（通道 cli · 主动触达 ${modeLine(rhythm.mode)}${features}）`);
-  console.log("直接打字；:audio <文件> 发语音；/quit 退出。\n");
+  console.log("直接打字：「来一题」做题、「讲解」陪学、「停」放弃这道题；:audio <文件> 发语音；/quit 退出。\n");
 
   const rl = createInterface({ input: process.stdin, output: process.stderr });
   stop = () => rl.close();

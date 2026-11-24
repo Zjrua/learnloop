@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { OutboundCard } from "@learnloop/durable";
 import type { FeishuChannel } from "../src/feishu.ts";
+import type { InboundMessage } from "../src/channel.ts";
 import { describeError } from "../src/errors.ts";
-import { createFeishuChannel, loadFeishuConfig, parseEvent } from "../src/feishu.ts";
+import { cardJson, createFeishuChannel, loadFeishuConfig, parseCardAction, parseEvent } from "../src/feishu.ts";
 
 const CONFIG = { appId: "cli_x", appSecret: "sec", defaultChatId: "oc_chat" };
 
@@ -15,6 +17,83 @@ const textMsg = (message_id: string, text = "来一题") => ({ message_id, messa
 const imageMsg = (message_id: string, extra: Record<string, unknown> = {}) => ({ message_id, message_type: "image", content: JSON.stringify({ image_key: "img" }), ...extra });
 const audioMsg = (message_id: string) => ({ message_id, message_type: "audio", content: JSON.stringify({ file_key: "file_vo" }) });
 const SEND = "POST https://feishu.test/open-apis/im/v1/messages?receive_id_type=chat_id";
+/** 一张判分结果卡片（没答上来那种） */
+const CARD: OutboundCard = {
+  title: "💡 这次没答对——没关系，看看差在哪",
+  tone: "fail",
+  body: "你说的流程方向是对的；差在……",
+  atomId: "ka/due-a",
+  actions: [
+    { id: "study", label: "📖 看讲解", primary: true },
+    { id: "again", label: "🔁 再试一次" },
+  ],
+  note: "回「讲解」我把这块给你讲讲",
+};
+/** card.action.trigger 回调的事件体：SDK 把它原样交给处理器 */
+const cardClick = (value: Record<string, unknown>, openId = "ou_me", messageId = "om_card") => ({
+  operator: { open_id: openId, tenant_key: "t" },
+  action: { value, tag: "button" },
+  context: { open_message_id: messageId, open_chat_id: "oc_1" },
+  token: "tok",
+});
+const turn = (): Promise<void> => new Promise((r) => setImmediate(r));
+
+describe("cardJson（learnloop 的卡片 → 飞书卡片）", () => {
+  it("标题按结果配色；正文是 lark_md；按钮的 value 里带着分派要用的三样东西：哪个按钮、回到哪个话题、说的是哪个知识点", () => {
+    const json = cardJson(CARD, "feishu:chat:oc_1") as { header: unknown; elements: Record<string, unknown>[] };
+    expect(json.header).toEqual({ title: { tag: "plain_text", content: CARD.title }, template: "orange" });
+    expect(json.elements[0]).toEqual({ tag: "div", text: { tag: "lark_md", content: CARD.body } });
+    expect(json.elements[1]).toEqual({
+      tag: "action",
+      actions: [
+        { tag: "button", text: { tag: "plain_text", content: "📖 看讲解" }, type: "primary", value: { act: "study", thread: "feishu:chat:oc_1", atom: "ka/due-a" } },
+        { tag: "button", text: { tag: "plain_text", content: "🔁 再试一次" }, type: "default", value: { act: "again", thread: "feishu:chat:oc_1", atom: "ka/due-a" } },
+      ],
+    });
+    expect(json.elements[2]).toEqual({ tag: "note", elements: [{ tag: "plain_text", content: CARD.note }] });
+  });
+
+  it("通过是绿的；没按钮、没脚注就只有正文；标题太长自己先截", () => {
+    const pass = cardJson({ title: "✅ 答对了", tone: "pass", body: "很好" }, "feishu:topic:root_9") as { header: { template: string }; elements: unknown[] };
+    expect(pass.header.template).toBe("green");
+    expect(pass.elements).toHaveLength(1);
+    const long = cardJson({ title: "长".repeat(60), tone: "neutral", body: "b" }, "feishu:chat:oc_1") as { header: { title: { content: string } } };
+    expect(long.header.title.content).toBe(`${"长".repeat(40)}…`);
+  });
+
+  it("讲解里的代码围栏和标题：lark_md 不认，围栏去掉、标题加粗，代码和列表项原样留着", () => {
+    const body = "## 核心思想\n\n一次往返。\n\n```text\n[assistant] tool_calls: [...]\n```\n\n1. **第一步**\n2. 第二步";
+    const json = cardJson({ title: "📖 函数调用", tone: "neutral", body }, "feishu:chat:oc_1") as { elements: { text: { content: string } }[] };
+    expect(json.elements[0]?.text.content).toBe(
+      "**核心思想**\n\n一次往返。\n\n[assistant] tool_calls: [...]\n\n1. **第一步**\n2. 第二步",
+    );
+  });
+});
+
+describe("parseCardAction（卡片回调）", () => {
+  it("取出被点的卡片、会话、点的人、按钮随身带的参数；也认整个事件包着传进来的形态", () => {
+    expect(parseCardAction(cardClick({ act: "study", atom: "ka/a" }))).toEqual({
+      messageId: "om_card",
+      chatId: "oc_1",
+      openId: "ou_me",
+      value: { act: "study", atom: "ka/a" },
+    });
+    expect(
+      parseCardAction({
+        schema: "2.0",
+        header: { event_type: "card.action.trigger" },
+        event: { operator: { open_id: "ou_x" }, action: { value: { act: "again" } }, context: { open_message_id: "om_1", open_chat_id: "oc_9" } },
+      }),
+    ).toEqual({ messageId: "om_1", chatId: "oc_9", openId: "ou_x", value: { act: "again" } });
+  });
+
+  it("不是按钮点击、认不出是哪张卡片、按钮没带参数：分别对待", () => {
+    expect(parseCardAction(null)).toBeUndefined();
+    expect(parseCardAction({ operator: { open_id: "ou_me" }, action: { value: {} } })).toBeUndefined();
+    // 按钮（或旧卡片）没带参数：算一次点击，参数是空的
+    expect(parseCardAction(cardClick(undefined as never))).toMatchObject({ value: {} });
+  });
+});
 
 describe("loadFeishuConfig", () => {
   it("缺 app_id 或 secret 都不开", () => {
@@ -78,6 +157,7 @@ describe("parseEvent（哪些消息处理、归到哪个话题）", () => {
 describe("createFeishuChannel（假的传输层）", () => {
   const calls: { method: string; url: string; auth: string | undefined; body: unknown }[] = [];
   let handler: ((event: unknown) => void) | undefined;
+  let actionHandler: ((event: unknown) => void) | undefined;
   let closed = 0;
   let feishu: FeishuChannel | undefined;
   afterEach(() => {
@@ -107,12 +187,14 @@ describe("createFeishuChannel（假的传输层）", () => {
   function open(): FeishuChannel {
     calls.length = 0;
     handler = undefined;
+    actionHandler = undefined;
     closed = 0;
     feishu = createFeishuChannel(CONFIG, {
       domain: "https://feishu.test/",
       transport: {
-        listen: (_config, h) => {
+        listen: (_config, h, onAction) => {
           handler = h;
+          actionHandler = onAction;
           return {
             close: () => {
               closed += 1;
@@ -198,7 +280,7 @@ describe("createFeishuChannel（假的传输层）", () => {
     feishu = createFeishuChannel(CONFIG, {
       onLog: (line) => logs.push(line),
       transport: {
-        listen: (_config, _handler, _onError, onConnected) => {
+        listen: (_config, _handler, _onAction, _onError, onConnected) => {
           onConnected();
           return { close() {} };
         },
@@ -207,6 +289,108 @@ describe("createFeishuChannel（假的传输层）", () => {
     });
     feishu.start();
     expect(logs).toContain("已连上飞书长连接，等待消息");
+  });
+
+  it("带卡片的消息发成交互卡片（纯文字不发）", async () => {
+    const ch = open();
+    await ch.channel.send("feishu:chat:oc_chat", { text: "文字形态，不发", card: CARD });
+    expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([TOKEN_URL, SEND]);
+    const body = calls[1]?.body as { msg_type: string; receive_id: string; content: string };
+    expect(body.msg_type).toBe("interactive");
+    expect(body.receive_id).toBe("oc_chat");
+    expect(JSON.parse(body.content)).toEqual(cardJson(CARD, "feishu:chat:oc_chat"));
+  });
+
+  it("点卡片上的按钮：转成一条入站消息交给 daemon（带着按钮的参数、回到发卡片的话题），并把这张卡片的按钮收掉", async () => {
+    const ch = open();
+    const got: InboundMessage[] = [];
+    ch.channel.onMessage?.(async (m) => {
+      got.push(m);
+    });
+    ch.start();
+    await ch.channel.send("feishu:chat:oc_1", { text: "…", card: CARD }); // 假接口回的消息 id 是 om_new
+
+    actionHandler?.(cardClick({ act: "study", thread: "feishu:chat:oc_1", atom: "ka/due-a" }, "ou_me", "om_new"));
+    // 飞书会重推同一次点击：只算一次
+    actionHandler?.(cardClick({ act: "study", thread: "feishu:chat:oc_1", atom: "ka/due-a" }, "ou_me", "om_new"));
+    await turn();
+    expect(got).toEqual([
+      {
+        id: "card:om_new:ou_me:study",
+        threadKey: "feishu:chat:oc_1",
+        text: "",
+        button: { id: "study", value: { act: "study", thread: "feishu:chat:oc_1", atom: "ka/due-a" } },
+        home: true,
+      },
+    ]);
+
+    // 这张卡片的按钮收掉了：PATCH 一次，脚注写上选了什么
+    const patch = calls.find((c) => c.method === "PATCH");
+    expect(patch?.url).toBe("https://feishu.test/open-apis/im/v1/messages/om_new");
+    const updated = JSON.parse((patch?.body as { content: string }).content) as { header: { title: { content: string } }; elements: { tag: string; elements?: { content: string }[] }[] };
+    expect(updated.header.title.content).toBe(CARD.title);
+    expect(updated.elements.map((e) => e.tag)).toEqual(["div", "note"]);
+    expect(updated.elements[1]?.elements?.[0]?.content).toBe(`已选：看讲解\n${CARD.note}`);
+  });
+
+  it("按钮点过之后卡片上的按钮已经收掉：再点别的按钮照样转交，只是没有卡片可更新", async () => {
+    const ch = open();
+    const got: InboundMessage[] = [];
+    ch.channel.onMessage?.(async (m) => {
+      got.push(m);
+    });
+    ch.start();
+    // 这个进程没发过这张卡片（比如重启之后）：没有它的内容，更新不了
+    actionHandler?.(cardClick({ act: "again" }));
+    await turn();
+    expect(got).toEqual([
+      {
+        id: "card:om_card:ou_me:again",
+        threadKey: "feishu:chat:oc_1",
+        text: "",
+        button: { id: "again", value: { act: "again" } },
+        home: true,
+      },
+    ]);
+    expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+  });
+
+  it("发在群里话题里的卡片：点按钮回到那个话题，不当成主场会话", async () => {
+    const ch = open();
+    const got: InboundMessage[] = [];
+    ch.channel.onMessage?.(async (m) => {
+      got.push(m);
+    });
+    ch.start();
+    actionHandler?.(cardClick({ act: "again", thread: "feishu:topic:root_9" }));
+    await turn();
+    expect(got[0]).toMatchObject({ threadKey: "feishu:topic:root_9", button: { id: "again" } });
+    expect(got[0]?.home).toBeUndefined();
+  });
+
+  it("白名单外的人点的按钮不理；没说是什么按钮的点击也不理", async () => {
+    const logs: string[] = [];
+    const got: InboundMessage[] = [];
+    feishu = createFeishuChannel({ ...CONFIG, allowOpenId: "ou_me" }, {
+      onLog: (line) => logs.push(line),
+      transport: {
+        listen: (_config, h, onAction) => {
+          handler = h;
+          actionHandler = onAction;
+          return { close() {} };
+        },
+        fetch: fakeFetch(ok),
+      },
+    });
+    feishu.channel.onMessage?.(async (m) => {
+      got.push(m);
+    });
+    feishu.start();
+    actionHandler?.(cardClick({ act: "study" }, "ou_other"));
+    actionHandler?.(cardClick({}));
+    await turn();
+    expect(got).toEqual([]);
+    expect(logs).toContain("不理 feishu:chat:oc_1（ou_other） 的点击：不是允许的那个人");
   });
 
   it("接口返回错误码、或不认识的话题 key，都抛错", async () => {

@@ -4,6 +4,7 @@
  * 对话摘录（study 会话中的师生问答精华）+ 自测题（check 的 prompt）。
  */
 
+import { dirname, join } from "node:path";
 import type { Atom } from "@learnloop/core";
 import type { Workspace } from "@learnloop/durable";
 import type { LlmConfig } from "./llm.ts";
@@ -62,11 +63,9 @@ export async function settleAtom(
   const summary = await summarize(llm, atom, lastNote);
 
   const slug = atom.id.replace("ka/", "");
-  const kindDir = atom.kind === "algorithm" ? "algorithms" : "concepts";
   const { mkdir, writeFile } = await import("node:fs/promises");
-  const { join } = await import("node:path");
-  const dir = join(contentDir, kindDir);
-  await mkdir(dir, { recursive: true });
+  const path = settledChapterPath(atom, contentDir);
+  await mkdir(dirname(path), { recursive: true });
 
   const evidenceCount = record.evidence.length;
   const passedCount = record.evidence.filter((e) => e.passed).length;
@@ -92,7 +91,13 @@ ${atom.materials.length > 0 ? `## 材料\n${atom.materials.map((m) => `- ${m.typ
 > 由 LearnLoop 在 ${record.lastPassedAt} 掌握后自动生成。原子: \`${atom.id}\`
 `;
 
-  const path = join(dir, `${slug}.md`);
   await writeFile(path, frontMatter + body, "utf8");
   return { path, written: true };
+}
+
+/** 一个原子沉淀下来的教材章节在哪：content/<concepts|algorithms>/<slug>.md。
+ *  settleAtom 往这里写；陪学讲解时如果有，就把章节带上当依据。 */
+export function settledChapterPath(atom: Atom, contentDir: string): string {
+  const kindDir = atom.kind === "algorithm" ? "algorithms" : "concepts";
+  return join(contentDir, kindDir, `${atom.id.replace("ka/", "")}.md`);
 }

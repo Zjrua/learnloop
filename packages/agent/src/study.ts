@@ -6,7 +6,7 @@ import type { AtomMastery, Workspace } from "@learnloop/durable";
 import { condenseHistory, EMPTY_SUMMARY } from "./history.ts";
 import { type LlmConfig, type LlmMessage } from "./llm.ts";
 import { guideTurn, judge } from "./tutor.ts";
-import { runCheck, type CheckContext, type CheckOutcome } from "./check.ts";
+import { runCheck, verdictTitle, type CheckContext, type CheckOutcome } from "./check.ts";
 
 /** stdin 输入抽象：TTY 走交互 question；pipe 模式预收集全部行按序消费
  *（readline question 在 pipe EOF 时会 reject，必须改队列）。 */
@@ -164,8 +164,7 @@ export async function applyOutcome(
     return "unavailable";
   }
 
-  const icon = outcome.verdict === "pass" ? "✅ 通过" : "❌ 未通过";
-  console.log(`${icon}\n${outcome.detail}\n`);
+  console.log(`${verdictTitle(outcome.verdict)}\n${outcome.detail}\n`);
 
   await workspace.recordEvidence(atom.id, atom.check.type, outcome.verdict === "pass", outcome.detail.slice(0, 200));
   const mastery = await workspace.mastery();

@@ -10,21 +10,25 @@ import type { Context } from "@earendil-works/chord/context";
 import { defineExtension, defineSignal, defineTask } from "@earendil-works/pi-durable";
 import { obj, str } from "@earendil-works/pi-schema";
 import type { Atom, Graph, Verdict } from "@learnloop/core";
+import { runCheck, verdictTitle, type CheckContext, type CheckOutcome } from "@learnloop/agent";
 import {
   OutboxDoc,
   RhythmDoc,
   RHYTHM_LOG_LIMIT,
   ThreadRouteDoc,
   Workspace,
+  cardAsText,
+  commitAsked,
   commitEvidence,
   commitOutbox,
+  commitSettled,
   commitUnjudged,
   type MasteryValue,
+  type OutboundCard,
   type PushRecord,
 } from "@learnloop/durable";
-import type { ConversationId, Tx } from "@earendil-works/pi-durable";
-import { runCheck, type CheckContext, type CheckOutcome } from "@learnloop/agent";
 import { SETTLE_GRACE_MS, canPush } from "./rhythm.ts";
+import type { ConversationId, Tx } from "@earendil-works/pi-durable";
 
 /** 学生对一道题的回答（语音由 daemon 转写成文字后再投递）。 */
 export const StudentAnswer = defineSignal({
@@ -90,12 +94,44 @@ export function microQuestion(atom: Atom): string {
   return `📖 ${atom.title}\n\n${atom.check.prompt}\n\n（回文字或发语音作答；回「停」放弃这道题）`;
 }
 
-export function gradeReply(outcome: CheckOutcome): string {
+/** 判分结果的卡片。标题的措辞见 verdictTitle：通过就是通过，没通过也不写成判官宣判。
+ *  按钮让学生不用打字就能接着走——没过先看讲解，过了再来一题。按钮点回来时按 id 分派（见 daemon.ts）。 */
+export function gradeCard(outcome: CheckOutcome, atomId: string): OutboundCard {
   if (outcome.verdict === "unavailable") {
-    return `⚠️ 判分故障（没记证据）：${outcome.detail}\n稍后再答一次就好。`;
+    return {
+      title: verdictTitle("unavailable"),
+      tone: "warn",
+      body: `${outcome.detail}\n稍后再答一次就好。`,
+      atomId,
+      actions: [{ id: "again", label: "🔁 再答一次", primary: true }],
+    };
   }
-  return `${outcome.verdict === "pass" ? "✅ 通过" : "❌ 未通过"}\n${outcome.detail}\n\n回「再来一题」继续。`;
+  const body = outcome.detail === "" ? "（这次没有额外反馈）" : outcome.detail;
+  return outcome.verdict === "pass"
+    ? {
+        title: verdictTitle("pass"),
+        tone: "pass",
+        body,
+        atomId,
+        actions: [
+          { id: "again", label: "🔁 再来一题", primary: true },
+          { id: "study", label: "📖 再讲讲" },
+        ],
+      }
+    : {
+        title: verdictTitle("fail"),
+        tone: "fail",
+        body,
+        atomId,
+        actions: [
+          { id: "study", label: "📖 看讲解", primary: true },
+          { id: "again", label: "🔁 再试一次" },
+        ],
+      };
 }
+
+/** 文字形态（终端通道、日志）。 */
+export const gradeReply = (outcome: CheckOutcome, atomId: string): string => cardAsText(gradeCard(outcome, atomId));
 
 /** 这道题了结了：解掉话题绑定（只在绑定还指向这道题时）；撤回还没送出去的题目；给主动触达的记录补上结果。
  *  题目根本没送到学生手里时记成 undelivered——那不是「没理会」，不该触发退避。 */
@@ -172,6 +208,8 @@ export const MicroCheck = defineTask<MicroCheckInput, MicroState, MicroResult>({
             atomId: atom.id,
             askedAt: new Date(now).toISOString(),
           };
+          // 陪学要知道这个话题在问哪道题：学生答完说「讲讲这一块」，说的就是它
+          await commitAsked(tx, threadKey, atom.id, new Date(now).toISOString());
           return {
             status: "sleeping",
             signals: [StudentAnswer.key("answer")],
@@ -232,7 +270,9 @@ export const MicroCheck = defineTask<MicroCheckInput, MicroState, MicroResult>({
       });
       await runtime.commit(
         async (tx) => {
-          await settleAsk(tx, threadKey, task.id, proactive ? "answered" : undefined);
+            await settleAsk(tx, threadKey, task.id, proactive ? "answered" : undefined);
+          // 留给学生之后说「讲讲这一块」：他刚才是怎么答的、判分说了什么
+          await commitSettled(tx, threadKey, { answer, verdict: outcome.verdict, feedback: outcome.detail }, createdAt);
           if (outcome.verdict === "unavailable") {
             await commitUnjudged(tx, atom.id, atom.check.type, outcome.reason, outcome.detail, at);
           } else {
@@ -246,7 +286,8 @@ export const MicroCheck = defineTask<MicroCheckInput, MicroState, MicroResult>({
               at,
             );
           }
-          await commitOutbox(tx, { id: `grade:${task.id}`, threadKey, text: gradeReply(outcome), createdAt });
+          const card = gradeCard(outcome, atom.id);
+          await commitOutbox(tx, { id: `grade:${task.id}`, threadKey, text: cardAsText(card), card, createdAt });
           return { status: "terminal", outcome: { status: "completed", result: { verdict: outcome.verdict } } };
         },
         context,

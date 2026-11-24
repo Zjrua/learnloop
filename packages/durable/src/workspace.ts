@@ -143,10 +143,46 @@ export const ThreadRouteDoc = defineDoc<ThreadRouteValue>({
 
 /** 发件箱（OutboxDoc）：worker 不直接给人发消息，只往这里写，由 daemon 投递后删除。
  *  写入与任务状态在同一个 commit 里落库——进程崩溃重启后，没送出去的不会丢。 */
+/** 卡片上的按钮。id 是给 daemon 分派用的（study / again / stop…），label 是给学生看的。 */
+export type CardAction = {
+  readonly id: string;
+  readonly label: string;
+  /** 主按钮：每张卡片至多一个 */
+  readonly primary?: boolean;
+};
+
+/** 卡片：标题 + 正文 + 按钮。通道按自己的能力渲染——飞书发交互卡片，终端打字、把按钮变成「回 xx」的提示。 */
+export type OutboundCard = {
+  readonly title: string;
+  /** pass 绿 / fail 橙 / warn 灰 / neutral 蓝 */
+  readonly tone: "pass" | "fail" | "warn" | "neutral";
+  /** 正文（markdown：粗体、斜体、链接、换行；列表不保证渲染成列表） */
+  readonly body: string;
+  /** 脚注 */
+  readonly note?: string;
+  /** 这张卡片在说哪个知识点：按钮点回来的时候，讲解知道该讲哪一块 */
+  readonly atomId?: string;
+  // 文档值是可变 JSON（JsonValue 不收 readonly 数组）：这里只能是可变数组的类型，写的时候别去改它
+  readonly actions?: CardAction[];
+};
+
+/** 卡片的纯文字形态：终端通道用它，发件箱日志也用它。按钮变成「回 xx」的提示。 */
+export function cardAsText(card: OutboundCard): string {
+  const labels = (card.actions ?? []).map((a) => a.label.replace(/^[^\p{Script=Han}A-Za-z0-9]+/u, "").trim());
+  return [
+    card.title,
+    card.body,
+    ...(labels.length === 0 ? [] : [`回「${labels.join("」或「")}」也行。`]),
+    ...(card.note === undefined ? [] : [card.note]),
+  ].join("\n");
+}
+
 export type OutboxItem = {
   id: string;
   threadKey: string;
   text: string;
+  /** 有卡片时文字是它的纯文字形态（cardAsText）：通道支持卡片就发卡片，不支持就发文字 */
+  card?: OutboundCard;
   createdAt: string; // ISO 时间戳
   /** kind = ask：这是一道题。它有自己的寿命——过期或落进免打扰时段就不再送。 */
   kind?: "ask";
@@ -169,11 +205,52 @@ export const OutboxDoc = defineDoc<OutboxValue>({
   initial: (): OutboxValue => ({ items: [] }),
 });
 
+/** 话题上最近一道题的情况（TutorDoc）：陪学拿它当上下文——学生说「讲讲这一块」时说的是哪块、
+ *  他刚才怎么答的、判分给了什么反馈。题目了结之后话题绑定就解开了，所以另存一份。 */
+export type TutorMemory = {
+  atomId: string;
+  askedAt: string; // ISO 时间戳
+  /** 学生最近的作答与判定（答过才有） */
+  answer?: string;
+  verdict?: "pass" | "fail" | "unavailable";
+  feedback?: string;
+  /** 了结的时刻 */
+  settledAt?: string;
+};
+
+export type TutorValue = { [threadKey: string]: TutorMemory };
+
+export const TutorDoc = defineDoc<TutorValue>({
+  kind: "learnloop.tutor",
+  version: 1,
+  scope: "session",
+  checkpointWhen: () => false,
+  initial: (): TutorValue => ({}),
+});
+
 /** learnloop 自己的 session 文档，一共这几种。daemon 启动时一次建齐（`Workspace.ensureDocs`）：
  *  库不是 daemon 独占的，终端里的命令也会用；谁第一个用到一种文档，谁就替它新建一条持久化记录。
  *  daemon 长开着的时候由终端那边来建，daemon 手里的 id 计数器就会落后（见 daemon 包的 shared-db.ts）。
  *  新增一种文档必须登记在这里——有测试对着源码数 defineDoc 的个数。 */
-export const ALL_DOCS = [MasteryDoc, UnjudgedDoc, RhythmDoc, ThreadRouteDoc, OutboxDoc] as const;
+export const ALL_DOCS = [MasteryDoc, UnjudgedDoc, RhythmDoc, ThreadRouteDoc, OutboxDoc, TutorDoc] as const;
+
+/** 出题时记下：这个话题在问哪道题。与题目写进发件箱在同一个 commit 里。 */
+export async function commitAsked(tx: Tx, threadKey: string, atomId: string, at: string): Promise<void> {
+  (await tx.doc(TutorDoc))[threadKey] = { atomId, askedAt: at };
+}
+
+/** 题目了结时补上学生的作答与判定（这个话题上没在问的题就什么都不做）。 */
+export async function commitSettled(
+  tx: Tx,
+  threadKey: string,
+  settled: { answer: string; verdict: "pass" | "fail" | "unavailable"; feedback: string },
+  at: string,
+): Promise<void> {
+  const doc = await tx.doc(TutorDoc);
+  const prev = doc[threadKey];
+  if (prev === undefined) return;
+  doc[threadKey] = { ...prev, ...settled, settledAt: at };
+}
 
 /** 去掉某原子下与 check 同类型的未判定条目；清空后返回 undefined（文档里不留空数组）。 */
 function withoutCheck(entries: UnjudgedEntry[] | undefined, check: string): UnjudgedEntry[] | undefined {
@@ -381,9 +458,15 @@ export class Workspace {
         await tx.doc(RhythmDoc);
         await tx.doc(ThreadRouteDoc);
         await tx.doc(OutboxDoc);
+        await tx.doc(TutorDoc);
       },
       this.#ctx,
     );
+  }
+
+  /** 每个话题上最近一道题的情况（陪学的上下文）。 */
+  async tutorMemory(): Promise<TutorValue> {
+    return (await this.session.snapshot(TutorDoc, this.#ctx)) ?? {};
   }
 
   async close(): Promise<void> {

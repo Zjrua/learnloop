@@ -8,8 +8,8 @@
  * 这不是学生答错，调用方不得当证据落库。
  */
 
-import type { Atom, CheckSpec, UnavailableReason } from "@learnloop/core";
-import type { JudgeResult } from "./tutor.ts";
+import type { Atom, CheckSpec, UnavailableReason, Verdict } from "@learnloop/core";
+import { FEEDBACK_MAX_CHARS, type JudgeResult } from "./tutor.ts";
 
 export type CheckOutcome =
   | { readonly verdict: "pass" | "fail"; readonly detail: string }
@@ -78,7 +78,13 @@ async function runJudged(
     const message = e instanceof Error ? e.message : String(e);
     return { verdict: "unavailable", reason: "model_error", detail: message.slice(0, 300) };
   }
-  return result.verdict === "unavailable" ? result : { verdict: result.verdict, detail: result.feedback.slice(0, 300) };
+  return result.verdict === "unavailable" ? result : { verdict: result.verdict, detail: result.feedback.slice(0, FEEDBACK_MAX_CHARS) };
+}
+
+/** 判定结果的标题。通过就是通过；没通过也不写成判官宣判——措辞见 tutor.ts 的 JUDGE_FEEDBACK_RULES。 */
+export function verdictTitle(verdict: Verdict): string {
+  if (verdict === "unavailable") return "⚠️ 判分故障（没记证据）";
+  return verdict === "pass" ? "✅ 答对了" : "💡 这次没答对——没关系，看看差在哪";
 }
 
 export async function runCheck(atom: Atom, ctx: CheckContext): Promise<CheckOutcome> {
