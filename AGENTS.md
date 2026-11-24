@@ -38,6 +38,14 @@ daemon 摄取链接生成的只是**候选**，放在 `atoms/.candidates/`（加
 - `llm.ts` 的 `chat()` 只返回正文，绝不返回 `reasoning_content`：思考占满输出额度时正文为空，以前会把一大段英文推理当成导师的话回给学生并记进历史。空正文且是被截断会加倍额度重试一次，仍为空就抛错——陪学走 `askTutor`（返回提示，不让会话崩掉），检验落三态的 `unavailable`。新增调用 `chat()` 的地方要自己决定怎么向用户解释这个错误。
 - `LEARNLOOP_BASE_URL` 要带 `/v1`：代码里拼的是 `${baseUrl}/chat/completions`；不带 `/v1` 会打到网关的网页首页，返回 200 但内容是 HTML。
 - daemon 是单库：pi-durable 的 `Harness` 继承自 `Session`，`Workspace.open(harness, ctx)` 让 durable task 与证据读写共用一个会话。任务挂在 mastery 的根会话上，**daemon 不要调 `harness.root()`**——根会话的约定是「最小的 ownerless conversation」（见 `Workspace.open`），多出一个更小的会话 mastery 就读丢了。
+- **这个库不是 daemon 独占的**：终端里的 learnloop 命令是第二个写进程（`study` 每次新建一个会话、追加 entry；`check` / `review` 改证据链），而 pi-durable 明言「一个存储同一时刻只能有一个进程写，没有跨进程锁」。daemon 长开，所以它打开库的方式是特制的（`packages/daemon/src/shared-db.ts`）：
+  - 读过的文档用完即丢（`documentRetentionMs: 0`）。默认会在内存里留十分钟，而调度器每十分钟必读一次证据链，缓存等于永不失效——daemon 拿旧的原子记录当底稿写回，终端里刚记的证据就被盖掉（临时库上实测丢过一条）。
+  - 发 id 之前先把计数器抬到库里的实际进度（按 pi-durable 的内部结构读，`shared-db.test.ts` 有哨兵测试，升级后内部一变就红）。默认各进程各记一个计数器：终端里学一次，daemon 再建任务就发出一个已被占用的 id，pi-durable 把它当致命错误，整个会话报废。
+  - 启动时 `Workspace.ensureDocs()` 把 learnloop 自己的文档一次建齐；新增一种文档要登记进 `ALL_DOCS`（测试对着源码数 `defineDoc`）。
+  - 库旁边有个锁文件（`<库>.daemon.lock`，记 PID），同一个库同一时刻只起一个 daemon。
+  - 会话报废是致命的：daemon 记一行原因并调 `onSessionFailed`，CLI 以非零状态码退出。别在报废的会话上接着跑。
+  - 两个进程同时改同一个原子的那几毫秒仍然互相覆盖，单人工序里碰不上；真要彻底解决得让写都经过 daemon，没做。
+  - 写探针时别在 daemon 进程里用同步方式起子进程（`execFileSync`）：事件循环被卡住，文档缓存的清理跑不了，读出来是旧的。
 - `harness.waitForIdle()` 在有常驻任务时永不返回（调度器永远活着，睡着也算）。等任务安静要扫 `tx.scanTasks()` 的状态并按真实时间设上限，见 `daemon.ts` 的 `idle()`；空转固定次数在真实时钟下不够。
 - durable task 的定义是模块级的（`defineTask`），拿不到运行时对象：daemon 启动时 `setHost()` 登记依赖，任务阶段里 `requireHost()` 取。一个进程只跑一个 daemon。
 - tsconfig 的 lib 是 ES2022：`findLast` / `toSorted` 这类 ES2023 方法没有类型，用倒序循环。
@@ -57,7 +65,7 @@ daemon 摄取链接生成的只是**候选**，放在 `atoms/.candidates/`（加
 | `packages/durable` | pi-durable 封装：Workspace、证据链状态机（`recordEvidence` 带 `at` 支持历史导入；`commitEvidence` / `commitUnjudged` 供事务内调用）、未判定 / 节奏 / 话题路由 / 发件箱四份 session doc、只读快照（`snapshot.ts`） |
 | `packages/agent` | loop 动作：study 陪学（fail 反馈注入 / `/hint` / 渐进摘要）、check 检验（三态）、plan 节奏调度与碎片计划（`planFragment`）、review 遗忘曲线、settle 沉淀、语音与联网（`voice.ts`：DeepSeek 语音识别 / 合成 / 带联网工具的问答，接口形态照官方文档） |
 | `packages/cli` | 参数解析与命令分发（`index.ts`，help 文本也在这里）；命令实现在 `commands/`，status / plan / history 的纯计算在 `view.ts` |
-| `packages/daemon` | 常驻的 Router-Worker：Router（`router.ts` 确定性门禁 + `assessor.ts` 模型评估）、主动触达门禁（`rhythm.ts`）、durable task（`tasks.ts`：碎片检验 `MicroCheck`、调度器 `Scheduler`）、摄取（`ingest.ts`）、通道抽象（`channel.ts`）、飞书（`feishu.ts`）、接线（`daemon.ts`） |
+| `packages/daemon` | 常驻的 Router-Worker：Router（`router.ts` 确定性门禁 + `assessor.ts` 模型评估）、主动触达门禁（`rhythm.ts`）、durable task（`tasks.ts`：碎片检验 `MicroCheck`、调度器 `Scheduler`）、摄取（`ingest.ts`）、通道抽象（`channel.ts`）、飞书（`feishu.ts`）、与其他进程共用库的方式（`shared-db.ts`：文档不缓存、id 对齐、单实例锁）、错误说明（`errors.ts`）、接线（`daemon.ts`） |
 | `eval/` | judge 回归体系（accuracy / κ；判分故障的样本单独计数，不进混淆矩阵） |
 | `scripts/gen-atoms.ts` | 四线原子策展层（见上节） |
 | `tests/` | 仓库级一致性测试：代码地图 ↔ 目录、docs 内链、milestones 格式、README 版本行 ↔ lockfile |
@@ -92,6 +100,7 @@ daemon 摄取链接生成的只是**候选**，放在 `atoms/.candidates/`（加
   - 发件箱投递失败不丢也不挡：同一时刻只跑一轮，送不出去的消息按退避重试（5 秒起，一次比一次久），连续 8 次放弃；题目被放弃时连同那道题一起撤回，主动触达记成「没送到」；入站消息串行处理
   - 语音没转出文字（没配、服务出错、空白）不了结题目：告诉学生怎么说，题继续等着
 - 2026-11-24 第二阶段（独立评审之后的修复）：主动推送不抢学生自己要的题、没送到 ≠ 没理会、observe 真正按规则推演、每日上限按本地日期、发件箱并发投递不丢消息、飞书 token 失效自动换新 / 语音下载失败直接回复学生 / 发送人白名单
+- 2026-11-24 接真库前的完整性核查（临时库上实测后修）：daemon 与终端命令共用一个库时，终端里记的证据会被 daemon 的旧缓存盖掉、daemon 会因 id 撞号而整个报废——都已修（见 gotchas「这个库不是 daemon 独占的」），外加单实例锁与会话报废时的干净退出
 - 未做：飞书里的语音下载与完整答题链路验证；`InterestDoc`（从问答里收集薄弱点信号）；语音回复；hermes 接管例行判分；`scripts/record-check.mts` 的 observe→auto（daemon 自己的写路径已受门禁与三态保护，脚本那条还没动）。
 - 架构取舍：Router-Worker 用 learnloop 自己的模块加 pi-durable 的 task / sleep / signal 实现，**不是** pi 的 Extension / agent loop——study 与 judge 仍走自有 `chat()`（见「不做」）。
 
