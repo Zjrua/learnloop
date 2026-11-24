@@ -84,12 +84,21 @@ afterEach(async () => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
-async function fixture(): Promise<{ dir: string; db: string; clock: FakeClock; channel: FakeChannel; open: () => Promise<Daemon> }> {
+async function fixture(): Promise<{
+  dir: string;
+  db: string;
+  clock: FakeClock;
+  channel: FakeChannel;
+  logs: string[];
+  /** unknownHome：像没配 chat_id 的飞书通道那样，启动时还不知道主动触达发到哪 */
+  open(opts?: { unknownHome?: boolean }): Promise<Daemon>;
+}> {
   const dir = mkdtempSync(join(tmpdir(), "learnloop-daemon-"));
   dirs.push(dir);
   const db = join(dir, "loop.sqlite");
   const clock = new FakeClock();
   const channel = new FakeChannel();
+  const logs: string[] = [];
 
   // 先用普通的 Workspace 铺一个「A 已掌握且到期、B 学过没通过」的库
   const ws = await Workspace.open(createSession(await openNodeSqliteStorage(db)), BACKGROUND_CONTEXT);
@@ -101,7 +110,7 @@ async function fixture(): Promise<{ dir: string; db: string; clock: FakeClock; c
   await ws.setRhythm({ quietHours: { start: (hour + 3) % 24, end: (hour + 4) % 24 } });
   await ws.close();
 
-  const open = async (): Promise<Daemon> => {
+  const open = async (opts: { unknownHome?: boolean } = {}): Promise<Daemon> => {
     const daemon = await startDaemon({
       db,
       atomsDir: dir,
@@ -111,7 +120,8 @@ async function fixture(): Promise<{ dir: string; db: string; clock: FakeClock; c
       now: clock.now,
       setTimer: clock.setTimer,
       ttlMs: TTL,
-      defaultThreadKey: THREAD,
+      defaultThreadKey: opts.unknownHome ? "" : THREAD,
+      onLog: (line) => logs.push(line),
       overrides: {
         judge: stubJudge,
         chat: async (messages) => `答：${messages.at(-1)?.content ?? ""}`,
@@ -123,7 +133,7 @@ async function fixture(): Promise<{ dir: string; db: string; clock: FakeClock; c
     daemons.push(daemon);
     return daemon;
   };
-  return { dir, db, clock, channel, open };
+  return { dir, db, clock, channel, logs, open };
 }
 
 const msg = (id: string, text: string, extra: Partial<InboundMessage> = {}): InboundMessage => ({ id, threadKey: THREAD, text, ...extra });
@@ -242,6 +252,53 @@ describe("daemon：主动找人（先 observe 后 auto）", () => {
     await daemon.idle();
     await daemon.flush();
     expect(channel.texts()).toHaveLength(2);
+  });
+
+  it("不知道该发到哪时：学生第一次发来消息的会话，成为主动触达的去处", async () => {
+    const { open, channel, clock, logs } = await fixture();
+    const daemon = await open({ unknownHome: true });
+    await daemon.workspace.setRhythm({ mode: "auto" });
+
+    // 想推，但不知道发给谁：不推，也不留触达记录
+    await clock.advance(0);
+    await daemon.idle();
+    await daemon.flush();
+    expect(channel.sent).toEqual([]);
+    expect((await daemon.workspace.rhythm()).pushes).toEqual([]);
+    expect(logs.some((l) => l.includes("还不知道发到哪个会话"))).toBe(true);
+
+    // 学生从单聊发来第一条消息
+    await daemon.inbound({ id: "h1", threadKey: "feishu:chat:oc_me", text: "状态", home: true });
+    expect((await daemon.workspace.rhythm()).homeThreadKey).toBe("feishu:chat:oc_me");
+    expect(logs).toContain("记住主动触达的去处：feishu:chat:oc_me");
+
+    await clock.advance(10 * MIN + 1);
+    await daemon.idle();
+    await daemon.flush();
+    expect(channel.sent.at(-1)).toMatchObject({ threadKey: "feishu:chat:oc_me" });
+    expect(channel.sent.at(-1)?.text).toContain("到期 A");
+  });
+
+  it("通道送不出去的消息留在发件箱里下次再送，不挡住后面的消息，也不让调用方报错", async () => {
+    const { open, channel } = await fixture();
+    const daemon = await open();
+    const realSend = channel.send.bind(channel);
+    let broken = true;
+    channel.send = async (threadKey, msg) => {
+      if (broken) throw new Error("飞书接口 230001：invalid receive_id");
+      await realSend(threadKey, msg);
+    };
+
+    await daemon.inbound(msg("m1", "来一题"));
+    expect(channel.sent).toEqual([]);
+    const pending = async () =>
+      ((await daemon.workspace.session.snapshot(OutboxDoc, BACKGROUND_CONTEXT)) ?? { items: [] }).items.length;
+    expect(await pending()).toBe(1);
+
+    broken = false;
+    await daemon.inbound(msg("m2", "计划"));
+    expect(channel.texts()).toEqual([expect.stringContaining("到期 A"), expect.stringContaining("今日计划")]);
+    expect(await pending()).toBe(0);
   });
 
   it("auto 模式推的题被回答后：落证据、记为已回答", async () => {

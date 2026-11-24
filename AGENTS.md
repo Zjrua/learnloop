@@ -41,7 +41,8 @@ daemon 摄取链接生成的只是**候选**，放在 `atoms/.candidates/`（加
 - tsconfig 的 lib 是 ES2022：`findLast` / `toSorted` 这类 ES2023 方法没有类型，用倒序循环。
 - 主动找人的规则都在 `packages/daemon/src/rhythm.ts` 的 `canPush`，默认 observe（只记影子决策）。新增任何会主动触达的路径都必须先过它。题超时与调度器醒来可能在同一瞬间，门禁里「刚超时、还没结清」那条就是防调度器抢在前面再推一道的。
 - Node 的 fetch 不走系统代理：daemon 里丢 GitHub 之类的链接可能抓取超时，需要 `NODE_USE_ENV_PROXY=1` 或直连网络。
-- 飞书通道没有凭证无法端到端验证：`packages/daemon/src/feishu.ts` 的逻辑有单测（假传输层），SDK 调用有类型检查，真实收发需要自建飞书应用（见 docs/usage.md「飞书通道」）。SDK 只用于长连接；收发、取 token、下载语音走开放平台的 HTTP 接口。
+- 飞书通道（`packages/daemon/src/feishu.ts`）：SDK 只用于长连接；收发、取 token、下载语音走开放平台的 HTTP 接口。逻辑有单测（假传输层），SDK 调用有类型检查。2026-11-24 用真实应用验证了**凭证有效、长连接能建立**；真实收发与语音下载未验证。机器人身份需要的三项权限：`im:message.p2p_msg:readonly`（收单聊消息事件）、`im:message:send_as_bot`（发消息、回复）、`im:message:readonly`（下载消息里的资源——官方文档列的是 `im:message` / `im:message:readonly` / `im:message.history:readonly` 三选一，**不是** `im:resource`，那是上传用的）。
+- 主动触达发到哪（`RhythmDoc.homeThreadKey`）：显式配置的会话优先；否则 daemon 把学生第一次发来消息的「主场」会话（终端默认话题、飞书单聊，`InboundMessage.home`）记住。不知道去向时调度器只等不推。
 
 ## 代码地图
 
@@ -82,7 +83,8 @@ daemon 摄取链接生成的只是**候选**，放在 `atoms/.candidates/`（加
   - 调度器 `Scheduler`（durable task）：下一个到期时刻纯从证据链推，睡到那时；**默认 observe**（只记影子决策，`learnloop rhythm` 看），确认后 `--mode auto`
   - 主动触达门禁 `canPush`：有题在等就不追加、免打扰时段、每日上限、上一题没人理冷却一小时、连续两次没理退避、刚超时未结清先等
   - 话题绑定 `ThreadRouteDoc`：同一话题的后续消息直投，绕过 Router
-  - 通道抽象 + 终端通道（本地端到端验证过）+ 飞书通道（**未端到端验证**）
+  - 通道抽象 + 终端通道（本地端到端验证过）+ 飞书通道（凭证与长连接已用真实应用验证；真实收发**未验证**）
+  - 发件箱投递失败不丢也不挡：送不出去的消息留到下一次，一条坏了不影响后面的
 - 未做：飞书凭证下的真实收发；`InterestDoc`（从问答里收集薄弱点信号）；语音回复；hermes 接管例行判分；`scripts/record-check.mts` 的 observe→auto（daemon 自己的写路径已受门禁与三态保护，脚本那条还没动）。
 - 架构取舍：Router-Worker 用 learnloop 自己的模块加 pi-durable 的 task / sleep / signal 实现，**不是** pi 的 Extension / agent loop——study 与 judge 仍走自有 `chat()`（见「不做」）。
 

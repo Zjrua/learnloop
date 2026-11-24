@@ -1,6 +1,6 @@
 /** learnloop daemon [--channel cli|feishu] [--mode observe|auto]：常驻的 Router-Worker。
  *  cli 通道从 stdin 读消息、往 stdout 回，适合本地试用与排错；
- *  feishu 通道用长连接收事件（需要飞书应用凭证），主动触达发到与学生的单聊。 */
+ *  feishu 通道用长连接收事件（需要飞书应用的 App ID 与 Secret），主动触达发到与学生的单聊。 */
 
 import { createInterface } from "node:readline/promises";
 import { basename } from "node:path";
@@ -28,11 +28,12 @@ export async function daemonCommand(ctx: CliContext): Promise<void> {
   const llm = await loadLlm("daemon");
   const voice = loadVoiceConfig();
   const log = (line: string): void => console.error(`  ${line}`);
+  const features = voice === undefined ? " · 未配置语音与联网" : " · 语音与联网已开启";
 
   if (channelName === "feishu") {
     const config = loadFeishuConfig();
     if (config === undefined) {
-      fail("飞书通道需要 LEARNLOOP_FEISHU_APP_ID / _APP_SECRET / _CHAT_ID（见 docs/usage.md「飞书通道」）");
+      fail("飞书通道需要 LEARNLOOP_FEISHU_APP_ID / _APP_SECRET（见 docs/usage.md「飞书通道」）");
     }
     const feishu = createFeishuChannel(config, { onLog: log });
     const daemon = await startDaemon({
@@ -40,13 +41,17 @@ export async function daemonCommand(ctx: CliContext): Promise<void> {
       atomsDir: ctx.atomsDir,
       graph: ctx.graph,
       channel: feishu.channel,
-      defaultThreadKey: `feishu:chat:${config.defaultChatId}`,
+      // 没配 chat_id 就先不知道发到哪：学生在单聊里发来第一条消息后记住
+      defaultThreadKey: config.defaultChatId === undefined ? "" : `feishu:chat:${config.defaultChatId}`,
       llm,
       ...(voice === undefined ? {} : { voice }),
       onLog: log,
     });
     feishu.start();
-    console.log(`daemon 已启动（通道 feishu · 主动触达 ${(await daemon.workspace.rhythm()).mode}${voice === undefined ? " · 未配置语音与联网" : " · 语音与联网已开启"}）。Ctrl-C 退出。`);
+    console.log(`daemon 已启动（通道 feishu · 主动触达 ${(await daemon.workspace.rhythm()).mode}${features}）。Ctrl-C 退出。`);
+    if (config.defaultChatId === undefined) {
+      console.log("还没指定主动触达发到哪：在单聊里给机器人发一条消息，它会记住那个会话。");
+    }
     await new Promise<void>((resolve) => {
       process.once("SIGINT", resolve);
       process.once("SIGTERM", resolve);
@@ -67,14 +72,13 @@ export async function daemonCommand(ctx: CliContext): Promise<void> {
     atomsDir: ctx.atomsDir,
     graph: ctx.graph,
     channel,
+    defaultThreadKey: "cli:default",
     llm,
     ...(voice === undefined ? {} : { voice }),
     onLog: log,
   });
   const rhythm = await daemon.workspace.rhythm();
-  console.log(
-    `daemon 已启动（通道 cli · 主动触达 ${rhythm.mode}${voice === undefined ? " · 未配置语音与联网" : " · 语音与联网已开启"}）`,
-  );
+  console.log(`daemon 已启动（通道 cli · 主动触达 ${rhythm.mode}${features}）`);
   console.log("直接打字；:audio <文件> 发语音；/quit 退出。\n");
 
   const rl = createInterface({ input: process.stdin, output: process.stderr });
@@ -88,13 +92,19 @@ export async function daemonCommand(ctx: CliContext): Promise<void> {
         const file = text.slice(7).trim();
         try {
           const bytes = await readFile(file);
-          await daemon.inbound({ id: `cli:${Date.now()}:${(n += 1)}`, threadKey: "cli:default", text: "", audio: { bytes, filename: basename(file) } });
+          await daemon.inbound({
+            id: `cli:${Date.now()}:${(n += 1)}`,
+            threadKey: "cli:default",
+            text: "",
+            audio: { bytes, filename: basename(file) },
+            home: true,
+          });
         } catch (e) {
           console.error(`读不了 ${file}: ${(e as Error).message}`);
         }
         continue;
       }
-      await daemon.inbound({ id: `cli:${Date.now()}:${(n += 1)}`, threadKey: "cli:default", text });
+      await daemon.inbound({ id: `cli:${Date.now()}:${(n += 1)}`, threadKey: "cli:default", text, home: true });
     }
   } catch (e) {
     // 不往上抛：main 的兜底会立刻 process.exit，而 daemon 关闭时还有句柄在收尾

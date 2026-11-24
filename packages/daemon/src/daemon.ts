@@ -81,7 +81,7 @@ export type DaemonOptions = {
   readonly setTimer?: NonNullable<Parameters<typeof Harness.open>[1]["setTimer"]>;
   /** 一道题等回答的时限，默认 30 分钟 */
   readonly ttlMs?: number;
-  /** 主动触达发到哪个话题；默认 cli:default */
+  /** 主动触达发到哪个话题。不传表示还不知道：学生第一次从通道发来「主场」会话的消息后记住 */
   readonly defaultThreadKey?: string;
   readonly onLog?: (line: string) => void;
 };
@@ -187,7 +187,8 @@ function makeDeps(options: DaemonOptions): DaemonDeps {
 export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   const ctx = BACKGROUND_CONTEXT;
   const ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
-  const defaultThreadKey = options.defaultThreadKey ?? "cli:default";
+  /** 主动触达的去向：显式配置的会话；空串表示还不知道，等学生第一次发来消息时记住 */
+  const home0 = options.defaultThreadKey ?? "";
   const log = options.onLog ?? (() => {});
 
   if (options.storage === undefined) await mkdir(dirname(options.db), { recursive: true });
@@ -217,7 +218,13 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
         (await harness.snapshot(OutboxDoc, ctx)) ?? { items: [] };
       const delivered: string[] = [];
       for (const item of outbox.items) {
-        await options.channel.send(item.threadKey, { text: item.text });
+        try {
+          await options.channel.send(item.threadKey, { text: item.text });
+        } catch (e) {
+          // 送不出去的留在发件箱里下次再送，也不挡住后面的消息：通道的故障不该拖垮任务
+          log(`有一条消息送不出去，稍后重试（${(e as Error).message}）：${item.text.split("\n")[0] ?? ""}`);
+          continue;
+        }
         delivered.push(item.id);
         log(`→ [${item.threadKey}] ${item.text.split("\n")[0] ?? ""}`);
       }
@@ -358,6 +365,14 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     }
   }
 
+  /** 显式配置过的去向优先；否则学生第一次从「主场」会话发来消息时记住它。 */
+  async function rememberHome(threadKey: string): Promise<void> {
+    if (home0 !== "" || threadKey === "") return;
+    if ((await workspace.rhythm()).homeThreadKey !== undefined) return;
+    await workspace.setRhythm({ homeThreadKey: threadKey });
+    log(`记住主动触达的去处：${threadKey}`);
+  }
+
   /** 等当前在跑的任务跑完（睡下、等待、结束的都不算）。调度器永远活着，所以不能用 waitForIdle。 */
   async function idle(): Promise<void> {
     // 按真实时间设上限：任务的每次提交都要落盘，空转固定次数在真实时钟下不够用
@@ -380,6 +395,8 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     if (seen.includes(msg.id)) return;
     seen.push(msg.id);
     if (seen.length > SEEN_LIMIT) seen.splice(0, seen.length - SEEN_LIMIT);
+    // 学生第一次从「主场」会话发来消息：记住它，主动触达以后发到这里
+    if (msg.home === true) await rememberHome(msg.threadKey);
 
     let text = msg.text;
     if (msg.audio !== undefined) {
@@ -416,7 +433,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       (tx) =>
         tx.createTask(
           Scheduler,
-          { threadKey: defaultThreadKey, ttlMs },
+          { threadKey: home0, ttlMs },
           { ownership: { kind: "conversation" }, conversationId: rootId },
         ),
       ctx,
@@ -424,6 +441,8 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   }
   harness.resume();
   await flush(); // 上次没送出去的，这次补送
+  // 显式配置的会话总是优先于自动记住的
+  if (home0 !== "") await workspace.setRhythm({ homeThreadKey: home0 });
 
   // 推模式通道（飞书）：每收到一条消息就走同一条入站路径
   options.channel.onMessage?.(async (msg) => {

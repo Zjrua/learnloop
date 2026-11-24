@@ -36,6 +36,9 @@ export async function rhythmCommand(ctx: CliContext): Promise<void> {
 
   const r = (await readState(ctx)).rhythm;
   console.log(`主动触达: ${r.mode === "observe" ? "observe（只记录「本会推送什么」，不真推）" : "auto（会真推）"}`);
+  console.log(
+    `发到: ${r.homeThreadKey === undefined ? "还没确定——学生在通道里发来第一条消息后自动记住" : r.homeThreadKey}`,
+  );
   console.log(`免打扰 ${r.quietHours.start}–${r.quietHours.end} 点 · 每天上限 ${r.dailyCap} 次 · 连续没理会后退避 ${r.backoffHours} 小时\n`);
 
   if (r.observed.length > 0) {

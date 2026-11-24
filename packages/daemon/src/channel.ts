@@ -9,6 +9,8 @@ export type InboundMessage = {
   readonly threadKey: string;
   readonly text: string;
   readonly audio?: Audio;
+  /** 这是学生与助手的「主场」会话（终端的默认话题、飞书的单聊）：主动触达可以发到这里 */
+  readonly home?: boolean;
 };
 
 export type OutboundMessage = {

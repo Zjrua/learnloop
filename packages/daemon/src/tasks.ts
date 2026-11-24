@@ -215,6 +215,7 @@ export const MicroCheck = defineTask<MicroCheckInput, MicroState, MicroResult>({
   },
 });
 
+/** threadKey 为空串表示建调度器时还不知道发到哪，推送时看库里记住的（RhythmDoc.homeThreadKey）。 */
 export type SchedulerInput = { readonly threadKey: string; readonly ttlMs: number };
 type SchedulerState = { phase: "plan" } | { phase: "nudge"; atomId: string; reason: string };
 
@@ -296,12 +297,22 @@ export const Scheduler = defineTask<SchedulerInput, SchedulerState, null>({
       }
 
       // auto：真推。触达记录与任务在同一个 commit 里落库，调度器不会为同一道题连推两次。
+      // 发到哪里：库里记住的会话优先于建调度器时的配置；空串 = 还不知道
+      const threadKey = rhythm.homeThreadKey ?? task.input.threadKey;
+      if (threadKey === "") {
+        host.log("scheduler: 想推送，但还不知道发到哪个会话——等学生在通道里发来一条消息");
+        await runtime.commit(
+          () => ({ status: "sleeping", until: runtime.now() + RECHECK_MS, checkpoint: task.state.checkpoint }),
+          context,
+        );
+        return;
+      }
       host.log(`scheduler: 推送 ${atomId}（${reason}）`);
       await runtime.commit(
         async (tx) => {
           await tx.createTask(
             MicroCheck,
-            { threadKey: task.input.threadKey, atom, proactive: true, ttlMs: task.input.ttlMs },
+            { threadKey, atom, proactive: true, ttlMs: task.input.ttlMs },
             { ownership: { kind: "conversation" }, conversationId: host.rootId },
           );
           const r = await tx.doc(RhythmDoc);

@@ -59,26 +59,33 @@ learnloop rhythm --cap 3         # 每天最多主动找你几次
 |---|---|
 | `LEARNLOOP_BASE_URL` / `_API_KEY` / `_MODEL` | 模型（判分、问答、拆链接），原有配置 |
 | `DEEPSEEK_API_KEY`（可选 `DEEPSEEK_BASE_URL`） | 语音作答、带联网搜索的问答；不配就不开，回答里会提示 |
-| `LEARNLOOP_FEISHU_APP_ID` / `_APP_SECRET` / `_CHAT_ID` | 飞书通道（见下） |
+| `LEARNLOOP_FEISHU_APP_ID` / `_APP_SECRET`（`_CHAT_ID` 可选） | 飞书通道（见下） |
 
 Node 的 fetch 不走系统代理：丢 GitHub 这类链接抓取超时的话，设 `NODE_USE_ENV_PROXY=1` 再启动 daemon。
 
 ### 飞书通道
 
-手机上跟机器人对话就是碎片学习的主路径。⚠️ 这一部分**还没有用真实凭证验证过**（逻辑有单测覆盖），下面是按飞书开放平台通用流程写的配置步骤，权限名以开放平台文档为准：
+手机上跟机器人对话就是碎片学习的主路径。验证到哪一步（2026-11-24）：**凭证有效、长连接能建立**已用真实应用试过；
+**真实收发消息、下载语音**还没有——那需要先在开发者后台加权限和事件。配置步骤：
 
 1. 在飞书开放平台建一个「企业自建应用」，拿到 App ID 与 App Secret。
-2. 开通权限：接收消息（`im:message` 之类）、以应用身份发消息（`im:message:send_as_bot`）、获取消息中的资源（`im:resource`）。
+2. 应用能力里开启**机器人**。开通三项权限（应用身份 / tenant）：
+   `im:message.p2p_msg:readonly`（接收单聊消息事件）、`im:message:send_as_bot`（发消息、回复）、
+   `im:message:readonly`（下载消息里的语音）。
 3. 事件订阅选**长连接**方式（不需要公网回调地址），添加事件「接收消息 `im.message.receive_v1`」。
-4. 发布应用，和机器人开一个单聊；这个单聊的 `chat_id` 就是主动触达的去处。
-5. 在 `.env` 里配好 `LEARNLOOP_FEISHU_APP_ID` / `LEARNLOOP_FEISHU_APP_SECRET` / `LEARNLOOP_FEISHU_CHAT_ID`，然后：
+4. 发布应用（版本管理里创建版本并发布，可用范围包含你自己）。
+5. 在 `.env` 里配好 `LEARNLOOP_FEISHU_APP_ID` 与 `LEARNLOOP_FEISHU_APP_SECRET`，然后：
 
 ```bash
 learnloop daemon --channel feishu
 ```
 
-能用的方式与终端通道相同（出题、语音作答、丢链接、计划、状态）。群里只在**话题**里响应，群里的顶层消息不处理。
-飞书语音条的编码格式是否被语音识别接受也还没有实测；不行的话它会回复「没听清」，打字即可。
+启动后它会先验一次凭证、报一声是否连上。**主动触达发到哪**不用手配：你在单聊里给机器人发第一条消息（比如「状态」），
+daemon 就记住那个会话，`learnloop rhythm` 的「发到」一栏能看到。想指定别的会话，再配 `LEARNLOOP_FEISHU_CHAT_ID`。
+
+能用的方式与终端通道相同（出题、语音作答、丢链接、计划、状态）。群里的**话题**也响应，但机器人得先有接收群消息的权限
+（被 @ 才收到用 `im:message.group_at_msg:readonly`；收到全部群消息的 `im:message.group_msg` 是敏感权限）；群里的顶层消息不处理。
+飞书语音条的编码格式是否被语音识别接受还没有实测；不行的话它会回复「没听清」，打字即可。
 
 ## 预期行为
 

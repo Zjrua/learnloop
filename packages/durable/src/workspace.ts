@@ -91,6 +91,8 @@ export type RhythmValue = {
   observed: ObservedDecision[];
   /** 主动触达记录（有界，最新在末尾） */
   pushes: PushRecord[];
+  /** 主动触达发到哪个话题。没显式配置时，daemon 在学生第一次从通道发来消息后记住它 */
+  homeThreadKey?: string;
 };
 
 export const RHYTHM_LOG_LIMIT = 50;
@@ -269,14 +271,17 @@ export class Workspace {
     return (await this.session.snapshot(RhythmDoc, this.#ctx)) ?? defaultRhythm();
   }
 
-  /** 改节奏设置（模式、免打扰时段、每日上限、退避时长）。 */
-  async setRhythm(patch: Partial<Pick<RhythmValue, "mode" | "quietHours" | "dailyCap" | "backoffHours">>): Promise<void> {
+  /** 改节奏设置（模式、免打扰时段、每日上限、退避时长、主动触达的去向）。 */
+  async setRhythm(
+    patch: Partial<Pick<RhythmValue, "mode" | "quietHours" | "dailyCap" | "backoffHours" | "homeThreadKey">>,
+  ): Promise<void> {
     await this.session.commit(async (tx) => {
       const r = await tx.doc(RhythmDoc);
       if (patch.mode !== undefined) r.mode = patch.mode;
       if (patch.quietHours !== undefined) r.quietHours = { ...patch.quietHours };
       if (patch.dailyCap !== undefined) r.dailyCap = patch.dailyCap;
       if (patch.backoffHours !== undefined) r.backoffHours = patch.backoffHours;
+      if (patch.homeThreadKey !== undefined) r.homeThreadKey = patch.homeThreadKey;
     }, this.#ctx);
   }
 
