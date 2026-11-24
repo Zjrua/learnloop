@@ -51,7 +51,7 @@ daemon 摄取链接生成的只是**候选**，放在 `atoms/.candidates/`（加
 - tsconfig 的 lib 是 ES2022：`findLast` / `toSorted` 这类 ES2023 方法没有类型，用倒序循环。
 - 主动找人的规则都在 `packages/daemon/src/rhythm.ts` 的 `canPush`，默认 observe（不真推，但拿同一套规则在影子记录上推演，`learnloop rhythm` 能看到每一步）。新增任何会主动触达的路径都必须先过它。题超时与调度器醒来可能在同一瞬间，门禁里「刚超时、还没结清」那条就是防调度器抢在前面再推一道的。学生自己要的题不在触达记录里，所以调度器 `nudge` 与 `MicroCheck.ask` 各另查一遍话题绑定：有题在等就让位。题目没送到记成 `undelivered`，不算「没理会」、不累计退避。
 - Node 的 fetch 不走系统代理：daemon 里丢 GitHub 之类的链接可能抓取超时，需要 `NODE_USE_ENV_PROXY=1` 或直连网络。
-- 飞书通道（`packages/daemon/src/feishu.ts`）：SDK 只用于长连接；收发、取 token、下载语音、发卡片、更新卡片走开放平台的 HTTP 接口。逻辑有单测（假传输层），SDK 调用有类型检查。2026-11-24/25 用真实应用验证了**文字收发、收语音条并转写、答完题看判分**；卡片按钮的真实点按还等用户把「回调配置」切成长连接。机器人身份需要的三项权限：`im:message.p2p_msg:readonly`（收单聊消息事件）、`im:message:send_as_bot`（发消息、发卡片、回复）、`im:message:readonly`（下载消息里的资源——官方文档列的是 `im:message` / `im:message:readonly` / `im:message.history:readonly` 三选一，**不是** `im:resource`，那是上传用的）。订阅方式选长连接**并且**要加事件 `im.message.receive_v1`：只开了长连接、没加事件时，日志里一样只有 `ws client ready`，却一条消息也收不到。`LEARNLOOP_FEISHU_OPEN_ID` 可选，配了就只理这个人（open_id 会打印在 daemon 日志的入站行里）。
+- 飞书通道（`packages/daemon/src/feishu.ts`）：SDK 只用于长连接；收发、取 token、下载语音、发卡片、更新卡片走开放平台的 HTTP 接口。逻辑有单测（假传输层），SDK 调用有类型检查。2026-11-24/25 用真实应用验证了**文字收发、收语音条并转写、答完题看判分**；卡片按钮的真实点按也走通了（2026-11-25：点「再试一次」出题、点「看讲解」出讲解卡片、点「我试试」出刚讲的那块）。机器人身份需要的三项权限：`im:message.p2p_msg:readonly`（收单聊消息事件）、`im:message:send_as_bot`（发消息、发卡片、回复）、`im:message:readonly`（下载消息里的资源——官方文档列的是 `im:message` / `im:message:readonly` / `im:message.history:readonly` 三选一，**不是** `im:resource`，那是上传用的）。订阅方式选长连接**并且**要加事件 `im.message.receive_v1`：只开了长连接、没加事件时，日志里一样只有 `ws client ready`，却一条消息也收不到。`LEARNLOOP_FEISHU_OPEN_ID` 可选，配了就只理这个人（open_id 会打印在 daemon 日志的入站行里）。
   - 卡片：发件箱里带 `card` 的消息发成交互卡片（`cardJson`，JSON 1.0 结构），按钮的 `value` 里带 `act` / `thread` / `atom`。学生点按钮 → 飞书经同一条长连接推来 `card.action.trigger` → `parseCardAction` → 转成一条带 `button` 的入站消息，和发消息走同一条路（去重、串行、收尾）。点过的卡片用 `PATCH /im/v1/messages/:id` 把按钮收掉；进程重启后找不到那张卡片的内容，只是不收按钮。README 里「长连接不支持回调订阅」是旧话——SDK 自己的 Channel 模块就是在长连接的分发器上注册这个回调的。
   - 发语音（**还没接进 daemon**，另一个会话用临时脚本实测过）：DeepSeek 合成只出 `wav` / `pcm` → ffmpeg 转成 Opus（wav 直接传返回 234001）→ ffprobe 读出时长 → 上传时带 `file_type=opus` 与 `duration`（毫秒；放在发送消息的 content 里会被忽略，回执时长记 0）→ 发 `msg_type=audio`，content 里只放 `file_key`。需要 `im:resource` 或 `im:resource:upload` 权限，并且依赖本机的 ffmpeg。
 - 主动触达发到哪（`RhythmDoc.homeThreadKey`）：显式配置的会话优先；否则 daemon 把学生第一次发来消息的「主场」会话（终端默认话题、飞书单聊，`InboundMessage.home`）记住。不知道去向时调度器只等不推。
@@ -109,7 +109,7 @@ daemon 摄取链接生成的只是**候选**，放在 `atoms/.candidates/`（加
   - 「想学」不再被当成「想被考」：`study` 意图 → 陪学。导师先把这块讲清楚（`tutorOpeningTurn`，学生刚答过题就先回应他的作答），之后他在这个话题上接着问都在这块知识的上下文里答（`tutorFollowUpTurn`，直接讲解模式）；陪学后「来一题」出的就是刚讲的那块。上下文存在 `TutorDoc`，重启后还在
   - 判分反馈辩证（`JUDGE_FEEDBACK_RULES`）：先肯定、再指差、给方向性提示，不评价人；判定标准不放松，判分回归改前改后都是 20/20。标题不再写「❌ 未通过」（`verdictTitle`）
   - 卡片：判分结果和讲解是带按钮的卡片（「看讲解」「再来一题」），飞书发交互卡片、终端回文字；按钮点击经 `card.action.trigger` 回调转成入站消息，不花 token
-- 未做：飞书卡片按钮的真实点按（等用户把「回调配置」切成长连接）；陪学讲解与判分卡片的真实使用效果（刚落地）；`InterestDoc`（从问答里收集薄弱点信号）；语音回复；hermes 接管例行判分；`scripts/record-check.mts` 的 observe→auto（daemon 自己的写路径已受门禁与三态保护，脚本那条还没动）。
+- 未做：陪学讲解与判分卡片用一段时间之后的效果评估（刚落地，按钮链路已实测）；`InterestDoc`（从问答里收集薄弱点信号）；语音回复；hermes 接管例行判分；`scripts/record-check.mts` 的 observe→auto（daemon 自己的写路径已受门禁与三态保护，脚本那条还没动）。
 - 架构取舍：Router-Worker 用 learnloop 自己的模块加 pi-durable 的 task / sleep / signal 实现，**不是** pi 的 Extension / agent loop——study 与 judge 仍走自有 `chat()`（见「不做」）。
 
 **M9 / M10（Web 工作台 / Electron 桌面端）**：未开始。碎片学习目前靠终端通道验证、飞书通道承载；Web 与桌面端是否还需要，等飞书真实用起来再定。
