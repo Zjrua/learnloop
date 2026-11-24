@@ -3,28 +3,29 @@ import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSession } from "@earendil-works/pi-durable";
-import type { Storage } from "@earendil-works/pi-durable";
 import { MemoryStorage } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Workspace } from "../src/workspace.ts";
 
 const ctx = BACKGROUND_CONTEXT;
 
-/** 临时 SQLite 文件路径（run 之间递增避免复用）。 */
-let tmpCounter = 0;
-async function openSqlite(): Promise<Storage> {
-  const { openNodeSqliteStorage } = await import("@earendil-works/pi-durable/storage/sqlite/node");
-  tmpCounter += 1;
-  return openNodeSqliteStorage(join(tmpdir(), `learnloop-test-${Date.now()}-${tmpCounter}.sqlite`));
-}
-const opened: Storage[] = [];
-afterAll(async () => {
-  for (const s of opened) await s.close(ctx).catch(() => {});
+/** 本文件建过的临时库：afterAll 统一删掉（连同 -wal / -shm），不在系统临时目录里留垃圾。 */
+const made: string[] = [];
+const tmpDb = (name: string): string => {
+  const path = join(tmpdir(), `${name}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.sqlite`);
+  made.push(path);
+  return path;
+};
+afterAll(() => {
+  for (const path of made) {
+    for (const suffix of ["", "-wal", "-shm"]) rmSync(`${path}${suffix}`, { force: true });
+  }
 });
+
 
 describe("Workspace 持久化（SQLite）", () => {
   it("close 后重新打开，mastery 证据完整恢复", async () => {
-    const db = join(tmpdir(), `learnloop-persist-${Date.now()}.sqlite`);
+    const db = tmpDb("learnloop-persist");
     rmSync(db, { force: true });
     const { openNodeSqliteStorage } = await import("@earendil-works/pi-durable/storage/sqlite/node");
 
@@ -52,7 +53,7 @@ describe("Workspace 持久化（SQLite）", () => {
   });
 
   it("close 后重新打开，未判定项完整恢复（session 级文档也落 SQLite）", async () => {
-    const db = join(tmpdir(), `learnloop-unjudged-${Date.now()}.sqlite`);
+    const db = tmpDb("learnloop-unjudged");
     rmSync(db, { force: true });
     const { openNodeSqliteStorage } = await import("@earendil-works/pi-durable/storage/sqlite/node");
 

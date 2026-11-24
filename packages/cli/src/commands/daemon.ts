@@ -1,17 +1,18 @@
-/** learnloop daemon [--channel cli] [--mode observe|auto]：常驻的 Router-Worker。
- *  cli 通道从 stdin 读消息、往 stdout 回，适合本地试用与排错；主动触达也发到这个通道。 */
+/** learnloop daemon [--channel cli|feishu] [--mode observe|auto]：常驻的 Router-Worker。
+ *  cli 通道从 stdin 读消息、往 stdout 回，适合本地试用与排错；
+ *  feishu 通道用长连接收事件（需要飞书应用凭证），主动触达发到与学生的单聊。 */
 
 import { createInterface } from "node:readline/promises";
 import { basename } from "node:path";
 import { readFile } from "node:fs/promises";
-import { startDaemon, type Channel } from "@learnloop/daemon";
+import { createFeishuChannel, loadFeishuConfig, startDaemon, type Channel } from "@learnloop/daemon";
 import type { ProactiveMode } from "@learnloop/durable";
 import { loadVoiceConfig } from "@learnloop/agent";
 import { fail, loadLlm, openWritable, optionValue, type CliContext } from "../shared.ts";
 
 export async function daemonCommand(ctx: CliContext): Promise<void> {
   const channelName = optionValue(ctx.rest, "--channel") ?? "cli";
-  if (channelName !== "cli") fail(`不认识的通道 ${channelName}（目前只有 cli）`);
+  if (channelName !== "cli" && channelName !== "feishu") fail(`不认识的通道 ${channelName}（可用: cli、feishu）`);
 
   const mode = optionValue(ctx.rest, "--mode");
   if (mode !== undefined) {
@@ -26,6 +27,35 @@ export async function daemonCommand(ctx: CliContext): Promise<void> {
 
   const llm = await loadLlm("daemon");
   const voice = loadVoiceConfig();
+  const log = (line: string): void => console.error(`  ${line}`);
+
+  if (channelName === "feishu") {
+    const config = loadFeishuConfig();
+    if (config === undefined) {
+      fail("飞书通道需要 LEARNLOOP_FEISHU_APP_ID / _APP_SECRET / _CHAT_ID（见 docs/usage.md「飞书通道」）");
+    }
+    const feishu = createFeishuChannel(config, { onLog: log });
+    const daemon = await startDaemon({
+      db: ctx.db,
+      atomsDir: ctx.atomsDir,
+      graph: ctx.graph,
+      channel: feishu.channel,
+      defaultThreadKey: `feishu:chat:${config.defaultChatId}`,
+      llm,
+      ...(voice === undefined ? {} : { voice }),
+      onLog: log,
+    });
+    feishu.start();
+    console.log(`daemon 已启动（通道 feishu · 主动触达 ${(await daemon.workspace.rhythm()).mode}${voice === undefined ? " · 未配置语音与联网" : " · 语音与联网已开启"}）。Ctrl-C 退出。`);
+    await new Promise<void>((resolve) => {
+      process.once("SIGINT", resolve);
+      process.once("SIGTERM", resolve);
+    });
+    feishu.stop();
+    await daemon.close();
+    return;
+  }
+
   const channel: Channel = {
     name: "cli",
     send: async (_threadKey, msg) => {
@@ -39,7 +69,7 @@ export async function daemonCommand(ctx: CliContext): Promise<void> {
     channel,
     llm,
     ...(voice === undefined ? {} : { voice }),
-    onLog: (line) => console.error(`  ${line}`),
+    onLog: log,
   });
   const rhythm = await daemon.workspace.rhythm();
   console.log(
@@ -66,6 +96,10 @@ export async function daemonCommand(ctx: CliContext): Promise<void> {
       }
       await daemon.inbound({ id: `cli:${Date.now()}:${(n += 1)}`, threadKey: "cli:default", text });
     }
+  } catch (e) {
+    // 不往上抛：main 的兜底会立刻 process.exit，而 daemon 关闭时还有句柄在收尾
+    console.error(`错误: ${(e as Error).message}`);
+    process.exitCode = 1;
   } finally {
     rl.close();
     await daemon.close();

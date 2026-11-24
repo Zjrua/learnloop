@@ -53,6 +53,8 @@ export const DEFAULT_TTL_MS = 30 * 60_000;
 /** 「来一题」按多长的碎片时间挑题 */
 const MICRO_MINUTES = 5;
 const SEEN_LIMIT = 500;
+/** 等任务安静的真实时间上限 */
+const IDLE_TIMEOUT_MS = 30_000;
 
 export type DaemonDeps = {
   readonly judge: NonNullable<CheckContext["judge"]>;
@@ -358,16 +360,20 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
 
   /** 等当前在跑的任务跑完（睡下、等待、结束的都不算）。调度器永远活着，所以不能用 waitForIdle。 */
   async function idle(): Promise<void> {
-    for (let i = 0; i < 500; i++) {
+    // 按真实时间设上限：任务的每次提交都要落盘，空转固定次数在真实时钟下不够用
+    const deadline = Date.now() + IDLE_TIMEOUT_MS;
+    for (;;) {
       const page = await harness.commit((tx) => tx.scanTasks({}, 100, undefined), ctx);
-      const busy = page.items.some((t) => {
+      const busy = page.items.filter((t) => {
         const s = t.state.status;
         return s === "running" || s === "pending" || s === "completing";
       });
-      if (!busy) return;
-      await new Promise((r) => setImmediate(r));
+      if (busy.length === 0) return;
+      if (Date.now() > deadline) {
+        throw new Error(`daemon 的任务一直没有安静下来：${busy.map((t) => `${t.kind}:${t.state.status}`).join(", ")}`);
+      }
+      await new Promise((r) => setTimeout(r, 5));
     }
-    throw new Error("daemon 的任务一直没有安静下来");
   }
 
   async function inbound(msg: InboundMessage): Promise<void> {
@@ -418,6 +424,15 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   }
   harness.resume();
   await flush(); // 上次没送出去的，这次补送
+
+  // 推模式通道（飞书）：每收到一条消息就走同一条入站路径
+  options.channel.onMessage?.(async (msg) => {
+    try {
+      await inbound(msg);
+    } catch (e) {
+      log(`处理消息出错：${(e as Error).message}`);
+    }
+  });
 
   return {
     workspace,

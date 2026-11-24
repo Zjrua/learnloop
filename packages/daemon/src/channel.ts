@@ -15,7 +15,11 @@ export type OutboundMessage = {
   readonly text: string;
 };
 
+export type MessageHandler = (msg: InboundMessage) => Promise<void>;
+
 export type Channel = {
   readonly name: string;
   send(threadKey: string, msg: OutboundMessage): Promise<void>;
+  /** 推模式通道（飞书）用：登记之后，通道每收到一条消息就调用它。终端这种拉模式通道可以不实现。 */
+  readonly onMessage?: (handler: MessageHandler) => void;
 };

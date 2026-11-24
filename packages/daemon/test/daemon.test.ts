@@ -281,6 +281,19 @@ describe("daemon：重启之后", () => {
     expect((await second.workspace.rhythm()).pushes).toMatchObject([{ atomId: "ka/due-a", outcome: "answered" }]);
   });
 
+  it("daemon 跑过之后，普通的 Workspace 仍找得到同一个根会话", async () => {
+    const { open, db } = await fixture();
+    const first = await open();
+    await first.inbound(msg("m1", "来一题"));
+    await first.inbound(msg("m2", "对的"));
+    await first.close();
+    daemons.pop();
+    // 不经 Harness，像 CLI 的 study / check 那样直接开一个普通会话
+    const plain = await Workspace.open(createSession(await openNodeSqliteStorage(db)), BACKGROUND_CONTEXT);
+    expect((await plain.mastery())["ka/due-a"]?.evidence).toHaveLength(2);
+    await plain.close();
+  });
+
   it("没送出去的消息，重启后补送", async () => {
     const { dir, db, clock, channel, open } = await fixture();
     // 直接往发件箱里塞一条，模拟「写进去了、还没送就崩了」
