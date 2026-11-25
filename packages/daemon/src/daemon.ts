@@ -815,7 +815,7 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
   /** 路由并分派。返回「回答投给了哪道题」（没有则是 undefined）。 */
   async function process(threadKey: string, text: string, rerouted: boolean, viaVoice: boolean): Promise<TaskId | undefined> {
     const open = (await workspace.threadRoutes())[threadKey];
-    const decision = await route(deps.assessor, { text, hasAudio: false, asked: open !== undefined });
+    const decision = await route(deps.assessor, { text, asked: open !== undefined });
     // 评估器故障后降级成 chat：留痕一条（不进 UnjudgedDoc——那是判分故障、按原子归档的，语义不同），
     // 学生照常收到问答回复，不是静默
     const degraded = decision.action === "accept" ? decision.degraded : undefined;

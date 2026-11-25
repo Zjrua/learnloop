@@ -33,7 +33,6 @@ export type Decision =
 
 export type RouterInput = {
   readonly text: string;
-  readonly hasAudio: boolean;
   /** 这个话题上有没有一道题正在等回答 */
   readonly asked: boolean;
 };
@@ -118,11 +117,9 @@ export function offTopic(text: string): boolean {
 /** 确定性门禁。返回 undefined 表示规则判不了，要交给 Assessor。 */
 export function gate(input: RouterInput): Decision | undefined {
   const text = input.text.trim();
-  if (!input.hasAudio) {
-    const command = commandOf(text);
-    if (command !== undefined) {
-      return { action: "accept", worker: "learn", intent: command, reason: `显式命令（${command.kind}）` };
-    }
+  const command = commandOf(text);
+  if (command !== undefined) {
+    return { action: "accept", worker: "learn", intent: command, reason: `显式命令（${command.kind}）` };
   }
   // 这个话题正在等回答：后续消息按理就是回答，直投给那次检验。但有例外——
   if (input.asked) {
@@ -136,9 +133,6 @@ export function gate(input: RouterInput): Decision | undefined {
       return { action: "accept", worker: "chat", intent: { kind: "chat" }, reason: "话题在等回答，但这句像反问或闲聊：不当作回答，题继续等" };
     }
     return { action: "attach", reason: "这个话题正在等回答" };
-  }
-  if (input.hasAudio) {
-    return { action: "accept", worker: "learn", intent: { kind: "micro" }, reason: "发来一段语音：先出一道题" };
   }
   if (text === "") return { action: "ignore", reason: "空消息" };
   const url = URL_RE.exec(text)?.[0];

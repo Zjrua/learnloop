@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { cleanTopic, gate, offTopic, route, type Assessment, type RouterInput } from "../src/router.ts";
 
-const text = (t: string): RouterInput => ({ text: t, hasAudio: false, asked: false });
+const text = (t: string): RouterInput => ({ text: t, asked: false });
 const study = (topic?: string) => (topic === undefined ? { kind: "study" } : { kind: "study", topic });
 
 const assessorOf = (a: Assessment) => async (): Promise<Assessment> => a;
@@ -44,14 +44,14 @@ describe("gate（零 token 的确定性门禁）", () => {
   });
 
   it("话题正在等回答：后续消息就是回答，直投", () => {
-    expect(gate({ text: "dp[i] 是方法数", hasAudio: false, asked: true })).toMatchObject({ action: "attach" });
+    expect(gate({ text: "dp[i] 是方法数", asked: true })).toMatchObject({ action: "attach" });
     // 但显式命令优先于「当作回答」：想停就停，想听讲解就讲
-    expect(gate({ text: "停", hasAudio: false, asked: true })).toMatchObject({ intent: { kind: "stop" } });
-    expect(gate({ text: "讲解", hasAudio: false, asked: true })).toMatchObject({ intent: { kind: "study" } });
+    expect(gate({ text: "停", asked: true })).toMatchObject({ intent: { kind: "stop" } });
+    expect(gate({ text: "讲解", asked: true })).toMatchObject({ intent: { kind: "study" } });
   });
 
   it("话题在等回答：反问、闲聊、链接不当作回答送去判分", () => {
-    const asked = (t: string) => gate({ text: t, hasAudio: false, asked: true });
+    const asked = (t: string) => gate({ text: t, asked: true });
     // 反问（问的是助手，不是在作答）→ 问答，不落证据
     for (const t of ["你能给我个提示吗", "为什么这题要这样做呢？", "能不能给我点提示呢？"]) {
       expect(asked(t), t).toMatchObject({ action: "accept", worker: "chat", intent: { kind: "chat" } });
@@ -69,7 +69,7 @@ describe("gate（零 token 的确定性门禁）", () => {
   });
 
   it("话题在等回答：像回答的仍然直投——宁可多判一次，不可漏答", () => {
-    const asked = (t: string) => gate({ text: t, hasAudio: false, asked: true });
+    const asked = (t: string) => gate({ text: t, asked: true });
     for (const t of [
       "我觉得是 B，因为哈希函数把键打散了",
       "dp[i] 是方法数",
@@ -94,8 +94,7 @@ describe("gate（零 token 的确定性门禁）", () => {
     expect(d).toMatchObject({ action: "accept", worker: "ingest", intent: { kind: "ingest", url: "https://example.com/post/1" } });
   });
 
-  it("一段语音、还没有题 → 先出一道题；空消息不理", () => {
-    expect(gate({ text: "", hasAudio: true, asked: false })).toMatchObject({ worker: "learn", intent: { kind: "micro" } });
+  it("空消息不理", () => {
     expect(gate(text("   "))).toMatchObject({ action: "ignore" });
   });
 });
