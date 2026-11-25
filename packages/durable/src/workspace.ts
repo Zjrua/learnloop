@@ -249,11 +249,50 @@ export const InboundSeenDoc = defineDoc<InboundSeenValue>({
   initial: (): InboundSeenValue => ({ items: [] }),
 });
 
+/** 发件箱里放弃投递的消息（DeadLetterDoc，全库一份，有界）：耗尽重试上限、题目过期、
+ *  免打扰时段撤回时留痕——原来只打一行 stderr 就删掉，status 里看不到丢了什么。 */
+export type DeadLetter = {
+  /** 原 outbox 条目的 id（也是发送幂等键） */
+  id: string;
+  threadKey: string;
+  /** 原文全文 */
+  text: string;
+  kind?: "ask";
+  taskId?: number;
+  /** 为什么不送了 */
+  reason: string;
+  /** 留痕时刻（ISO 时间戳） */
+  at: string;
+  /** 连续送失败几次后放弃（送失败到上限的才有） */
+  attempts?: number;
+};
+
+export type DeadLetterValue = { items: DeadLetter[] };
+
+export const DEAD_LETTER_LIMIT = 50;
+
+export const DeadLetterDoc = defineDoc<DeadLetterValue>({
+  kind: "learnloop.dead-letters",
+  version: 1,
+  scope: "session",
+  checkpointWhen: () => false,
+  initial: (): DeadLetterValue => ({ items: [] }),
+});
+
 /** learnloop 自己的 session 文档，一共这几种。daemon 启动时一次建齐（`Workspace.ensureDocs`）：
  *  库不是 daemon 独占的，终端里的命令也会用；谁第一个用到一种文档，谁就替它新建一条持久化记录。
  *  daemon 长开着的时候由终端那边来建，daemon 手里的 id 计数器就会落后（见本包的 shared-storage.ts）。
  *  新增一种文档必须登记在这里——有测试对着源码数 defineDoc 的个数。 */
-export const ALL_DOCS = [MasteryDoc, UnjudgedDoc, RhythmDoc, ThreadRouteDoc, OutboxDoc, TutorDoc, InboundSeenDoc] as const;
+export const ALL_DOCS = [
+  MasteryDoc,
+  UnjudgedDoc,
+  RhythmDoc,
+  ThreadRouteDoc,
+  OutboxDoc,
+  TutorDoc,
+  InboundSeenDoc,
+  DeadLetterDoc,
+] as const;
 
 /** 出题时记下：这个话题在问哪道题。与题目写进发件箱在同一个 commit 里。 */
 export async function commitAsked(tx: Tx, threadKey: string, atomId: string, at: string): Promise<void> {
@@ -481,6 +520,7 @@ export class Workspace {
         await tx.doc(OutboxDoc);
         await tx.doc(TutorDoc);
         await tx.doc(InboundSeenDoc);
+        await tx.doc(DeadLetterDoc);
       },
       this.#ctx,
     );
@@ -489,6 +529,11 @@ export class Workspace {
   /** 每个话题上最近一道题的情况（陪学的上下文）。 */
   async tutorMemory(): Promise<TutorValue> {
     return (await this.session.snapshot(TutorDoc, this.#ctx)) ?? {};
+  }
+
+  /** 发件箱里被放弃的消息留痕（丢信）。 */
+  async deadLetters(): Promise<DeadLetterValue> {
+    return (await this.session.snapshot(DeadLetterDoc, this.#ctx)) ?? { items: [] };
   }
 
   async close(): Promise<void> {

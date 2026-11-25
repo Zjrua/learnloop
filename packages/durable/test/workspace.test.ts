@@ -2,7 +2,18 @@ import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { MemoryStorage, createSession } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { ALL_DOCS, InboundSeenDoc, MasteryDoc, OutboxDoc, RhythmDoc, ThreadRouteDoc, TutorDoc, UnjudgedDoc, Workspace } from "../src/workspace.ts";
+import {
+  ALL_DOCS,
+  DeadLetterDoc,
+  InboundSeenDoc,
+  MasteryDoc,
+  OutboxDoc,
+  RhythmDoc,
+  ThreadRouteDoc,
+  TutorDoc,
+  UnjudgedDoc,
+  Workspace,
+} from "../src/workspace.ts";
 
 const ctx = BACKGROUND_CONTEXT;
 
@@ -171,6 +182,7 @@ describe("ALL_DOCS 与 ensureDocs", () => {
       (await w.session.snapshot(OutboxDoc, ctx)) !== undefined,
       (await w.session.snapshot(TutorDoc, ctx)) !== undefined,
       (await w.session.snapshot(InboundSeenDoc, ctx)) !== undefined,
+      (await w.session.snapshot(DeadLetterDoc, ctx)) !== undefined,
     ];
     expect(await defined()).toEqual(ALL_DOCS.map(() => true));
     expect((await w.mastery())["ka/a"]?.evidence).toHaveLength(1);

@@ -21,6 +21,9 @@ export type OutboundMessage = {
   readonly text: string;
   /** 卡片（可选）：支持的通道渲染成带按钮的卡片 */
   readonly card?: OutboundCard;
+  /** 幂等键（可选）：outbox 条目的 id。通道拿它做服务端去重（飞书两个发送接口的 uuid）——
+   *  投递超时后按失败重试，而通道后来其实送成了：同一个键保证不重复落地。 */
+  readonly id?: string;
 };
 
 export type MessageHandler = (msg: InboundMessage) => Promise<void>;

@@ -259,6 +259,26 @@ describe("createFeishuChannel（假的传输层）", () => {
     expect(calls[1]?.auth).toBe("Bearer t-ok");
   });
 
+  it("带幂等键的消息发送时带 uuid（重试重发同一个键不重复落地）；不传就不带这个字段", async () => {
+    const ch = open();
+    await ch.channel.send("feishu:topic:root_9", { text: "✅ 通过", id: "say:1" });
+    await ch.channel.send("feishu:chat:oc_chat", { text: "📖 来一题", id: "ask:7" });
+    await ch.channel.send("feishu:chat:oc_chat", { text: "没键的" });
+    expect(calls[1]?.body).toEqual({
+      msg_type: "text",
+      content: JSON.stringify({ text: "✅ 通过" }),
+      reply_in_thread: true,
+      uuid: "say:1",
+    });
+    expect(calls[2]?.body).toEqual({
+      receive_id: "oc_chat",
+      msg_type: "text",
+      content: JSON.stringify({ text: "📖 来一题" }),
+      uuid: "ask:7",
+    });
+    expect(calls[3]?.body).toEqual({ receive_id: "oc_chat", msg_type: "text", content: JSON.stringify({ text: "没键的" }) });
+  });
+
   it("启动时凭证不对，日志里直接说出来，且不回显接口返回的内容", async () => {
     const logs: string[] = [];
     feishu = createFeishuChannel(CONFIG, {

@@ -423,6 +423,7 @@ export function createFeishuChannel(
       const content = JSON.stringify(card === undefined ? { text: msg.text } : cardJson(card, threadKey));
       const msg_type = card === undefined ? "text" : "interactive";
       const topic = /^feishu:topic:(.+)$/.exec(threadKey);
+      // uuid = 发送幂等键：投递超时后 daemon 会按失败重试，同一个 uuid 重发不会重复落地
       const sent =
         topic !== null
           ? // 回到同一个话题里：问题与回答挨在一起
@@ -430,11 +431,13 @@ export function createFeishuChannel(
               msg_type,
               content,
               reply_in_thread: true,
+              ...(msg.id === undefined ? {} : { uuid: msg.id }),
             })
           : await call("POST", "/open-apis/im/v1/messages?receive_id_type=chat_id", {
               receive_id: chatIdOf(threadKey),
               msg_type,
               content,
+              ...(msg.id === undefined ? {} : { uuid: msg.id }),
             });
       const messageId = sent.data?.message_id;
       if (card !== undefined && typeof messageId === "string") sentCards.set(messageId, card);

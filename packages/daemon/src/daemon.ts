@@ -16,13 +16,17 @@ import type { Storage, TaskId } from "@earendil-works/pi-durable";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { deriveStates, type Atom, type Graph } from "@learnloop/core";
 import {
+  DEAD_LETTER_LIMIT,
   INBOUND_SEEN_LIMIT,
+  DeadLetterDoc,
   InboundSeenDoc,
   OutboxDoc,
   RhythmDoc,
   ThreadRouteDoc,
   Workspace,
   cardAsText,
+  type DeadLetter,
+  type DeadLetterValue,
   type MasteryValue,
   type OutboundCard,
   type OutboxItem,
@@ -182,7 +186,7 @@ function composePlan(graph: Graph, mastery: MasteryValue): string {
   return lines.join("\n");
 }
 
-function composeStatus(graph: Graph, mastery: MasteryValue, unjudged: UnjudgedValue): string {
+function composeStatus(graph: Graph, mastery: MasteryValue, unjudged: UnjudgedValue, dead: DeadLetterValue): string {
   const states = deriveStates(graph, directOf(mastery));
   const counts = { done: 0, learning: 0, ready: 0, locked: 0 };
   for (const s of states.values()) counts[s] += 1;
@@ -192,9 +196,11 @@ function composeStatus(graph: Graph, mastery: MasteryValue, unjudged: UnjudgedVa
     return s !== undefined && s.dueInDays <= 0;
   }).length;
   const unjudgedCount = Object.values(unjudged).reduce((n, entries) => n + entries.length, 0);
+  // 丢信为 0 时不占版面（健康态不吵人，与「未判定」同一行的排法）
+  const deadNote = dead.items.length > 0 ? ` · 丢信 ${dead.items.length} 条` : "";
   return [
     `📊 ${graph.atoms.size} 原子 — ✅${counts.done} 🔥${counts.learning} ▶️${counts.ready} 🔒${counts.locked}`,
-    `今日计划: ${plan.suggested.length > 0 ? plan.suggested.map((p) => p.line).join(", ") : "无"} · 到期复习 ${due} 个 · 未判定 ${unjudgedCount} 项`,
+    `今日计划: ${plan.suggested.length > 0 ? plan.suggested.map((p) => p.line).join(", ") : "无"} · 到期复习 ${due} 个 · 未判定 ${unjudgedCount} 项${deadNote}`,
   ].join("\n");
 }
 
@@ -355,9 +361,21 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
           const remove: string[] = [];
           const kept: OutboxItem[] = [];
           const notDelivered: number[] = [];
-          const giveUp = (item: OutboxItem, why: string): void => {
+          /** 放弃的消息留痕（丢信）：不止打一行日志，status 里也要看得到丢了什么 */
+          const dead: DeadLetter[] = [];
+          const giveUp = (item: OutboxItem, why: string, attempts?: number): void => {
             remove.push(item.id);
             if (item.taskId !== undefined) notDelivered.push(item.taskId);
+            dead.push({
+              id: item.id,
+              threadKey: item.threadKey,
+              text: item.text,
+              ...(item.kind === undefined ? {} : { kind: item.kind }),
+              ...(item.taskId === undefined ? {} : { taskId: item.taskId }),
+              reason: why,
+              at: new Date(nowMs()).toISOString(),
+              ...(attempts === undefined ? {} : { attempts }),
+            });
             log(`${why}，不再送这条消息：${item.text.split("\n")[0] ?? ""}`);
           };
           // 消息可能在发件箱里等过一会儿：主动推送的题目此刻若落在免打扰时段，不再往外送
@@ -371,12 +389,17 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
               continue;
             }
             try {
-              await options.channel.send(item.threadKey, { text: item.text, ...(item.card === undefined ? {} : { card: item.card }) });
+              await options.channel.send(item.threadKey, {
+                text: item.text,
+                // 幂等键 = outbox 条目的 id：重试重发同一个键，通道（飞书 uuid）保证不重复落地
+                id: item.id,
+                ...(item.card === undefined ? {} : { card: item.card }),
+              });
             } catch (e) {
               const attempts = (item.attempts ?? 0) + 1;
               const head = item.text.split("\n")[0] ?? "";
               if (attempts >= MAX_SEND_ATTEMPTS) {
-                giveUp(item, `连续 ${attempts} 次送不出去（${(e as Error).message}）`);
+                giveUp(item, `连续 ${attempts} 次送不出去（${(e as Error).message}）`, attempts);
               } else {
                 log(`有一条消息送不出去，稍后再试（已 ${attempts} 次；${(e as Error).message}）：${head}`);
                 kept.push({ ...item, attempts, retryAt: now + retryDelay(attempts) });
@@ -393,6 +416,10 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
                 doc.items = doc.items
                   .map((item) => kept.find((k) => k.id === item.id) ?? item)
                   .filter((item) => !remove.includes(item.id));
+                if (dead.length > 0) {
+                  const d = await tx.doc(DeadLetterDoc);
+                  d.items = [...d.items, ...dead].slice(-DEAD_LETTER_LIMIT);
+                }
                 if (notDelivered.length > 0) {
                   // 题目没送到学生手里：回写触达记录，别让它算成「没理会」
                   const r = await tx.doc(RhythmDoc);
@@ -710,7 +737,10 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
         await say(threadKey, composePlan(options.graph, await workspace.mastery()));
         break;
       case "status":
-        await say(threadKey, composeStatus(options.graph, await workspace.mastery(), await workspace.unjudged()));
+        await say(
+          threadKey,
+          composeStatus(options.graph, await workspace.mastery(), await workspace.unjudged(), await workspace.deadLetters()),
+        );
         break;
       case "stop":
         await stopAsk(threadKey);

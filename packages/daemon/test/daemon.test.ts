@@ -7,6 +7,7 @@ import { createSession } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { buildGraph, parseAtom } from "@learnloop/core";
 import {
+  DeadLetterDoc,
   InboundSeenDoc,
   OutboxDoc,
   RhythmDoc,
@@ -75,12 +76,12 @@ const LLM: LlmConfig = { baseUrl: "http://unused", apiKey: "unused", model: "unu
 
 class FakeChannel implements Channel {
   readonly name = "fake";
-  readonly sent: { threadKey: string; text: string; card?: OutboundCard }[] = [];
+  readonly sent: { threadKey: string; text: string; id?: string; card?: OutboundCard }[] = [];
   /** 设了它：每次发送都先等它返回的 promise（模拟通道很慢） */
   wait: (() => Promise<void>) | undefined;
-  async send(threadKey: string, msg: { text: string; card?: OutboundCard }): Promise<void> {
+  async send(threadKey: string, msg: { text: string; id?: string; card?: OutboundCard }): Promise<void> {
     await this.wait?.();
-    this.sent.push({ threadKey, text: msg.text, ...(msg.card === undefined ? {} : { card: msg.card }) });
+    this.sent.push({ threadKey, text: msg.text, ...(msg.id === undefined ? {} : { id: msg.id }), ...(msg.card === undefined ? {} : { card: msg.card }) });
   }
   texts(): string[] {
     return this.sent.map((s) => s.text);
@@ -767,11 +768,25 @@ describe("daemon：发件箱投递", () => {
     expect(await daemon.workspace.threadRoutes()).toEqual({});
     expect((await daemon.workspace.rhythm()).pushes).toMatchObject([{ atomId: "ka/due-a", outcome: "undelivered" }]);
     expect(logs.some((l) => l.includes(`连续 ${MAX_SEND_ATTEMPTS} 次送不出去`))).toBe(true);
+    // 放弃的消息留了痕：丢信文档里对得上是哪道题、为什么、试了几次
+    const pushes = (await daemon.workspace.rhythm()).pushes;
+    const dead = (await daemon.workspace.deadLetters()).items;
+    expect(dead).toHaveLength(1);
+    expect(dead[0]).toMatchObject({
+      kind: "ask",
+      threadKey: THREAD,
+      taskId: pushes[0]?.taskId,
+      attempts: MAX_SEND_ATTEMPTS,
+    });
+    expect(dead[0]?.reason).toContain(`连续 ${MAX_SEND_ATTEMPTS} 次送不出去`);
 
     // 通道恢复后，学生自己要题不受影响
     fix();
     await daemon.inbound(msg("m1", "来一题"));
     expect(channel.texts()).toEqual([expect.stringContaining("到期 A")]);
+    // status 里也看得到丢了信
+    await daemon.inbound(msg("m9", "状态"));
+    expect(channel.texts().at(-1)).toContain("丢信 1 条");
   });
 
   it("题目没送到就到了时限：同样记成「没送到」，题目撤回、话题解绑", async () => {
@@ -788,6 +803,49 @@ describe("daemon：发件箱投递", () => {
     await daemon.idle();
     expect((await daemon.workspace.rhythm()).pushes).toMatchObject([{ atomId: "ka/due-a", outcome: "undelivered" }]);
     expect(await daemon.workspace.threadRoutes()).toEqual({});
+    expect(await outboxOf(daemon)).toEqual([]);
+  });
+
+  it("发件箱里过期的题被撤回时也留痕（免打扰时段撤回同一条路径、原因各自不同）", async () => {
+    const { open, clock } = await fixture();
+    const daemon = await open();
+    // 模拟「写进发件箱、一直没送出去、题目到时限了」：投递那一轮看到它已过期就撤回
+    await putOutbox(daemon, {
+      id: "ask:424242",
+      threadKey: THREAD,
+      text: "📖 到期 A\n\n讲清 A",
+      createdAt: new Date(clock.now() - 2 * MIN).toISOString(),
+      kind: "ask",
+      taskId: 424242,
+      expiresAt: clock.now() - 1,
+    });
+    await daemon.flush();
+    expect(await outboxOf(daemon)).toEqual([]);
+    const dead = (await daemon.workspace.deadLetters()).items;
+    expect(dead).toHaveLength(1);
+    expect(dead[0]).toMatchObject({ kind: "ask", threadKey: THREAD, id: "ask:424242", taskId: 424242 });
+    expect(dead[0]?.reason).toContain("题目已经过期");
+  });
+
+  it("同一条消息每次重试带着同一个幂等键：投递超时后通道真的送成了也不会重复落地（由通道按 uuid 去重）", async () => {
+    const { open, channel, retry } = await fixture();
+    const daemon = await open();
+    const attempts: (string | undefined)[] = [];
+    const realSend = channel.send.bind(channel);
+    let broken = true;
+    channel.send = async (threadKey, m) => {
+      attempts.push(m.id);
+      if (broken) throw new Error("飞书接口 502");
+      await realSend(threadKey, m);
+    };
+
+    await daemon.inbound(msg("m1", "计划"));
+    broken = false;
+    expect(await retry.fire()).toBe(5_000);
+    // 每次尝试（失败的那次与补送成功的那次）都是同一个 outbox id
+    expect(attempts.length).toBe(2);
+    expect(attempts.every((x) => x === attempts[0])).toBe(true);
+    expect(attempts[0]).toContain("say:");
     expect(await outboxOf(daemon)).toEqual([]);
   });
 
@@ -862,6 +920,7 @@ describe("daemon 与终端里的命令共用一个库", () => {
     expect((await plain.session.snapshot(UnjudgedDoc, BACKGROUND_CONTEXT))).toBeDefined();
     expect((await plain.session.snapshot(TutorDoc, BACKGROUND_CONTEXT))).toBeDefined();
     expect((await plain.session.snapshot(InboundSeenDoc, BACKGROUND_CONTEXT))).toBeDefined();
+    expect((await plain.session.snapshot(DeadLetterDoc, BACKGROUND_CONTEXT))).toBeDefined();
     await plain.close();
   });
 

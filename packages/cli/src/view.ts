@@ -1,7 +1,7 @@
 /** status / plan / history 的纯计算与文本组装：不碰 IO，便于单测。 */
 
 import type { Atom, Graph, MasteryState } from "@learnloop/core";
-import type { AtomMastery, UnjudgedEntry, UnjudgedValue } from "@learnloop/durable";
+import type { AtomMastery, DeadLetterValue, UnjudgedEntry, UnjudgedValue } from "@learnloop/durable";
 import { LINE_PRIORITY, type PlanInput, lineOf, planDay, scheduleOf } from "@learnloop/agent";
 import { id } from "./shared.ts";
 
@@ -29,6 +29,17 @@ export function unjudgedItems(unjudged: UnjudgedValue): UnjudgedItem[] {
 
 export const unjudgedLine = ({ atomId, entry }: UnjudgedItem): string =>
   `${id({ id: atomId })}  ${entry.check}  ${entry.at}  ${entry.reason}`;
+
+/** 丢信一行（发件箱里被放弃的消息留痕）。没有丢信时返回 undefined，不占版面。 */
+export function deadLetterLine(dead: DeadLetterValue): string | undefined {
+  const items = dead.items;
+  if (items.length === 0) return undefined;
+  const latest = items[items.length - 1]!;
+  const head = latest.text.split("\n")[0] ?? "";
+  return items.length === 1
+    ? `1 条：${head}——${latest.reason}`
+    : `${items.length} 条（最近：${head}——${latest.reason}）`;
+}
 
 /** 「需要我做什么」的三项。 */
 export type NeedsMe = {

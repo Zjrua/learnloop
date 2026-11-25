@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { buildGraph, deriveStates, parseAtom, type Atom } from "@learnloop/core";
 import type { AtomMastery, MasteryValue, UnjudgedValue } from "@learnloop/durable";
-import { healthOf, historyLines, needsMe, unjudgedItems, unjudgedLine } from "../src/view.ts";
+import { healthOf, historyLines, needsMe, unjudgedItems, unjudgedLine, deadLetterLine } from "../src/view.ts";
 
 const TODAY = "2026-11-23";
 const now = new Date(TODAY);
@@ -84,6 +84,22 @@ describe("unjudgedItems", () => {
       "ka/b": [{ at: "2026-11-22", check: "quiz", reason: "model_error", detail: "y" }],
     });
     expect(items.map((i) => i.atomId)).toEqual(["ka/b", "ka/a"]);
+  });
+});
+
+describe("deadLetterLine（丢信留痕）", () => {
+  const item = (id: string, text: string, reason: string) => ({ id, threadKey: "t", text, reason, at: "2026-11-25T00:00:00.000Z" });
+
+  it("没有丢信不占版面；一条与多条各怎么说", () => {
+    expect(deadLetterLine({ items: [] })).toBeUndefined();
+    expect(deadLetterLine({ items: [item("say:1", "今日计划……", "此刻是免打扰时段")] })).toBe(
+      "1 条：今日计划……——此刻是免打扰时段",
+    );
+    expect(
+      deadLetterLine({
+        items: [item("say:1", "旧的", "题目已经过期"), item("ask:9", "📖 到期 A\n\n讲清 A", "连续 8 次送不出去")],
+      }),
+    ).toBe("2 条（最近：📖 到期 A——连续 8 次送不出去）");
   });
 });
 

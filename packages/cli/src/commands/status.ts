@@ -2,7 +2,7 @@
 
 import { unlocks } from "@learnloop/core";
 import { id, readState, type CliContext, type ReadState } from "../shared.ts";
-import { STATE_ICON, healthOf, needsMe, unjudgedLine } from "../view.ts";
+import { STATE_ICON, deadLetterLine, healthOf, needsMe, unjudgedLine } from "../view.ts";
 
 /** 全部原子清单（依赖图推导），依赖与「学完解锁」关系一并标出。 */
 function printAllAtoms(state: ReadState): void {
@@ -43,6 +43,9 @@ export async function statusCommand(ctx: CliContext): Promise<void> {
     console.log(row("未判定  ", `${me.unjudged.length} 项（learnloop check <slug> 重检）：`));
     for (const item of me.unjudged) console.log(`      ${unjudgedLine(item)}`);
   }
+  // 丢信（发件箱里放弃投递的消息留痕）：daemon 送不出去 / 撤回的题在这里看得到
+  const dead = deadLetterLine(state.deadLetters);
+  if (dead !== undefined) console.log(row("丢信    ", dead));
 
   console.log("健康概览");
   const c = health.counts;

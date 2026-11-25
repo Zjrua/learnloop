@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { type Atom, deriveStates, type Graph, type MasteryState } from "@learnloop/core";
 import {
   EMPTY_READER,
+  type DeadLetterValue,
   type MasteryValue,
   type RhythmValue,
   type UnjudgedValue,
@@ -32,6 +33,8 @@ export type ReadState = {
   readonly states: ReadonlyMap<string, MasteryState>;
   readonly unjudged: UnjudgedValue;
   readonly rhythm: RhythmValue;
+  /** 发件箱里被放弃的消息留痕（丢信） */
+  readonly deadLetters: DeadLetterValue;
 };
 
 export function fail(msg: string): never {
@@ -88,6 +91,7 @@ export async function readState(ctx: CliContext): Promise<ReadState> {
       states: deriveStates(ctx.graph, direct),
       unjudged: await reader.unjudged(),
       rhythm: await reader.rhythm(),
+      deadLetters: await reader.deadLetters(),
     };
   } finally {
     await reader.close();

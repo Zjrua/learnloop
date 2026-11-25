@@ -15,13 +15,21 @@ import { backup, DatabaseSync } from "node:sqlite";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createSession } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { Workspace, defaultRhythm, type MasteryValue, type RhythmValue, type UnjudgedValue } from "./workspace.ts";
+import {
+  Workspace,
+  defaultRhythm,
+  type DeadLetterValue,
+  type MasteryValue,
+  type RhythmValue,
+  type UnjudgedValue,
+} from "./workspace.ts";
 
 /** 只读视图：只暴露读方法，读路径上在类型层面就调不到任何写操作。 */
 export type MasteryReader = {
   mastery(): Promise<MasteryValue>;
   unjudged(): Promise<UnjudgedValue>;
   rhythm(): Promise<RhythmValue>;
+  deadLetters(): Promise<DeadLetterValue>;
   close(): Promise<void>;
 };
 
@@ -30,6 +38,7 @@ export const EMPTY_READER: MasteryReader = {
   mastery: async () => ({}),
   unjudged: async () => ({}),
   rhythm: async () => defaultRhythm(),
+  deadLetters: async () => ({ items: [] }),
   close: async () => {},
 };
 
@@ -70,6 +79,7 @@ export async function openSnapshot(db: string, options?: { readonly dir?: string
     mastery: () => workspace.mastery(),
     unjudged: () => workspace.unjudged(),
     rhythm: () => workspace.rhythm(),
+    deadLetters: () => workspace.deadLetters(),
     close: async () => {
       await workspace.close();
       // pi-durable 关闭后可能留下 -wal / -shm；删不掉也只是临时目录里的残留，不值得报错
