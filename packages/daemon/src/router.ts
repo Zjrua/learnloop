@@ -86,6 +86,23 @@ function commandOf(text: string): Intent | undefined {
   return undefined;
 }
 
+/** 话题在等回答时，这句是不是明显不是回答（反问、寒暄、短应答）。
+ *  规则保守：拿不准的仍当作回答送去判分——宁可多判一次，不可漏答（漏答会让题白白过期）。
+ *  判定的代价是可逆的（一次判分不通过不会怎样），漏答的代价不可逆（题目过期作废）。 */
+export function offTopic(text: string): boolean {
+  const t = text.trim();
+  if (t === "") return true;
+  // 短应答 / 客套：谢谢、好的、嗯、收到……
+  if (/^(?:谢谢|多谢|辛苦了?|好的?嘞?|好滴|嗯+|哦+|ok|okay|收到|明白|了解|知道了?)[。!！~～\s]*$/iu.test(t)) return true;
+  // 笑声开头、总共没几个字：哈哈好的、哈哈哈哈
+  if (/^(?:哈哈|嘿嘿|呵呵|嘻嘻|lol)[^\n]{0,4}$/iu.test(t)) return true;
+  // 问候：早、晚上好、在吗……
+  if (/^(?:早上好|早上?安|中午好|下午好|晚上好|晚安|你好|您好|hi|hello|hey|在吗|在不在)[。!！?？~～\s]*$/iu.test(t)) return true;
+  // 反问：以问号（或吗/呢）收尾、又在问「你 / 能不能 / 什么 / 为什么 / 怎么」——学生在问助手，不是在作答
+  if (/(?:[吗呢]|？|\?)$/u.test(t) && /你|能不能|可不可以|为什么|怎么|什么/.test(t)) return true;
+  return false;
+}
+
 /** 确定性门禁。返回 undefined 表示规则判不了，要交给 Assessor。 */
 export function gate(input: RouterInput): Decision | undefined {
   const text = input.text.trim();
@@ -95,8 +112,19 @@ export function gate(input: RouterInput): Decision | undefined {
       return { action: "accept", worker: "learn", intent: command, reason: `显式命令（${command.kind}）` };
     }
   }
-  // 这个话题正在等回答：后续消息就是回答，直投给那次检验，不再过 Router
-  if (input.asked) return { action: "attach", reason: "这个话题正在等回答" };
+  // 这个话题正在等回答：后续消息按理就是回答，直投给那次检验。但有例外——
+  if (input.asked) {
+    // 链接为主的：丢链接不等于放弃题，先去摄取，绑定保留、题继续等
+    const url = URL_RE.exec(text)?.[0];
+    if (url !== undefined && text.length - url.length <= 20) {
+      return { action: "accept", worker: "ingest", intent: { kind: "ingest", url }, reason: "话题在等回答，但这条是链接：先摄取，题继续等" };
+    }
+    // 反问 / 闲聊：当回答送去判分只会污染证据链。不 attach，改走问答；绑定同样保留，题继续等
+    if (offTopic(text)) {
+      return { action: "accept", worker: "chat", intent: { kind: "chat" }, reason: "话题在等回答，但这句像反问或闲聊：不当作回答，题继续等" };
+    }
+    return { action: "attach", reason: "这个话题正在等回答" };
+  }
   if (input.hasAudio) {
     return { action: "accept", worker: "learn", intent: { kind: "micro" }, reason: "发来一段语音：先出一道题" };
   }

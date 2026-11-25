@@ -351,6 +351,22 @@ describe("daemon：学生主动来（不受门禁约束）", () => {
     await daemon.inbound(msg("m2", "哈希表为什么平均 O(1)"));
     expect(channel.texts()).toEqual(["已拆解 https://example.com/p/1", expect.stringContaining("答：哈希表为什么平均 O(1)")]);
   });
+
+  it("出题后的反问不当回答送去判分：不落证据、题继续等；真作答照常判分", async () => {
+    const { open, channel } = await fixture();
+    const daemon = await open();
+    await daemon.inbound(msg("q1", "来一题"));
+    await daemon.inbound(msg("f1", "你能给我个提示吗"));
+    // 反问进了问答，mastery 没有新证据；话题绑定还在，题继续等
+    expect(channel.texts().at(-1)).toBe("答：你能给我个提示吗");
+    expect((await daemon.workspace.mastery())["ka/due-a"]?.evidence).toHaveLength(1);
+    expect(await daemon.workspace.threadRoutes()).toMatchObject({ [THREAD]: { atomId: "ka/due-a" } });
+
+    await daemon.inbound(msg("a1", "这是对的"));
+    expect(channel.texts().at(-1)).toContain("✅ 答对了");
+    expect((await daemon.workspace.mastery())["ka/due-a"]?.evidence).toHaveLength(2);
+    expect(await daemon.workspace.threadRoutes()).toEqual({});
+  });
 });
 
 describe("daemon：学（陪学）与卡片按钮", () => {
