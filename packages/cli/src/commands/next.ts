@@ -1,7 +1,7 @@
 /** learnloop next [--limit N] [--line a,b] [--minutes M]：推荐下一个可学原子。
  *  给了 --minutes 就按碎片时间挑：只列几分钟里答得完的检验（到期复习优先）。 */
 
-import { planFragment, type FragmentItem } from "@learnloop/agent";
+import { MINUTES_PER_ITEM, planFragment, type FragmentItem } from "@learnloop/agent";
 import { readyAtoms, unlocks } from "@learnloop/core";
 import { fail, id, optionValue, readState, type CliContext } from "../shared.ts";
 
@@ -30,7 +30,11 @@ export async function nextCommand(ctx: CliContext): Promise<void> {
       console.log();
     }
     if (plan.items.length === 0) {
-      console.log("眼下没有适合碎片时间做的检验。在电脑前用 learnloop plan 看今天的计划。\n");
+      if (minutes < MINUTES_PER_ITEM) {
+        console.log(`⏱️ ${minutes} 分钟不够答一题（一题约 ${MINUTES_PER_ITEM} 分钟），至少留 ${MINUTES_PER_ITEM} 分钟。\n`);
+      } else {
+        console.log("眼下没有适合碎片时间做的检验。在电脑前用 learnloop plan 看今天的计划。\n");
+      }
     } else {
       console.log("答完一题就记一条证据：learnloop check <slug>，或在 daemon 的通道里回「来一题」。");
     }

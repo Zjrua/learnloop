@@ -174,7 +174,7 @@ export type FragmentPlan = {
  *  条数上限 = 分钟数 / 每题分钟数。宏观上今天学哪条线仍由 planDay 决定，这里只在已到期的
  *  复习和已开始的学习里挑，不打乱四线节奏。 */
 export function planFragment(input: PlanInput & { readonly minutes: number }): FragmentPlan {
-  const cap = Math.max(1, Math.floor(input.minutes / MINUTES_PER_ITEM));
+  const cap = Math.floor(input.minutes / MINUTES_PER_ITEM);
   const now = new Date(input.today ?? new Date().toISOString().slice(0, 10));
   const due: Extract<FragmentItem, { why: "due" }>[] = [];
   const learning: Extract<FragmentItem, { why: "learning" }>[] = [];

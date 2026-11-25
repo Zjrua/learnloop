@@ -65,4 +65,10 @@ describe("planFragment（碎片时间做什么）", () => {
   it("没有任何可做的检验时为空", () => {
     expect(planFragment({ graph, states: deriveStates(graph, new Map()), mastery: {}, minutes: 3, today: TODAY }).items).toEqual([]);
   });
+
+  it("预算不足一题不再强出一题：2 分钟 → 空，3 分钟 → 至多 1 道，7 分钟 → 至多 2 道", () => {
+    expect(ids(2)).toEqual([]);
+    expect(ids(3).length).toBeLessThanOrEqual(1);
+    expect(ids(7).length).toBeLessThanOrEqual(2);
+  });
 });
