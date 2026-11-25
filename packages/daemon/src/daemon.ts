@@ -28,6 +28,7 @@ import {
   TutorDoc,
   Workspace,
   cardAsText,
+  commitOutbox,
   type AssessorFailValue,
   type DeadLetter,
   type DeadLetterValue,
@@ -492,15 +493,17 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
   let said = 0;
   /** 写进发件箱。Worker 不直接回话，都从这里走。 */
   const post = (threadKey: string, msg: { readonly text: string; readonly card?: OutboundCard }): Promise<unknown> =>
-    harness.commit(async (tx) => {
-      (await tx.doc(OutboxDoc)).items.push({
-        id: `say:${Date.now()}:${(said += 1)}`,
-        threadKey,
-        text: msg.text,
-        ...(msg.card === undefined ? {} : { card: msg.card }),
-        createdAt: new Date().toISOString(),
-      });
-    }, ctx);
+    harness.commit(
+      (tx) =>
+        commitOutbox(tx, {
+          id: `say:${Date.now()}:${(said += 1)}`,
+          threadKey,
+          text: msg.text,
+          ...(msg.card === undefined ? {} : { card: msg.card }),
+          createdAt: new Date().toISOString(),
+        }),
+      ctx,
+    );
   const say = (threadKey: string, text: string): Promise<unknown> => post(threadKey, { text });
   const sayCard = (threadKey: string, card: OutboundCard): Promise<unknown> =>
     post(threadKey, { text: cardAsText(card), card });
