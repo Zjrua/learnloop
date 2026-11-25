@@ -30,6 +30,7 @@ import {
   commitInboundDone,
   commitInboundReply,
   commitInboundSeen,
+  commitInboundTaskId,
   commitOutbox,
   type AssessorFailValue,
   type DeadLetter,
@@ -858,6 +859,33 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
     await say(threadKey, "好，这道题先放着。");
   }
 
+  /** 把一份回答投给一道题。回答信号与「这条事件处理完了」在同一个 commit 里落库（要么都在、要么都不在）：
+   *  重投时不会出现「信号投进去了、事件却还等着重新处理」——那会把一份判过的回答当成新消息再路由一遍。
+   *  closed / not_found / duplicate 的后续由调用方决定。 */
+  const deliverAnswer = (taskId: TaskId, text: string) => {
+    const event = current;
+    return harness.commit(async (tx) => {
+      const delivered = await tx.signal(taskId, StudentAnswer, "answer", { text });
+      if (delivered === "delivered" && event !== undefined) await commitInboundDone(tx, event.id);
+      return delivered;
+    }, ctx);
+  };
+
+  /** 重放：这条事件上次已经识别成对某道题的回答，答案还没投出去进程就崩了（去重记录里绑着那道题）。
+   *  不再走路由、只投原题——话题上现在绑定的新题不被牵连：不改投、不落证据、不调判分器。
+   *  返回「回答投给了哪道题」（原题已经了结或已经收到过回答时是 undefined）。 */
+  async function replayAnswer(threadKey: string, taskId: TaskId, text: string): Promise<TaskId | undefined> {
+    const result = await deliverAnswer(taskId, text);
+    if (result === "delivered") return taskId;
+    if (result === "duplicate") {
+      await say(threadKey, "这道题已经收到回答了，正在判。");
+      return undefined;
+    }
+    // closed / not_found（invalid 同归这里：绑错题不会发生，真发生了也别把它当新消息路由）
+    await say(threadKey, "这道题已经收了，来一题再答。");
+    return undefined;
+  }
+
   /** 路由并分派。返回「回答投给了哪道题」（没有则是 undefined）。 */
   async function process(threadKey: string, text: string, rerouted: boolean, viaVoice: boolean): Promise<TaskId | undefined> {
     const open = (await workspace.threadRoutes())[threadKey];
@@ -880,15 +908,12 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
       const taskId = open!.taskId as TaskId;
       // 没有内容可投：什么都不做，题目继续等着
       if (text === "") return taskId;
-      // 回答信号与「这条事件处理完了」在同一个 commit 里落库（要么都在、要么都不在）：重投时不会出现
-      // 「信号投进去了、事件却还等着重新处理」——那会把一份判过的回答当成新消息再路由一遍。
-      // 题已经不在了的（closed / not_found）不算处理完：下面当作新消息重新路由。
+      // 首次把这条消息识别成「回答」：先把去重记录绑到这道题上（它自己的一次提交，先于答案信号落库——
+      // 答案信号的那次提交不落库就崩了的话，这里也已经写进去了）。信号提交之前进程崩了，重投进来就靠
+      // 它只投这道题（见 replayAnswer），话题上后来换的新题不会被这份旧答案投到。
       const event = current;
-      const result = await harness.commit(async (tx) => {
-        const delivered = await tx.signal(taskId, StudentAnswer, "answer", { text });
-        if (delivered === "delivered" && event !== undefined) await commitInboundDone(tx, event.id);
-        return delivered;
-      }, ctx);
+      if (event !== undefined) await harness.commit((tx) => commitInboundTaskId(tx, event.id, taskId), ctx);
+      const result = await deliverAnswer(taskId, text);
       if (result === "closed" || result === "not_found") {
         // 那道题已经结束（比如刚好超时）：只清掉仍指向它的绑定，当作新消息重新路由
         await clearRoute(threadKey, open!.taskId);
@@ -1009,13 +1034,15 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
   }
 
   /** 登记这条入站事件：处理过的（done，含没有状态字段的旧格式）返回 undefined，丢弃；上次处理到一半没走完的
-   *  （pending）和没见过的事件要处理（没见过的登记成 pending）。 */
+   *  （pending）和没见过的事件要处理（没见过的登记成 pending），replies 是上次已经发过的回复的键，
+   *  taskId 是上次已经把这条消息识别成回答、绑上去的那道题（有它就不走路由、只投那道题）。 */
   const admit = (id: string) =>
     harness.commit((tx) => commitInboundSeen(tx, id, new Date(nowMs()).toISOString()), ctx);
 
-  /** 处理一条已经登记过的入站消息。返回处理有没有成功走完：中途出错、已经回了学生的不算完——
+  /** 处理一条已经登记过的入站消息。replayTaskId：这条事件上次已经识别成回答、绑了题，却没投出去就崩了——
+   *  不走 Router，只投那道题。返回处理有没有成功走完：中途出错、已经回了学生的不算完——
    *  去重记录留着 pending，重投进来会再试一次（已经发出去的回复不会重发，见 post）。 */
-  async function handle(msg: InboundMessage): Promise<boolean> {
+  async function handle(msg: InboundMessage, replayTaskId: TaskId | undefined): Promise<boolean> {
     let failed = false;
     // 学生第一次从「主场」会话发来消息：记住它，主动触达以后发到这里
     if (msg.home === true) await rememberHome(msg.threadKey);
@@ -1057,10 +1084,16 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
       }
     }
 
-    // 转写出来的文字按普通文字消息路由：有题在等就是回答，否则可以是「停」「来一题」这样的命令，也可以是问答
+    // 转写出来的文字按普通文字消息路由：有题在等就是回答，否则可以是「停」「来一题」这样的命令，也可以是问答。
+    // 重放的回答（上次绑了题、没投出去就崩了）不走 Router，只投原来那道题——语音转写后的文字同理
     let answered: TaskId | undefined;
     try {
-      if (!skip) answered = await process(msg.threadKey, text, false, msg.audio !== undefined);
+      if (!skip) {
+        answered =
+          replayTaskId === undefined
+            ? await process(msg.threadKey, text, false, msg.audio !== undefined)
+            : await replayAnswer(msg.threadKey, replayTaskId, text);
+      }
     } catch (e) {
       log(`处理消息出错：${(e as Error).message}`);
       await say(msg.threadKey, `处理这条消息时出了点问题：${(e as Error).message}`);
@@ -1083,13 +1116,15 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
     // 入站去重是持久的（InboundSeenDoc），两段式：收到时登记成 pending，处理成功走完才标 done。
     // 飞书会重投同一事件：处理过的（done）丢弃；登记之后、效果落库之前进程崩了的，重启后重投进来还是 pending，
     // 重新处理——答案不会丢。以前一登记就算处理过，崩在这一段里的回答重投时被直接丢掉。
-    // 回答投给题目、建题这两种效果，与标 done 在同一个 commit 里落库（见 process 与 createMicroCheck）。
+    // 回答投给题目、建题这两种效果，与标 done 在同一个 commit 里落库（见 deliverAnswer 与 createMicroCheck）。
+    // 回答在投出去之前还先绑了 taskId（见 process 的 attach 分支）：信号提交之前崩了的，重投不走 Router、
+    // 只投那道题（见 handle 的重放路径）——话题上后来换的新题不会被这份旧答案投到。
     const admitted = await admit(msg.id);
     if (admitted === undefined) return;
     current = { id: msg.id, sent: admitted.replies };
     let handled: boolean;
     try {
-      handled = await handle(msg);
+      handled = await handle(msg, admitted.taskId as TaskId | undefined);
     } finally {
       current = undefined;
     }

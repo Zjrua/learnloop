@@ -267,6 +267,10 @@ export type SeenEntry = {
   /** 这次处理里已经往发件箱放过的回复的幂等键（有界）。处理没走完就崩了的话，重投后重新处理时靠它认出
    *  「这条上次已经发过」，不再发。 */
   replies?: string[];
+  /** 首次把这条消息识别成「回答」时绑上的那道题（durable task 的 id），识别的当时、先于答案信号的那次提交
+   *  写进这里。答案信号提交之前进程崩了的话，重投进来不再走路由、只投这道题——话题上后来换的新题
+   *  不会被这份旧答案投到（见 daemon 的重放路径）。 */
+  taskId?: number;
 };
 
 export type InboundSeenValue = { items: SeenEntry[] };
@@ -446,17 +450,23 @@ export function inboundSeenDone(entry: SeenEntry): boolean {
 }
 
 /** 登记一条入站事件。返回 undefined = 处理过了（done，含旧格式），丢弃；否则要处理：新事件记成 pending，
- *  上次没处理完的（也是 pending）重新处理，replies 是上一次没走完的处理已经发过的回复的键（首次处理时为空）。
+ *  上次没处理完的（也是 pending）重新处理，replies 是上一次没走完的处理已经发过的回复的键（首次处理时为空），
+ *  taskId 是上一次已经把这条消息识别成回答、绑上去的那道题（有它就不再走路由、只投那道题）。
  *  登记先于处理——效果落库、处理成功走完之后由 commitInboundDone 标成 done。 */
 export async function commitInboundSeen(
   tx: Tx,
   id: string,
   at: string,
-): Promise<{ readonly replies: readonly string[] } | undefined> {
+): Promise<{ readonly replies: readonly string[]; readonly taskId?: number } | undefined> {
   const d = await tx.doc(InboundSeenDoc);
   const prev = d.items.find((e) => e.id === id);
   if (prev !== undefined && inboundSeenDone(prev)) return undefined;
-  if (prev !== undefined) return { replies: [...(prev.replies ?? [])] };
+  if (prev !== undefined) {
+    return {
+      replies: [...(prev.replies ?? [])],
+      ...(prev.taskId === undefined ? {} : { taskId: prev.taskId }),
+    };
+  }
   d.items.push({ id, at, status: "pending" });
   if (d.items.length > INBOUND_SEEN_LIMIT) d.items.splice(0, d.items.length - INBOUND_SEEN_LIMIT);
   return { replies: [] };
@@ -468,6 +478,15 @@ export async function commitInboundReply(tx: Tx, id: string, key: string): Promi
   const entry = d.items.find((e) => e.id === id);
   if (entry === undefined) return;
   entry.replies = [...(entry.replies ?? []), key].slice(-INBOUND_REPLIES_LIMIT);
+}
+
+/** 把一条入站事件绑到它当时投给的那道题上（entry 不存在就什么都不做，同 commitInboundReply 的写法）。
+ *  调用方把它放在答案信号之前的那次提交里：信号提交之前崩了，重投时也能从记录里读回这道题。 */
+export async function commitInboundTaskId(tx: Tx, id: string, taskId: number): Promise<void> {
+  const d = await tx.doc(InboundSeenDoc);
+  const entry = d.items.find((e) => e.id === id);
+  if (entry === undefined) return;
+  entry.taskId = taskId;
 }
 
 /** 一条入站事件处理成功走完：标成 done，之后重投丢弃。已经是 done 的（效果落库的那次提交里就标过的）什么都不写。 */

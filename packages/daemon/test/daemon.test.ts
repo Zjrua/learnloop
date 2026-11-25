@@ -1247,6 +1247,72 @@ describe("daemon：重启之后", () => {
     expect(last.history.some((m) => m.role === "assistant" && m.content.includes("讲解 到期 A"))).toBe(true);
     expect(channel.texts().at(-1)).toBe("答疑 到期 A：再展开说说");
   });
+
+  it("崩溃在答案信号提交之前 → 重启 → 话题上换了新题：重投的旧答案只投原题，不改投到新题", async () => {
+    const { open, channel, clock, db, logs } = await fixture();
+    const crash = { on: false, match: (batch: string) => batch.includes("learnloop.student-answer") };
+    const first = await open({ storage: crashingStorage(await openNodeSqliteStorage(db), crash) });
+    await first.inbound(msg("q1", "来一题"));
+    expect(channel.texts()).toHaveLength(1);
+
+    // 学生答了，但「把回答投给那道题」的那次提交没执行（进程在这一刻崩了）：
+    // 判分还没发生，路由仍指着第一题，这条事件的去重记录还是 pending
+    crash.on = true;
+    await first.inbound(msg("a1", "这是对的回答"));
+    expect(logs.some((l) => l.includes("进程崩了"))).toBe(true);
+    await first.close().catch(() => {});
+    daemons.pop();
+    clock.clear();
+
+    // 把 A 的到期推到将来（题过期没答不会推它的复习日期，不推的话第二道题还是 A）：
+    // 第二道题落在另一个原子 B 上，才看得出「旧答案没有写进新题的原子」
+    const push = await Workspace.open(createSession(await openNodeSqliteStorage(db)), BACKGROUND_CONTEXT);
+    await push.recordEvidence(A.id, "feynman", true, "again", new Date().toISOString().slice(0, 10));
+    await push.close();
+
+    // 判分器只在第二段里数：第一段崩在判分之前，本来就不该判
+    let judged = 0;
+    const countingJudge = async (q: string, ref: string, answer: string) => {
+      judged += 1;
+      return stubJudge(q, ref, answer);
+    };
+
+    // 重启：第一题还开着，拨过 TTL 让它按「没人答」了结
+    const second = await open({ overrides: { judge: countingJudge } });
+    await second.idle();
+    expect(await second.workspace.threadRoutes()).toMatchObject({ [THREAD]: { atomId: "ka/due-a" } });
+    await clock.advance(TTL + MIN);
+    await second.idle();
+    await second.flush();
+    expect(await second.workspace.threadRoutes()).toEqual({});
+    expect(judged).toBe(0);
+
+    // 「来一题」出第二道题：另一个原子、另一个 taskId
+    await second.inbound(msg("q2", "来一题"));
+    const routes = await second.workspace.threadRoutes();
+    expect(routes).toMatchObject({ [THREAD]: { atomId: "ka/learn-b" } });
+    const newTaskId = routes[THREAD]!.taskId;
+    const evidenceBefore = (await second.workspace.mastery())["ka/learn-b"]?.evidence ?? [];
+
+    // 飞书重投同一条旧事件：上一次绑的是第一题（已经了结）——只投原题，不碰新题
+    await second.inbound(msg("a1", "这是对的回答"));
+    expect((await second.workspace.mastery())["ka/learn-b"]?.evidence ?? []).toHaveLength(evidenceBefore.length);
+    expect(await second.workspace.threadRoutes()).toMatchObject({ [THREAD]: { taskId: newTaskId } });
+    expect(judged).toBe(0);
+    expect(channel.texts().at(-1)).toContain("已经收");
+    const entry = (
+      (await second.workspace.session.snapshot(InboundSeenDoc, BACKGROUND_CONTEXT)) ?? { items: [] as SeenEntry[] }
+    ).items.find((e) => e.id === "a1");
+    expect(entry).toMatchObject({ status: "done" });
+    expect(entry?.taskId).toBeDefined();
+    expect(entry?.taskId).not.toBe(newTaskId);
+
+    // 再答新题（新的事件 id）：照常判分落库
+    await second.inbound(msg("a2", "对的回答"));
+    expect(judged).toBe(1);
+    expect((await second.workspace.mastery())["ka/learn-b"]?.evidence ?? []).toHaveLength(evidenceBefore.length + 1);
+    expect(channel.texts().at(-1)).toContain("✅ 答对了");
+  });
 });
 
 describe("daemon：入站去重是两段式的（登记 → 处理 → 标 done）", () => {

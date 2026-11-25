@@ -19,6 +19,7 @@ import {
   commitInboundDone,
   commitInboundReply,
   commitInboundSeen,
+  commitInboundTaskId,
   inboundSeenDone,
   type SeenEntry,
 } from "../src/workspace.ts";
@@ -262,6 +263,21 @@ describe("入站去重记录（InboundSeenDoc，两段式）", () => {
     expect(items).toHaveLength(INBOUND_SEEN_LIMIT);
     expect(items[0]?.id).toBe("e5");
     expect(items.at(-1)?.id).toBe(`e${INBOUND_SEEN_LIMIT + 4}`);
+    await w.close();
+  });
+
+  it("commitInboundTaskId 把记录绑到那道题上：pending 重投时读得回来，done 的照旧丢弃", async () => {
+    const w = await openWorkspace();
+    expect(await w.session.commit((tx) => commitInboundSeen(tx, "e1", AT), ctx)).toEqual({ replies: [] });
+    // 记录不在了（被上限挤出去）：什么都不做，同 commitInboundReply 的写法
+    await expect(w.session.commit((tx) => commitInboundTaskId(tx, "gone", 1), ctx)).resolves.toBeUndefined();
+    await w.session.commit((tx) => commitInboundTaskId(tx, "e1", 42), ctx);
+    expect((await seen(w))[0]?.taskId).toBe(42);
+    // 上一次没走完（信号提交之前崩了）的重投：taskId 交还给处理的一方——只投那道题，不再走路由
+    expect(await w.session.commit((tx) => commitInboundSeen(tx, "e1", AT), ctx)).toEqual({ replies: [], taskId: 42 });
+    // 处理完（done）的重投照旧丢弃，taskId 不改变这一点
+    await done(w, "e1");
+    expect(await w.session.commit((tx) => commitInboundSeen(tx, "e1", AT), ctx)).toBeUndefined();
     await w.close();
   });
 });
