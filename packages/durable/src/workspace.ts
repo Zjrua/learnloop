@@ -231,6 +231,9 @@ export type TutorSession = {
 export type TutorMemory = {
   atomId: string;
   askedAt: string; // ISO 时间戳
+  /** 这道题（durable task）的 id：整数、同库单调，比时间戳可靠——同一毫秒里出的题也分得出先后。
+   *  旧库的条目没有这个字段，比较先后时退化到时间戳。 */
+  taskId?: number;
   /** 学生最近的作答与判定（答过才有） */
   answer?: string;
   verdict?: "pass" | "fail" | "unavailable";
@@ -355,9 +358,10 @@ export const ALL_DOCS = [
   AssessorFailDoc,
 ] as const;
 
-/** 出题时记下：这个话题在问哪道题。与题目写进发件箱在同一个 commit 里。 */
-export async function commitAsked(tx: Tx, threadKey: string, atomId: string, at: string): Promise<void> {
-  (await tx.doc(TutorDoc))[threadKey] = { atomId, askedAt: at };
+/** 出题时记下：这个话题在问哪道题。与题目写进发件箱在同一个 commit 里；taskId 一并落库，
+ *  陪学与出题的先后用它比（时间戳在同一毫秒里比不出先后）。 */
+export async function commitAsked(tx: Tx, threadKey: string, atomId: string, at: string, taskId: number): Promise<void> {
+  (await tx.doc(TutorDoc))[threadKey] = { atomId, askedAt: at, taskId };
 }
 
 /** 题目了结时补上学生的作答与判定（这个话题上没在问的题就什么都不做）。 */

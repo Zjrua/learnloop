@@ -1618,4 +1618,115 @@ describe("daemon：陪学与调度器交叠", () => {
     expect(channel.texts().at(-1)).toBe("答：随便聊聊");
     expect(followUps).toBe(1);
   });
+
+  it("陪学开场之后同一毫秒出了新题：时间戳比不出先后，旧陪学不盖上去", async () => {
+    const { open, channel, clock } = await fixture();
+    // 导师这次回话停在半路：等新题落库再放行
+    let entered: () => void = () => {};
+    let release: () => void = () => {};
+    const inTurn = new Promise<void>((r) => {
+      entered = r;
+    });
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const daemon = await open({
+      overrides: {
+        tutorFollowUp: async (atom, history, asked, _masteryLine, summary) => {
+          void [atom, history, summary];
+          entered();
+          await gate;
+          return `答疑：${asked}`;
+        },
+      },
+    });
+    // 调度器（observe）记完一次影子决策后睡到未来，不再干扰这一段
+    await clock.advance(0);
+    await daemon.idle();
+
+    await daemon.inbound(msg("q1", "来一题"));
+    await daemon.inbound(msg("a1", "我不太清楚"));
+    await daemon.inbound(msg("s1", "讲解"));
+    expect((await daemon.workspace.tutorMemory())[THREAD]?.session).toBeDefined();
+
+    // 学生追问，导师还在回话（停在半路）
+    const turn = daemon.inbound(msg("f1", "那第二步是为什么？"));
+    await inTurn;
+
+    // 同一毫秒出了一道新题（时钟一步都没走：commitAsked 的 askedAt 与陪学的 startedAt 是同一个值）
+    await daemon.workspace.session.commit(
+      (tx) =>
+        tx.createTask(
+          MicroCheck,
+          { threadKey: THREAD, atom: A, proactive: true, ttlMs: TTL },
+          { ownership: { kind: "conversation" }, conversationId: daemon.workspace.rootConversationId },
+        ),
+      BACKGROUND_CONTEXT,
+    );
+    await clock.advance(0);
+    await daemon.idle();
+    await daemon.flush();
+    const fresh = (await daemon.workspace.threadRoutes())[THREAD];
+    expect(fresh).toMatchObject({ atomId: "ka/due-a" });
+    expect((await daemon.workspace.tutorMemory())[THREAD]?.session).toBeUndefined();
+
+    // 导师回话到了：这段旧陪学在时间上分不出先后，但 taskId 分得出——不写回去
+    release();
+    await turn;
+    const memory = (await daemon.workspace.tutorMemory())[THREAD];
+    expect(memory?.session).toBeUndefined();
+    expect(memory?.taskId).toBe(fresh?.taskId);
+    expect((await daemon.workspace.threadRoutes())[THREAD]?.taskId).toBe(fresh?.taskId);
+    expect(channel.texts().at(-1)).toBe("答疑：那第二步是为什么？");
+  });
+
+  it("陪学开场还在半路时调度器出了新题：开场卡片照常发，旧陪学不盖到新题上", async () => {
+    const { open, channel, clock } = await fixture();
+    // 导师的开场停在半路：等调度器出了题再放行
+    let entered: () => void = () => {};
+    let release: () => void = () => {};
+    const inOpening = new Promise<void>((r) => {
+      entered = r;
+    });
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const daemon = await open({
+      overrides: {
+        tutorOpening: async (atom, opening) => {
+          void [atom, opening];
+          entered();
+          await gate;
+          return "讲解：核心思想是……";
+        },
+      },
+    });
+    await clock.advance(0);
+    await daemon.idle();
+    await daemon.workspace.setRhythm({ mode: "auto" });
+    const wakeAt = clock.now() + TTL + SETTLE_GRACE_MS;
+
+    await daemon.inbound(msg("q1", "来一题"));
+    await daemon.inbound(msg("a1", "我不太清楚"));
+    // 学生要讲解，开场停在半路
+    const opening = daemon.inbound(msg("s1", "讲解"));
+    await inOpening;
+
+    // 这时调度器醒了，出一道新题
+    await clock.advanceTo(wakeAt + 1);
+    await daemon.idle();
+    await daemon.flush();
+    const fresh = (await daemon.workspace.threadRoutes())[THREAD];
+    expect(fresh).toMatchObject({ atomId: "ka/due-a" });
+    expect(channel.texts().at(-1)).toContain("到期 A");
+
+    // 放行开场：卡片照常发；陪学开始于出题之后（时间戳又撞在同一毫秒），不写回去
+    release();
+    await opening;
+    expect(channel.texts().at(-1)).toContain("讲解：核心思想");
+    expect((await daemon.workspace.threadRoutes())[THREAD]?.taskId).toBe(fresh?.taskId);
+    const memory = (await daemon.workspace.tutorMemory())[THREAD];
+    expect(memory?.session).toBeUndefined();
+    expect(memory?.taskId).toBe(fresh?.taskId);
+  });
 });

@@ -206,7 +206,7 @@ export const MicroCheck = defineTask<MicroCheckInput, MicroState, MicroResult>({
             askedAt: new Date(now).toISOString(),
           };
           // 陪学要知道这个话题在问哪道题：学生答完说「讲讲这一块」，说的就是它
-          await commitAsked(tx, threadKey, atom.id, new Date(now).toISOString());
+          await commitAsked(tx, threadKey, atom.id, new Date(now).toISOString(), task.id);
           return {
             status: "sleeping",
             signals: [StudentAnswer.key("answer")],

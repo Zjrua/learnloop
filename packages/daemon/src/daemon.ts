@@ -626,7 +626,17 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
   // ---- 陪学（「学」的意图）----
   // 学生想弄懂一块知识时进来：导师先把这块讲清楚（他刚答过题就结合着讲），之后他在这个话题上接着问，
   // 都在这块知识的上下文里答。来一题、停、或者改学别的知识点，这段陪学就结束了。
-  type Tutoring = { atom: Atom; startedAt: number; history: LlmMessage[]; summary: SummaryState; baseOffset: number };
+  type Tutoring = {
+    atom: Atom;
+    startedAt: number;
+    /** 开场时这个话题上最近问的真题（durable task 的 id）。之后出的题 taskId 比它大，这段陪学就过去了。
+     *  时间戳在同一毫秒里比不出先后（假钟的测试里开场与出题常撞在同一刻），taskId 是整数、单调，比得出。
+     *  重启恢复的陪学拿不到它，退化到时间戳比较。 */
+    askedTaskId?: number;
+    history: LlmMessage[];
+    summary: SummaryState;
+    baseOffset: number;
+  };
   const tutoring = new Map<string, Tutoring>();
 
   // 重启恢复：TutorDoc 里还开着的陪学装回内存（startedAt 用持久化的值；原子已不在库里的不恢复）
@@ -644,10 +654,12 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
     });
   }
 
-  /** saveTutoring 的提交体：陪学状态写回 TutorDoc（history + 摘要）。返回 false = 这个话题在陪学开始之后
-   *  又出过题（多半是调度器推的），这段陪学已经过去了，不写——回话照发，只是不把它盖到新题上。
+  /** 陪学状态写回 TutorDoc（history + 摘要）。返回 false = 这个话题在陪学开始之后又出过题（多半是调度器推的），
+   *  这段陪学已经过去了，不写——回话照发，只是不把它盖到新题上。
    *  底稿（这个话题上最近问的题）在提交里读：提交外读了、提交里整条盖回去的话，其间调度器记下的新题
-   *  就被旧值盖掉了。 */
+   *  就被旧值盖掉了。
+   *  先后用 taskId 比（出题与开场可能落在同一毫秒，时间戳比不出）；任一侧没有 taskId（旧库、重启恢复的
+   *  陪学）才退化到时间戳。 */
   async function saveTutoringIn(tx: Tx, threadKey: string, t: Tutoring): Promise<boolean> {
     const startedAt = new Date(t.startedAt).toISOString();
     // 陪学历史只有 user/assistant 两态（开场与追问都是成对的师生轮），收窄存进 TutorDoc
@@ -662,7 +674,15 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
     const doc = await tx.doc(TutorDoc);
     const prev = doc[threadKey];
     // 真的「最近问的题」比这段陪学开始得晚：陪学已经过去了（陪学落点 sessionOnly 不是真的题，不算）
-    if (prev !== undefined && prev.sessionOnly !== true && Date.parse(prev.askedAt) > t.startedAt) return false;
+    if (
+      prev !== undefined &&
+      prev.sessionOnly !== true &&
+      (prev.taskId !== undefined && t.askedTaskId !== undefined
+        ? prev.taskId > t.askedTaskId
+        : Date.parse(prev.askedAt) > t.startedAt)
+    ) {
+      return false;
+    }
     // 话题上从没问过题的（开门就「讲解 X」）、或上一条也是陪学落点：条目记成陪学落点
     // （sessionOnly）——它不是真的「最近问的题」，不参与「讲讲这一块」的指代
     doc[threadKey] =
@@ -694,14 +714,19 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
     );
   }
 
-  /** 这个话题上还在进行的陪学。之后又出过题（比如主动推送）的话，它已经过去了。 */
+  /** 这个话题上还在进行的陪学。之后又出过题（比如主动推送）的话，它已经过去了——
+   *  先后用 taskId 比（同一毫秒也分得出），没有 taskId 的退化到时间戳。 */
   async function activeTutoring(threadKey: string): Promise<Tutoring | undefined> {
     const t = tutoring.get(threadKey);
     if (t === undefined) return undefined;
-    const askedAt = (await workspace.tutorMemory())[threadKey]?.askedAt;
-    if (askedAt !== undefined && Date.parse(askedAt) > t.startedAt) {
-      tutoring.delete(threadKey);
-      return undefined;
+    const m = (await workspace.tutorMemory())[threadKey];
+    if (m !== undefined && m.sessionOnly !== true) {
+      const stale =
+        m.taskId !== undefined && t.askedTaskId !== undefined ? m.taskId > t.askedTaskId : Date.parse(m.askedAt) > t.startedAt;
+      if (stale) {
+        tutoring.delete(threadKey);
+        return undefined;
+      }
     }
     return t;
   }
@@ -773,6 +798,10 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
       await clearRoute(threadKey, open.taskId);
     }
     const memory = await workspace.tutorMemory();
+    // 开场时话题上最近问的真题（陪学落点不算）：之后这道题的 taskId 就是「更新」的判据，
+    // 在调模型之前取——开场期间调度器出的新题 taskId 比它大，这段陪学就过去了
+    const lastMemory = memory[threadKey];
+    const askedTaskId = lastMemory === undefined || lastMemory.sessionOnly === true ? undefined : lastMemory.taskId;
     const last = recentAnswer(threadKey, memory);
     const material = await settledChapter(atom);
     const opening: TutorOpening = {
@@ -792,6 +821,7 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
     tutoring.set(threadKey, {
       atom,
       startedAt: nowMs(),
+      ...(askedTaskId === undefined ? {} : { askedTaskId }),
       history: [
         { role: "user", content: question ?? "给我讲讲这块。" },
         { role: "assistant", content: text },
