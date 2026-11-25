@@ -80,6 +80,32 @@ describe("gate（零 token 的确定性门禁）", () => {
     }
   });
 
+  it("话题在等回答：完整的作答即使带反问语气也直投——长句不因为「吗 / ？」收尾就被当成反问", () => {
+    const asked = (t: string) => gate({ text: t, asked: true });
+    // 实测样例：以前被判成闲聊，这份作答没送去判分
+    expect(asked("因为重试可能生成重复记录，所以要传幂等键，你说对吗？")).toMatchObject({ action: "attach" });
+    expect(asked("我倾向于先加索引，因为数据量上来之后全表扫描会拖慢查询，你觉得呢？")).toMatchObject({ action: "attach" });
+    expect(offTopic("因为重试可能生成重复记录，所以要传幂等键，你说对吗？")).toBe(false);
+  });
+
+  it("话题在等回答：以「你 / 能不能 / 可以 / 请问 / 是否能 / 是否可以」开头的长句是在问助手，不当回答", () => {
+    const asked = (t: string) => gate({ text: t, asked: true });
+    for (const t of [
+      "能不能给我点提示，我卡在第二步不知道该怎么往下推？",
+      "请问这里的锁为什么要用心跳刷新 mtime，而不是只看 PID 呢？",
+      "是否可以理解成先到先得，我担心两个进程同时进来的时候都会成功？",
+      "是否能再给一点上下文，我不太确定这道题问的是哪一种情况？",
+      "可以告诉我这题的切入点吗，我想了半天没有思路？",
+    ]) {
+      expect(asked(t), t).toMatchObject({ action: "accept", worker: "chat", intent: { kind: "chat" } });
+    }
+  });
+
+  it("话题在等回答：带着说明的链接是回答，不当成丢链接", () => {
+    // 实测样例：以前被送去摄取，没有 attach
+    expect(gate({ text: "用 https://example.com/reference 实现", asked: true })).toMatchObject({ action: "attach" });
+  });
+
   it("offTopic：规则保守，拿不准的不算超范围", () => {
     for (const t of ["", "嗯嗯", "ok！", "哈哈哈哈笑死", "辛苦了", "晚上好。"]) {
       expect(offTopic(t), t).toBe(true);
@@ -92,6 +118,17 @@ describe("gate（零 token 的确定性门禁）", () => {
   it("消息就是一个链接 → 摄取", () => {
     const d = gate(text("看看这个 https://example.com/post/1"));
     expect(d).toMatchObject({ action: "accept", worker: "ingest", intent: { kind: "ingest", url: "https://example.com/post/1" } });
+  });
+
+  it("带着说明的链接不硬当成丢链接：交给评估器；客套话加链接仍算丢链接", () => {
+    expect(gate(text("用 https://example.com/reference 实现"))).toBeUndefined();
+    expect(gate(text("这篇讲幂等键的文章值得一看 https://example.com/idempotency"))).toBeUndefined();
+    // 话题不在等回答时也一样：两条分支用的是同一个判定
+    expect(gate({ text: "用 https://example.com/reference 实现", asked: true })).toMatchObject({ action: "attach" });
+
+    const polite = "麻烦帮我看下这个链接 https://example.com/doc";
+    expect(gate(text(polite))).toMatchObject({ action: "accept", worker: "ingest", intent: { kind: "ingest", url: "https://example.com/doc" } });
+    expect(gate({ text: polite, asked: true })).toMatchObject({ worker: "ingest", intent: { kind: "ingest", url: "https://example.com/doc" } });
   });
 
   it("空消息不理", () => {

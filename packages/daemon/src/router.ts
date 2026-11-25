@@ -47,6 +47,10 @@ export type Assessment = {
 export type Assessor = (text: string) => Promise<Assessment>;
 
 const URL_RE = /https?:\/\/[^\s<>"'）)\]]+/;
+/** 链接之外最多带这么多个字，才算「这条消息就是一个链接」（沿用原来的阈值；真正把关的是下面那条客套字正则） */
+const LINK_EXTRA_MAX = 20;
+/** 链接之外只剩这些字才算丢链接：看看这个、麻烦帮我一下、这个链接、谢谢啦……「用 … 实现」这种带着说明的不算。 */
+const LINK_FILLER = /^[看读试谢麻烦请帮我发给有和还另篇下一下这个那链接的了的啊呀哈呢吧哦嗯嘛\p{P}]*$/u;
 
 /** 「讲讲 X」里 X 的话尾巴：「这一块吗」「函数调用是什么」→ 指代词由 daemon 结合话题上下文去认，这里只把话题收拾干净。 */
 export function cleanTopic(raw: string): string {
@@ -97,6 +101,15 @@ function commandOf(text: string): Intent | undefined {
   return undefined;
 }
 
+/** 问号（或吗 / 呢）收尾。 */
+const QUESTION_TAIL = /(?:[吗呢]|？|\?)$/u;
+/** 一开头就在问助手：「你…」「能不能…」「可以…」「请问…」「是否能 / 是否可以…」。 */
+const ASKING_HEAD = /^(?:你|能不能|可不可以|可以|请问|是否能|是否可以)/u;
+/** 短句里问的是「你 / 什么 / 为什么 / 怎么」这类。 */
+const ASKING_WORDS = /你|能不能|可不可以|为什么|怎么|什么/u;
+/** 短句的上限（去空白后的字数）：不超过它、又带着问尾的，多半是在问助手。 */
+const SHORT_ASK_MAX = 15;
+
 /** 话题在等回答时，这句是不是明显不是回答（反问、寒暄、短应答）。
  *  规则保守：拿不准的仍当作回答送去判分——宁可多判一次，不可漏答（漏答会让题白白过期）。
  *  判定的代价是可逆的（一次判分不通过不会怎样），漏答的代价不可逆（题目过期作废）。 */
@@ -109,9 +122,22 @@ export function offTopic(text: string): boolean {
   if (/^(?:哈哈|嘿嘿|呵呵|嘻嘻|lol)[^\n]{0,4}$/iu.test(t)) return true;
   // 问候：早、晚上好、在吗……
   if (/^(?:早上好|早上?安|中午好|下午好|晚上好|晚安|你好|您好|hi|hello|hey|在吗|在不在)[。!！?？~～\s]*$/iu.test(t)) return true;
-  // 反问：以问号（或吗/呢）收尾、又在问「你 / 能不能 / 什么 / 为什么 / 怎么」——学生在问助手，不是在作答
-  if (/(?:[吗呢]|？|\?)$/u.test(t) && /你|能不能|可不可以|为什么|怎么|什么/.test(t)) return true;
+  // 反问：问尾之外，还得是「在向助手发问」的形态——一开头就在问助手；或者句子很短、问的是「你 / 为什么 / 怎么 / 什么」。
+  // 长句即使带问尾也当作答：「…所以要传幂等键，你说对吗？」是完整的作答，不是在要提示。
+  if (QUESTION_TAIL.test(t) && (ASKING_HEAD.test(t) || (t.replace(/\s+/gu, "").length <= SHORT_ASK_MAX && ASKING_WORDS.test(t)))) {
+    return true;
+  }
   return false;
+}
+
+/** 这条消息「几乎就是一个链接」时返回那个链接，否则 undefined：链接之外只剩几个客套字（看看这个、
+ *  麻烦帮我看一下、这个链接）。带着说明文字的不算——「用 https://… 实现」是在回答或提问。
+ *  话题在等回答与不在，用的是同一个判定。 */
+export function linkOnly(text: string): string | undefined {
+  const url = URL_RE.exec(text)?.[0];
+  if (url === undefined) return undefined;
+  const rest = text.replace(new RegExp(URL_RE.source, "gu"), "").replace(/\s+/gu, "");
+  return rest.length <= LINK_EXTRA_MAX && LINK_FILLER.test(rest) ? url : undefined;
 }
 
 /** 确定性门禁。返回 undefined 表示规则判不了，要交给 Assessor。 */
@@ -124,8 +150,8 @@ export function gate(input: RouterInput): Decision | undefined {
   // 这个话题正在等回答：后续消息按理就是回答，直投给那次检验。但有例外——
   if (input.asked) {
     // 链接为主的：丢链接不等于放弃题，先去摄取，绑定保留、题继续等
-    const url = URL_RE.exec(text)?.[0];
-    if (url !== undefined && text.length - url.length <= 20) {
+    const url = linkOnly(text);
+    if (url !== undefined) {
       return { action: "accept", worker: "ingest", intent: { kind: "ingest", url }, reason: "话题在等回答，但这条是链接：先摄取，题继续等" };
     }
     // 反问 / 闲聊：当回答送去判分只会污染证据链。不 attach，改走问答；绑定同样保留，题继续等
@@ -135,8 +161,8 @@ export function gate(input: RouterInput): Decision | undefined {
     return { action: "attach", reason: "这个话题正在等回答" };
   }
   if (text === "") return { action: "ignore", reason: "空消息" };
-  const url = URL_RE.exec(text)?.[0];
-  if (url !== undefined && text.length - url.length <= 20) {
+  const url = linkOnly(text);
+  if (url !== undefined) {
     return { action: "accept", worker: "ingest", intent: { kind: "ingest", url }, reason: "消息就是一个链接" };
   }
   return undefined;
