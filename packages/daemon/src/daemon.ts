@@ -85,6 +85,8 @@ const IDLE_TIMEOUT_MS = 30_000;
 const RETRY_BACKOFF_MS = [5_000, 15_000, 30_000, 60_000, 120_000, 300_000] as const;
 /** 连续这么多次送不出去就放弃这条消息 */
 export const MAX_SEND_ATTEMPTS = 8;
+/** 单次投递等多久：通道一直不返回（网络黑洞）就按失败重入队，不能把整条队列堵死 */
+export const SEND_TIMEOUT_MS = 15_000;
 
 export type DaemonDeps = {
   readonly judge: NonNullable<CheckContext["judge"]>;
@@ -320,6 +322,33 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
   const retryDelay = (attempts: number): number =>
     RETRY_BACKOFF_MS[Math.min(attempts, RETRY_BACKOFF_MS.length) - 1] ?? RETRY_BACKOFF_MS[0];
 
+  /** 单次投递带上限：通道一直不返回时等满上限按失败处理（走注入的 setRetryTimer，测试用假钟）。
+   *  超时后通道可能其实送成了——重复落地由发送幂等键（OutboundMessage.id → 飞书 uuid）挡住，
+   *  见 P1-4；所以超时按失败重入队是安全的。 */
+  const sendOnce = (item: OutboxItem): Promise<void> =>
+    new Promise((resolve, reject) => {
+      const cancel = setRetryTimer(
+        () => reject(new Error(`发送超时（${SEND_TIMEOUT_MS / 1000} 秒）`)),
+        SEND_TIMEOUT_MS,
+      );
+      options.channel
+        .send(item.threadKey, {
+          text: item.text,
+          id: item.id,
+          ...(item.card === undefined ? {} : { card: item.card }),
+        })
+        .then(
+          () => {
+            cancel();
+            resolve();
+          },
+          (e: unknown) => {
+            cancel();
+            reject(e);
+          },
+        );
+    });
+
   /** 给还没送出去的消息里最早的那次重试上定时器 */
   const armRetry = (items: readonly OutboxItem[]): void => {
     cancelRetry?.();
@@ -389,12 +418,7 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
               continue;
             }
             try {
-              await options.channel.send(item.threadKey, {
-                text: item.text,
-                // 幂等键 = outbox 条目的 id：重试重发同一个键，通道（飞书 uuid）保证不重复落地
-                id: item.id,
-                ...(item.card === undefined ? {} : { card: item.card }),
-              });
+              await sendOnce(item);
             } catch (e) {
               const attempts = (item.attempts ?? 0) + 1;
               const head = item.text.split("\n")[0] ?? "";
@@ -402,7 +426,8 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
                 giveUp(item, `连续 ${attempts} 次送不出去（${(e as Error).message}）`, attempts);
               } else {
                 log(`有一条消息送不出去，稍后再试（已 ${attempts} 次；${(e as Error).message}）：${head}`);
-                kept.push({ ...item, attempts, retryAt: now + retryDelay(attempts) });
+                // 退避从失败这一刻起算：发送可能等了很久才失败（比如超时），轮次开头的 now 已经旧了
+                kept.push({ ...item, attempts, retryAt: nowMs() + retryDelay(attempts) });
               }
               continue;
             }

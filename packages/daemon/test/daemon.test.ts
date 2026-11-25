@@ -21,7 +21,7 @@ import {
 } from "@learnloop/durable";
 import type { JudgeResult, LlmConfig, LlmMessage, TutorOpening } from "@learnloop/agent";
 import { openWritable } from "../../cli/src/shared.ts";
-import { MAX_SEND_ATTEMPTS, startDaemon, type Daemon } from "../src/daemon.ts";
+import { MAX_SEND_ATTEMPTS, SEND_TIMEOUT_MS, startDaemon, type Daemon } from "../src/daemon.ts";
 import type { Channel, InboundMessage } from "../src/channel.ts";
 import { IGNORED_COOLDOWN_MS, SETTLE_GRACE_MS } from "../src/rhythm.ts";
 import { MicroCheck } from "../src/tasks.ts";
@@ -846,6 +846,39 @@ describe("daemon：发件箱投递", () => {
     expect(attempts.length).toBe(2);
     expect(attempts.every((x) => x === attempts[0])).toBe(true);
     expect(attempts[0]).toContain("say:");
+    expect(await outboxOf(daemon)).toEqual([]);
+  });
+
+  it("发送一直不返回：到超时就按失败重入队，不挡住后面的条目", async () => {
+    const { open, channel, clock } = await fixture();
+    const daemon = await open();
+    let entered: () => void = () => {};
+    // 只有第一次发送会卡住，并且永不返回（网络黑洞）
+    channel.wait = () => {
+      channel.wait = undefined;
+      entered();
+      return new Promise<void>(() => {});
+    };
+    const first = daemon.inbound(msg("m1", "计划"));
+    await new Promise<void>((r) => {
+      entered = r;
+    }); // 第一轮投递卡在通道上
+    await putOutbox(daemon, { id: "late", threadKey: THREAD, text: "后进来的", createdAt: "2026-11-23T00:00:00.000Z" });
+
+    // 推进假时钟过发送上限：第一条按失败重入队（幂等键保证它后来真送成了也不重复落地）
+    await clock.advance(SEND_TIMEOUT_MS + 1);
+    await first;
+    expect(channel.sent).toEqual([]);
+    const stuck = (await outboxOf(daemon)).find((i) => i.id !== "late");
+    expect(stuck).toMatchObject({ attempts: 1, retryAt: expect.any(Number) });
+
+    // 后面的条目不被堵：再清一轮，「后进来的」送出去了
+    await daemon.flush();
+    expect(channel.texts()).toEqual(["后进来的"]);
+    // 卡住的那条到自己的退避点后补送成功
+    await clock.advance(5_000);
+    await daemon.flush();
+    expect(channel.texts()).toEqual(["后进来的", expect.stringContaining("今日计划")]);
     expect(await outboxOf(daemon)).toEqual([]);
   });
 
