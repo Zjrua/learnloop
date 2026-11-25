@@ -16,6 +16,8 @@ import type { Storage, TaskId } from "@earendil-works/pi-durable";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { deriveStates, type Atom, type Graph } from "@learnloop/core";
 import {
+  INBOUND_SEEN_LIMIT,
+  InboundSeenDoc,
   OutboxDoc,
   RhythmDoc,
   ThreadRouteDoc,
@@ -73,7 +75,6 @@ const DAY_MS = 86_400_000;
 export const DEFAULT_TTL_MS = 30 * 60_000;
 /** 「来一题」按多长的碎片时间挑题 */
 const MICRO_MINUTES = 5;
-const SEEN_LIMIT = 500;
 /** 等任务安静的真实时间上限 */
 const IDLE_TIMEOUT_MS = 30_000;
 /** 一条消息送不出去时，一次比一次等得久再重试 */
@@ -463,7 +464,6 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
     );
 
   // ---- 入站 ----
-  const seen: string[] = [];
   const chatHistory = new Map<string, LlmMessage[]>();
   const CHAT_SYSTEM =
     "你是 LearnLoop 的学习助手，在聊天通道里陪学生。用中文回答，简洁直接；不确定就说不确定。" +
@@ -801,9 +801,18 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
   }
 
   async function inbound(msg: InboundMessage): Promise<void> {
-    if (seen.includes(msg.id)) return;
-    seen.push(msg.id);
-    if (seen.length > SEEN_LIMIT) seen.splice(0, seen.length - SEEN_LIMIT);
+    // 入站去重是持久的（InboundSeenDoc）：飞书会重投同一事件，进程内存里的记录一重启就没了，
+    // 同一事件会被再走一遍 Router（比如又建一道题）。先登记再处理——处理中途崩了，重启后也不会重放。
+    const seenDoc = (await harness.snapshot(InboundSeenDoc, ctx)) ?? { items: [] };
+    if (seenDoc.items.some((e) => e.id === msg.id)) return;
+    await harness.commit(
+      async (tx) => {
+        const d = await tx.doc(InboundSeenDoc);
+        d.items.push({ id: msg.id, at: new Date(nowMs()).toISOString() });
+        if (d.items.length > INBOUND_SEEN_LIMIT) d.items.splice(0, d.items.length - INBOUND_SEEN_LIMIT);
+      },
+      ctx,
+    );
     // 学生第一次从「主场」会话发来消息：记住它，主动触达以后发到这里
     if (msg.home === true) await rememberHome(msg.threadKey);
 

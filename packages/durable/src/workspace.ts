@@ -228,11 +228,32 @@ export const TutorDoc = defineDoc<TutorValue>({
   initial: (): TutorValue => ({}),
 });
 
+/** 已处理过的入站事件 id（InboundSeenDoc，全库一份，有界）：通道（飞书）会重投同一事件，
+ *  进程内存里的记录一重启就没了——同一事件会被再走一遍 Router（又建一道题）。 */
+export type SeenEntry = {
+  id: string;
+  /** 处理时刻（ISO 时间戳） */
+  at: string;
+};
+
+export type InboundSeenValue = { items: SeenEntry[] };
+
+/** 去重记录的上限：最多留这么多条，旧的挤出去（与以前的进程内上限一致） */
+export const INBOUND_SEEN_LIMIT = 500;
+
+export const InboundSeenDoc = defineDoc<InboundSeenValue>({
+  kind: "learnloop.inbound-seen",
+  version: 1,
+  scope: "session",
+  checkpointWhen: () => false,
+  initial: (): InboundSeenValue => ({ items: [] }),
+});
+
 /** learnloop 自己的 session 文档，一共这几种。daemon 启动时一次建齐（`Workspace.ensureDocs`）：
  *  库不是 daemon 独占的，终端里的命令也会用；谁第一个用到一种文档，谁就替它新建一条持久化记录。
  *  daemon 长开着的时候由终端那边来建，daemon 手里的 id 计数器就会落后（见本包的 shared-storage.ts）。
  *  新增一种文档必须登记在这里——有测试对着源码数 defineDoc 的个数。 */
-export const ALL_DOCS = [MasteryDoc, UnjudgedDoc, RhythmDoc, ThreadRouteDoc, OutboxDoc, TutorDoc] as const;
+export const ALL_DOCS = [MasteryDoc, UnjudgedDoc, RhythmDoc, ThreadRouteDoc, OutboxDoc, TutorDoc, InboundSeenDoc] as const;
 
 /** 出题时记下：这个话题在问哪道题。与题目写进发件箱在同一个 commit 里。 */
 export async function commitAsked(tx: Tx, threadKey: string, atomId: string, at: string): Promise<void> {
@@ -459,6 +480,7 @@ export class Workspace {
         await tx.doc(ThreadRouteDoc);
         await tx.doc(OutboxDoc);
         await tx.doc(TutorDoc);
+        await tx.doc(InboundSeenDoc);
       },
       this.#ctx,
     );

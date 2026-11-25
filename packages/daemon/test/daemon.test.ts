@@ -7,6 +7,7 @@ import { createSession } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { buildGraph, parseAtom } from "@learnloop/core";
 import {
+  InboundSeenDoc,
   OutboxDoc,
   RhythmDoc,
   ThreadRouteDoc,
@@ -860,6 +861,7 @@ describe("daemon 与终端里的命令共用一个库", () => {
     expect((await plain.session.snapshot(OutboxDoc, BACKGROUND_CONTEXT))).toBeDefined();
     expect((await plain.session.snapshot(UnjudgedDoc, BACKGROUND_CONTEXT))).toBeDefined();
     expect((await plain.session.snapshot(TutorDoc, BACKGROUND_CONTEXT))).toBeDefined();
+    expect((await plain.session.snapshot(InboundSeenDoc, BACKGROUND_CONTEXT))).toBeDefined();
     await plain.close();
   });
 
@@ -1011,8 +1013,33 @@ describe("daemon：重启之后", () => {
     expect(channel.texts()).toEqual(["上次没送出去的"]);
   });
 
-  it("答完题、重启之后说「讲解」：还记得刚才问的是哪道题", async () => {
-    const { open, channel, clock, tutorOpenings } = await fixture();
+  it("同一事件 id 重启后重投：不新建题、不重复判分；不同的事件 id 照常处理", async () => {
+    const { open, channel, clock } = await fixture();
+    const first = await open();
+    await first.inbound(msg("m1", "来一题"));
+    await first.inbound(msg("m2", "这是对的回答"));
+    expect(channel.texts()).toHaveLength(2);
+    await first.close();
+    daemons.pop();
+    clock.clear();
+
+    const second = await open();
+    await second.idle();
+    // 重投「来一题」的同一事件 id：不再走一遍 Router，不新建题
+    await second.inbound(msg("m1", "来一题"));
+    expect(channel.texts()).toHaveLength(2);
+    expect(await second.workspace.threadRoutes()).toEqual({});
+    // 重投「回答」的同一事件 id：不重复判分，证据条数不变
+    await second.inbound(msg("m2", "这是对的回答"));
+    expect((await second.workspace.mastery())["ka/due-a"]?.evidence).toHaveLength(2);
+    expect(channel.texts()).toHaveLength(2);
+    // 不同的事件 id 照常处理
+    await second.inbound(msg("m3", "状态"));
+    expect(channel.texts()).toHaveLength(3);
+    expect(channel.texts().at(-1)).toContain("到期复习");
+  });
+
+  it("答完题、重启之后说「讲解」：还记得刚才问的是哪道题", async () => {    const { open, channel, clock, tutorOpenings } = await fixture();
     const first = await open();
     await first.inbound(msg("q1", "来一题"));
     await first.inbound(msg("a1", "我不太清楚"));
