@@ -6,8 +6,8 @@
  *   node --experimental-strip-types eval/run.ts judge --dry-run   # 桩，不调 LLM
  */
 
-import { buildValidationSet, runJudgeValidation } from "./judge-validation.ts";
-import { cohensKappa, judgeMetrics, mcnemarExact, wilsonCi } from "./stats.ts";
+import { buildValidationSet, runJudgeValidation, stubVerdict } from "./judge-validation.ts";
+import { cohensKappa, degenerateBaseline, judgeMetrics, mcnemarExact, wilsonCi } from "./stats.ts";
 import { loadEnvFile, loadLlmConfig } from "@learnloop/agent";
 import { join } from "node:path";
 
@@ -32,22 +32,22 @@ async function judgeCmd(dryRun: boolean): Promise<void> {
   console.log(`验证集: ${samples.length} 样本（${samples.length - pos} ok + ${pos} not_ok），正类 = fail\n`);
 
   if (dryRun) {
-    // 桩：能判定"有具体数字/公式/术语"的启发式假 judge，验证管道与统计代码
-    const fake = (s: (typeof samples)[number]) => /dp\[|O\(|哈希|指针|入环|装载因子|不变量|等价/.test(s.answer);
+    // 桩：启发式假 judge（stubVerdict），验证管道与统计代码
     let tp = 0; let fp = 0; let fn = 0; let tn = 0;
     for (const s of samples) {
-      const p = fake(s);
+      const p = stubVerdict(s);
       if (!s.label && !p) tp += 1;
       else if (s.label && !p) fp += 1;
       else if (!s.label && p) fn += 1;
       else tn += 1;
     }
     const m = judgeMetrics({ tp, fp, fn, tn });
+    const baseline = degenerateBaseline(samples.map((s) => s.label));
     console.log("[dry-run 桩 judge 混淆矩阵]");
     console.log(`  tp=${tp} fp=${fp} fn=${fn} tn=${tn}`);
     console.log(`  accuracy=${m.accuracy.toFixed(2)} ci=[${m.accuracyCi[0].toFixed(2)}, ${m.accuracyCi[1].toFixed(2)}]`);
     console.log(`  precision=${m.precision.toFixed(2)} recall=${m.recall.toFixed(2)} f1=${m.f1.toFixed(2)}`);
-    console.log(`  退化基线(永远-pass): accuracy=${m.accuracy.toFixed(2)}（对照）`);
+    console.log(`  退化基线(永远-pass): accuracy=${baseline.accuracy.toFixed(2)}（对照）`);
     return;
   }
 

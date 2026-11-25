@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { runJudgeValidation, type ValSample } from "./judge-validation.ts";
-import { cohensKappa, judgeMetrics } from "./stats.ts";
+import { buildValidationSet, runJudgeValidation, stubVerdict, type ValSample } from "./judge-validation.ts";
+import { cohensKappa, degenerateBaseline, judgeMetrics } from "./stats.ts";
 
 const llm = { baseUrl: "http://llm.test/v1", apiKey: "k", model: "m" };
 
@@ -66,5 +66,29 @@ describe("runJudgeValidation（unavailable 不算误判）", () => {
   it("全部样本 unavailable → 没有可算的矩阵，抛出说明原因的错", async () => {
     stubJudge(() => "我不会判");
     await expect(runJudgeValidation(llm, samples)).rejects.toThrow(/没有已判定样本/);
+  });
+});
+
+describe("degenerateBaseline 与 dry-run 桩（两个数必须来自不同计算）", () => {
+  const validation = buildValidationSet();
+
+  it("默认验证集上永远-pass 的 accuracy = ok 样本占比（8/20 = 0.40）", () => {
+    const okRatio = validation.filter((s) => s.label).length / validation.length;
+    expect(okRatio).toBeCloseTo(0.4);
+    expect(degenerateBaseline(validation.map((s) => s.label)).accuracy).toBeCloseTo(okRatio);
+  });
+
+  it("dry-run 桩的混淆矩阵不是全 pass，accuracy ≠ 退化基线", () => {
+    let tp = 0; let fp = 0; let fn = 0; let tn = 0;
+    for (const s of validation) {
+      const p = stubVerdict(s);
+      if (!s.label && !p) tp += 1;
+      else if (s.label && !p) fp += 1;
+      else if (!s.label && p) fn += 1;
+      else tn += 1;
+    }
+    const stubAccuracy = judgeMetrics({ tp, fp, fn, tn }).accuracy;
+    const baseline = degenerateBaseline(validation.map((s) => s.label)).accuracy;
+    expect(stubAccuracy).not.toBeCloseTo(baseline);
   });
 });

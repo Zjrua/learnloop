@@ -11,7 +11,7 @@
 import type { LlmConfig } from "@learnloop/agent";
 import { chat } from "@learnloop/agent";
 import { judge } from "@learnloop/agent";
-import { cohensKappa, judgeMetrics, wilsonCi } from "./stats.ts";
+import { cohensKappa, degenerateBaseline, judgeMetrics, wilsonCi } from "./stats.ts";
 
 export type ValSample = {
   readonly id: string;
@@ -87,6 +87,12 @@ export function buildValidationSet(): ValSample[] {
   return samples;
 }
 
+/** dry-run 桩 judge：启发式假判定（作答里出现具体数字 / 公式 / 术语就当 pass）。
+ * 只验证管道与统计代码，不代表模型质量——打印时必须与退化基线分开算。 */
+export function stubVerdict(s: ValSample): boolean {
+  return /dp\[|O\(|哈希|指针|入环|装载因子|不变量|等价/.test(s.answer);
+}
+
 export type JudgeValResult = {
   /** 只统计已判定（pass / fail）的样本 */
   readonly confusion: { tp: number; fp: number; fn: number; tn: number };
@@ -142,8 +148,8 @@ export async function runJudgeValidation(
     confusion: { tp, fp, fn, tn },
     metrics: judgeMetrics({ tp, fp, fn, tn }),
     kappa: cohensKappa(labels, preds),
-    // 退化基线「永远 pass」：已判定样本里 should-fail 的全记 fn（tp + fn），should-pass 的全记 tn（fp + tn）
-    degenerateBaseline: judgeMetrics({ tp: 0, fp: 0, fn: tp + fn, tn: fp + tn }),
+    // 退化基线「永远 pass」：按已判定样本的 should-pass 标注统一计算（stats.degenerateBaseline）
+    degenerateBaseline: degenerateBaseline(rows.map((r) => r.label)),
     unavailable: unavailableIds.length,
     unavailableIds,
     samples: rows,

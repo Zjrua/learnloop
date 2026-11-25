@@ -51,6 +51,15 @@ export function judgeMetrics({ tp, fp, fn, tn }: Confusion): JudgeMetrics {
   };
 }
 
+/** 退化基线「永远 pass」：正类 = fail，全判 pass 时 should-fail 全记 fn、should-pass 全记 tn。
+ * 输入为逐样本的 should-pass 标注；dry-run 桩与真实 judge 用同一计算，不各算各的。 */
+export function degenerateBaseline(labels: readonly boolean[]): JudgeMetrics {
+  const fn = labels.filter((l) => !l).length;
+  const tn = labels.filter((l) => l).length;
+  if (fn + tn === 0) throw new Error("空样本集");
+  return judgeMetrics({ tp: 0, fp: 0, fn, tn });
+}
+
 /** Cohen's κ：两评定者一致性（judge vs 人工标注）。 */
 export function cohensKappa(a: readonly boolean[], b: readonly boolean[]): number {
   if (a.length !== b.length || a.length === 0) throw new Error("数组须等长非空");
