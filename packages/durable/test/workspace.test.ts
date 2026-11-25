@@ -4,6 +4,7 @@ import { MemoryStorage, createSession } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
   ALL_DOCS,
+  AssessorFailDoc,
   DeadLetterDoc,
   InboundSeenDoc,
   MasteryDoc,
@@ -183,6 +184,7 @@ describe("ALL_DOCS 与 ensureDocs", () => {
       (await w.session.snapshot(TutorDoc, ctx)) !== undefined,
       (await w.session.snapshot(InboundSeenDoc, ctx)) !== undefined,
       (await w.session.snapshot(DeadLetterDoc, ctx)) !== undefined,
+      (await w.session.snapshot(AssessorFailDoc, ctx)) !== undefined,
     ];
     expect(await defined()).toEqual(ALL_DOCS.map(() => true));
     expect((await w.mastery())["ka/a"]?.evidence).toHaveLength(1);

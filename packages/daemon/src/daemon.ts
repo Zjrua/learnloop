@@ -16,8 +16,10 @@ import type { Storage, TaskId } from "@earendil-works/pi-durable";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { deriveStates, type Atom, type Graph } from "@learnloop/core";
 import {
+  ASSESSOR_FAIL_LIMIT,
   DEAD_LETTER_LIMIT,
   INBOUND_SEEN_LIMIT,
+  AssessorFailDoc,
   DeadLetterDoc,
   InboundSeenDoc,
   OutboxDoc,
@@ -25,6 +27,7 @@ import {
   ThreadRouteDoc,
   Workspace,
   cardAsText,
+  type AssessorFailValue,
   type DeadLetter,
   type DeadLetterValue,
   type MasteryValue,
@@ -188,7 +191,13 @@ function composePlan(graph: Graph, mastery: MasteryValue): string {
   return lines.join("\n");
 }
 
-function composeStatus(graph: Graph, mastery: MasteryValue, unjudged: UnjudgedValue, dead: DeadLetterValue): string {
+function composeStatus(
+  graph: Graph,
+  mastery: MasteryValue,
+  unjudged: UnjudgedValue,
+  dead: DeadLetterValue,
+  assessorFails: AssessorFailValue,
+): string {
   const states = deriveStates(graph, directOf(mastery));
   const counts = { done: 0, learning: 0, ready: 0, locked: 0 };
   for (const s of states.values()) counts[s] += 1;
@@ -198,11 +207,12 @@ function composeStatus(graph: Graph, mastery: MasteryValue, unjudged: UnjudgedVa
     return s !== undefined && s.dueInDays <= 0;
   }).length;
   const unjudgedCount = Object.values(unjudged).reduce((n, entries) => n + entries.length, 0);
-  // 丢信为 0 时不占版面（健康态不吵人，与「未判定」同一行的排法）
-  const deadNote = dead.items.length > 0 ? ` · 丢信 ${dead.items.length} 条` : "";
+  // 丢信 / 评估器故障的留痕合计一行，为 0 时不占版面（健康态不吵人）
+  const traces = dead.items.length + assessorFails.items.length;
+  const traceNote = traces > 0 ? ` · 丢信/留痕 ${traces} 条` : "";
   return [
     `📊 ${graph.atoms.size} 原子 — ✅${counts.done} 🔥${counts.learning} ▶️${counts.ready} 🔒${counts.locked}`,
-    `今日计划: ${plan.suggested.length > 0 ? plan.suggested.map((p) => p.line).join(", ") : "无"} · 到期复习 ${due} 个 · 未判定 ${unjudgedCount} 项${deadNote}`,
+    `今日计划: ${plan.suggested.length > 0 ? plan.suggested.map((p) => p.line).join(", ") : "无"} · 到期复习 ${due} 个 · 未判定 ${unjudgedCount} 项${traceNote}`,
   ].join("\n");
 }
 
@@ -733,6 +743,19 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
   async function process(threadKey: string, text: string, rerouted: boolean, viaVoice: boolean): Promise<TaskId | undefined> {
     const open = (await workspace.threadRoutes())[threadKey];
     const decision = await route(deps.assessor, { text, hasAudio: false, asked: open !== undefined });
+    // 评估器故障后降级成 chat：留痕一条（不进 UnjudgedDoc——那是判分故障、按原子归档的，语义不同），
+    // 学生照常收到问答回复，不是静默
+    const degraded = decision.action === "accept" ? decision.degraded : undefined;
+    if (degraded !== undefined) {
+      await harness.commit(
+        async (tx) => {
+          const d = await tx.doc(AssessorFailDoc);
+          d.items.push({ at: new Date(nowMs()).toISOString(), reason: degraded, text: text.slice(0, 100) });
+          if (d.items.length > ASSESSOR_FAIL_LIMIT) d.items.splice(0, d.items.length - ASSESSOR_FAIL_LIMIT);
+        },
+        ctx,
+      );
+    }
 
     if (decision.action === "attach") {
       const taskId = open!.taskId as TaskId;
@@ -764,7 +787,13 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
       case "status":
         await say(
           threadKey,
-          composeStatus(options.graph, await workspace.mastery(), await workspace.unjudged(), await workspace.deadLetters()),
+          composeStatus(
+            options.graph,
+            await workspace.mastery(),
+            await workspace.unjudged(),
+            await workspace.deadLetters(),
+            await workspace.assessorFailures(),
+          ),
         );
         break;
       case "stop":

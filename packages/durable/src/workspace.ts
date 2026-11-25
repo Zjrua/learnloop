@@ -279,6 +279,27 @@ export const DeadLetterDoc = defineDoc<DeadLetterValue>({
   initial: (): DeadLetterValue => ({ items: [] }),
 });
 
+/** 评估器（Assessor）故障留痕（AssessorFailDoc，全库一份，有界）：解析失败或调用异常
+ *  以前静默降级 chat，没有任何记录。不进 UnjudgedDoc——那是判分故障、按原子归档的，语义不同。 */
+export type AssessorFailure = {
+  at: string; // ISO 时间戳
+  reason: "model_error" | "unparsed";
+  /** 学生消息的前 100 字 */
+  text: string;
+};
+
+export type AssessorFailValue = { items: AssessorFailure[] };
+
+export const ASSESSOR_FAIL_LIMIT = 50;
+
+export const AssessorFailDoc = defineDoc<AssessorFailValue>({
+  kind: "learnloop.assessor-failures",
+  version: 1,
+  scope: "session",
+  checkpointWhen: () => false,
+  initial: (): AssessorFailValue => ({ items: [] }),
+});
+
 /** learnloop 自己的 session 文档，一共这几种。daemon 启动时一次建齐（`Workspace.ensureDocs`）：
  *  库不是 daemon 独占的，终端里的命令也会用；谁第一个用到一种文档，谁就替它新建一条持久化记录。
  *  daemon 长开着的时候由终端那边来建，daemon 手里的 id 计数器就会落后（见本包的 shared-storage.ts）。
@@ -292,6 +313,7 @@ export const ALL_DOCS = [
   TutorDoc,
   InboundSeenDoc,
   DeadLetterDoc,
+  AssessorFailDoc,
 ] as const;
 
 /** 出题时记下：这个话题在问哪道题。与题目写进发件箱在同一个 commit 里。 */
@@ -521,6 +543,7 @@ export class Workspace {
         await tx.doc(TutorDoc);
         await tx.doc(InboundSeenDoc);
         await tx.doc(DeadLetterDoc);
+        await tx.doc(AssessorFailDoc);
       },
       this.#ctx,
     );
@@ -534,6 +557,11 @@ export class Workspace {
   /** 发件箱里被放弃的消息留痕（丢信）。 */
   async deadLetters(): Promise<DeadLetterValue> {
     return (await this.session.snapshot(DeadLetterDoc, this.#ctx)) ?? { items: [] };
+  }
+
+  /** 评估器故障留痕（不进 UnjudgedDoc：那是判分故障、按原子归档的，语义不同）。 */
+  async assessorFailures(): Promise<AssessorFailValue> {
+    return (await this.session.snapshot(AssessorFailDoc, this.#ctx)) ?? { items: [] };
   }
 
   async close(): Promise<void> {

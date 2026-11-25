@@ -21,7 +21,14 @@ export type Intent =
 
 export type Decision =
   | { readonly action: "attach"; readonly reason: string }
-  | { readonly action: "accept"; readonly worker: WorkerKind; readonly intent: Intent; readonly reason: string }
+  | {
+      readonly action: "accept";
+      readonly worker: WorkerKind;
+      readonly intent: Intent;
+      readonly reason: string;
+      /** 评估器（Assessor）故障后降级成 chat 时的留痕原因：daemon 记一条，不静默 */
+      readonly degraded?: "model_error" | "unparsed";
+    }
   | { readonly action: "ignore"; readonly reason: string };
 
 export type RouterInput = {
@@ -32,7 +39,12 @@ export type RouterInput = {
 };
 
 /** 模型的四分类：learn = 想学、想弄懂（交给陪学）；practice = 想做题、被考。 */
-export type Assessment = { readonly intent: "learn" | "practice" | "chat" | "ignore"; readonly reason: string };
+export type Assessment = {
+  readonly intent: "learn" | "practice" | "chat" | "ignore";
+  readonly reason: string;
+  /** 故障降级（仍回 chat）时的留痕原因：调用异常 / 解析不出 */
+  readonly degraded?: "model_error" | "unparsed";
+};
 export type Assessor = (text: string) => Promise<Assessment>;
 
 const URL_RE = /https?:\/\/[^\s<>"'）)\]]+/;
@@ -148,5 +160,11 @@ export async function route(assessor: Assessor, input: RouterInput): Promise<Dec
     return { action: "accept", worker: "learn", intent: { kind: "micro" }, reason: a.reason };
   }
   if (a.intent === "ignore") return { action: "ignore", reason: a.reason };
-  return { action: "accept", worker: "chat", intent: { kind: "chat" }, reason: a.reason };
+  return {
+    action: "accept",
+    worker: "chat",
+    intent: { kind: "chat" },
+    reason: a.reason,
+    ...(a.degraded === undefined ? {} : { degraded: a.degraded }),
+  };
 }

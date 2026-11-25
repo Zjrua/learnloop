@@ -7,6 +7,7 @@ import { createSession } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { buildGraph, parseAtom } from "@learnloop/core";
 import {
+  AssessorFailDoc,
   DeadLetterDoc,
   InboundSeenDoc,
   OutboxDoc,
@@ -24,6 +25,7 @@ import { openWritable } from "../../cli/src/shared.ts";
 import { MAX_SEND_ATTEMPTS, SEND_TIMEOUT_MS, startDaemon, type Daemon } from "../src/daemon.ts";
 import type { Channel, InboundMessage } from "../src/channel.ts";
 import { IGNORED_COOLDOWN_MS, SETTLE_GRACE_MS } from "../src/rhythm.ts";
+import type { Assessor } from "../src/router.ts";
 import { MicroCheck } from "../src/tasks.ts";
 
 /** 假时钟：时间只在 advance() 时流动，定时器到点才触发。 */
@@ -119,8 +121,8 @@ async function fixture(): Promise<{
   logs: string[];
   /** 发件箱送失败后的重试定时器（默认实现是 setTimeout；这里由 fire() 手动触发） */
   retry: { armed(): number; fire(): Promise<number | undefined> };
-  /** voice：none = 没配语音识别；否则是转写桩 */
-  open(opts?: { unknownHome?: boolean; ttlMs?: number; voice?: VoiceStub }): Promise<Daemon>;
+  /** voice：none = 没配语音识别；否则是转写桩。assessor：默认的意图桩之外可以按用例覆盖 */
+  open(opts?: { unknownHome?: boolean; ttlMs?: number; voice?: VoiceStub; assessor?: Assessor }): Promise<Daemon>;
   /** 问答每次收到的消息（含 system） */
   chatInputs: readonly (readonly LlmMessage[])[];
   /** 陪学开场每次收到的：讲哪个原子、带着什么上下文 */
@@ -163,7 +165,7 @@ async function fixture(): Promise<{
     },
   };
 
-  const open = async (opts: { unknownHome?: boolean; ttlMs?: number; voice?: VoiceStub } = {}): Promise<Daemon> => {
+  const open = async (opts: { unknownHome?: boolean; ttlMs?: number; voice?: VoiceStub; assessor?: Assessor } = {}): Promise<Daemon> => {
     const voice: VoiceStub = opts.voice ?? VOICE_STUB;
     const daemon = await startDaemon({
       db,
@@ -182,7 +184,7 @@ async function fixture(): Promise<{
           chatInputs.push([...messages]);
           return `答：${messages.at(-1)?.content ?? ""}`;
         },
-        assessor: async (text) => ({ intent: text.includes("学") ? "learn" : "chat", reason: "stub" }),
+        assessor: opts.assessor ?? (async (text) => ({ intent: text.includes("学") ? "learn" : "chat", reason: "stub" })),
         ingest: async (url) => `已拆解 ${url}`,
         tutorOpening: async (atom, opening) => {
           tutorOpenings.push({ atom: atom.id, opening });
@@ -350,6 +352,22 @@ describe("daemon：学生主动来（不受门禁约束）", () => {
     await daemon.inbound(msg("m1", "https://example.com/p/1"));
     await daemon.inbound(msg("m2", "哈希表为什么平均 O(1)"));
     expect(channel.texts()).toEqual(["已拆解 https://example.com/p/1", expect.stringContaining("答：哈希表为什么平均 O(1)")]);
+  });
+
+  it("评估器故障：降级为问答回复并留痕，不静默", async () => {
+    const { open, channel } = await fixture();
+    const daemon = await open({ assessor: async () => ({ intent: "chat", reason: "stub", degraded: "model_error" }) });
+    await daemon.inbound(msg("m1", "哈希表为什么平均 O(1)"));
+    // 学生照常收到 chat 的回复
+    expect(channel.texts()).toEqual([expect.stringContaining("答：哈希表为什么平均 O(1)")]);
+    // 留痕一条：什么时候、什么原因、说的是什么
+    const fails = (await daemon.workspace.assessorFailures()).items;
+    expect(fails).toHaveLength(1);
+    expect(fails[0]).toMatchObject({ reason: "model_error" });
+    expect(fails[0]?.text).toContain("哈希表为什么平均 O(1)");
+    // status 里并入「丢信/留痕」那行的计数
+    await daemon.inbound(msg("m2", "状态"));
+    expect(channel.texts().at(-1)).toContain("丢信/留痕 1 条");
   });
 
   it("出题后的反问不当回答送去判分：不落证据、题继续等；真作答照常判分", async () => {
@@ -802,7 +820,7 @@ describe("daemon：发件箱投递", () => {
     expect(channel.texts()).toEqual([expect.stringContaining("到期 A")]);
     // status 里也看得到丢了信
     await daemon.inbound(msg("m9", "状态"));
-    expect(channel.texts().at(-1)).toContain("丢信 1 条");
+    expect(channel.texts().at(-1)).toContain("丢信/留痕 1 条");
   });
 
   it("题目没送到就到了时限：同样记成「没送到」，题目撤回、话题解绑", async () => {
@@ -970,6 +988,7 @@ describe("daemon 与终端里的命令共用一个库", () => {
     expect((await plain.session.snapshot(TutorDoc, BACKGROUND_CONTEXT))).toBeDefined();
     expect((await plain.session.snapshot(InboundSeenDoc, BACKGROUND_CONTEXT))).toBeDefined();
     expect((await plain.session.snapshot(DeadLetterDoc, BACKGROUND_CONTEXT))).toBeDefined();
+    expect((await plain.session.snapshot(AssessorFailDoc, BACKGROUND_CONTEXT))).toBeDefined();
     await plain.close();
   });
 
