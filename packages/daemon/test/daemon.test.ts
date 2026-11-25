@@ -23,7 +23,7 @@ import {
 } from "@learnloop/durable";
 import type { JudgeResult, LlmConfig, LlmMessage, TutorOpening } from "@learnloop/agent";
 import { openWritable } from "../../cli/src/shared.ts";
-import { MAX_SEND_ATTEMPTS, SEND_TIMEOUT_MS, startDaemon, type Daemon } from "../src/daemon.ts";
+import { MAX_SEND_ATTEMPTS, SEND_TIMEOUT_MS, startDaemon, type Daemon, type DaemonDeps } from "../src/daemon.ts";
 import type { Channel, InboundMessage } from "../src/channel.ts";
 import { IGNORED_COOLDOWN_MS, SETTLE_GRACE_MS } from "../src/rhythm.ts";
 import type { Assessor } from "../src/router.ts";
@@ -130,6 +130,8 @@ async function fixture(): Promise<{
     voice?: VoiceStub;
     assessor?: Assessor;
     storage?: Storage;
+    /** 最后合进去的依赖覆盖（比如让陪学答疑停在半路） */
+    overrides?: Partial<DaemonDeps>;
   }): Promise<Daemon>;
   /** 问答每次收到的消息（含 system） */
   chatInputs: readonly (readonly LlmMessage[])[];
@@ -174,7 +176,9 @@ async function fixture(): Promise<{
     },
   };
 
-  const open = async (opts: { unknownHome?: boolean; ttlMs?: number; voice?: VoiceStub; assessor?: Assessor; storage?: Storage } = {}): Promise<Daemon> => {
+  const open = async (
+    opts: { unknownHome?: boolean; ttlMs?: number; voice?: VoiceStub; assessor?: Assessor; storage?: Storage; overrides?: Partial<DaemonDeps> } = {},
+  ): Promise<Daemon> => {
     const voice: VoiceStub = opts.voice ?? VOICE_STUB;
     const daemon = await startDaemon({
       db,
@@ -205,6 +209,7 @@ async function fixture(): Promise<{
           return `答疑 ${atom.title}：${asked}`;
         },
         ...(voice === "none" ? {} : { transcriber: voice }),
+        ...opts.overrides,
       },
       setRetryTimer: (cb, delayMs) => {
         const timer = { cb: () => {
@@ -1430,5 +1435,82 @@ describe("daemon：入站去重是两段式的（登记 → 处理 → 标 done�
     expect(await second.workspace.threadRoutes()).toMatchObject({ [THREAD]: { atomId: "ka/due-a" } });
     await second.inbound(msg("a1", "对的"));
     expect(channel.texts().at(-1)).toContain("✅ 答对了");
+  });
+});
+
+describe("daemon：陪学与调度器交叠", () => {
+  it("导师还在回话时调度器出了新题：新题保留、旧陪学不盖上去；重启后也不复活", async () => {
+    const { open, channel, clock, tutorOpenings } = await fixture();
+    // 导师这次回话停在半路：等调度器出了题再放行
+    let followUps = 0;
+    let entered: () => void = () => {};
+    let release: () => void = () => {};
+    const inTurn = new Promise<void>((r) => {
+      entered = r;
+    });
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const daemon = await open({
+      overrides: {
+        tutorFollowUp: async (atom, history, asked, _masteryLine, summary) => {
+          void [history, summary];
+          followUps += 1;
+          entered();
+          await gate;
+          return `答疑 ${atom.title}：${asked}`;
+        },
+      },
+    });
+    // 调度器（observe）记完一次影子决策后睡到影子题超时；那之后切 auto，它一醒就会推
+    await clock.advance(0);
+    await daemon.idle();
+    await daemon.workspace.setRhythm({ mode: "auto" });
+    const wakeAt = clock.now() + TTL + SETTLE_GRACE_MS;
+
+    await daemon.inbound(msg("q1", "来一题"));
+    await daemon.inbound(msg("a1", "我不太清楚"));
+    await daemon.inbound(msg("s1", "讲解"));
+    expect(tutorOpenings).toHaveLength(1);
+    expect((await daemon.workspace.tutorMemory())[THREAD]?.session).toBeDefined();
+
+    // 学生追问，导师还在回话（停在半路）
+    const turn = daemon.inbound(msg("f1", "那第二步是为什么？"));
+    await inTurn;
+
+    // 这时调度器醒了，出一道新题
+    await clock.advanceTo(wakeAt + 1);
+    await daemon.idle();
+    await daemon.flush();
+    const fresh = (await daemon.workspace.threadRoutes())[THREAD];
+    expect(fresh).toMatchObject({ atomId: "ka/due-a" });
+    const askedAfter = (await daemon.workspace.tutorMemory())[THREAD]?.askedAt;
+    expect(askedAfter).toBeDefined();
+    expect((await daemon.workspace.tutorMemory())[THREAD]?.session).toBeUndefined();
+    expect(channel.texts().at(-1)).toContain("到期 A");
+
+    // 导师回话到了：这段旧陪学已经过去，不写回去
+    release();
+    await turn;
+    const memory = (await daemon.workspace.tutorMemory())[THREAD];
+    expect(memory).toMatchObject({ atomId: "ka/due-a", askedAt: askedAfter });
+    expect(memory?.session).toBeUndefined();
+    // 新题还在等着
+    expect((await daemon.workspace.threadRoutes())[THREAD]?.taskId).toBe(fresh?.taskId);
+    expect(channel.texts().at(-1)).toBe("答疑 到期 A：那第二步是为什么？");
+
+    // 重启：旧陪学不复活
+    await daemon.close();
+    daemons.pop();
+    clock.clear();
+    const second = await open();
+    await second.idle();
+    expect((await second.workspace.tutorMemory())[THREAD]).toEqual(memory);
+    await second.inbound(msg("a2", "这是对的"));
+    expect(channel.texts().at(-1)).toContain("✅ 答对了");
+    // 新题答完之后随便聊一句：走的是普通问答，不是陪学答疑
+    await second.inbound(msg("c1", "随便聊聊"));
+    expect(channel.texts().at(-1)).toBe("答：随便聊聊");
+    expect(followUps).toBe(1);
   });
 });

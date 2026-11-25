@@ -637,9 +637,11 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
     });
   }
 
-  /** 陪学状态写回 TutorDoc（history + 摘要，一个 commit）：重启后这段陪学还在。题目记忆保留。 */
+  /** 陪学状态写回 TutorDoc（history + 摘要，一个 commit）：重启后这段陪学还在。题目记忆保留。
+   *  底稿（这个话题上最近问的题）在提交里读：提交外读了、提交里整条盖回去的话，其间调度器记下的新题
+   *  就被旧值盖掉了。这个话题在陪学开始之后又出过题（多半是调度器推的）的话，这段陪学已经过去了，
+   *  不写——回话照发，只是不把它盖到新题上。 */
   async function saveTutoring(threadKey: string, t: Tutoring): Promise<void> {
-    const prev = (await workspace.tutorMemory())[threadKey];
     const startedAt = new Date(t.startedAt).toISOString();
     // 陪学历史只有 user/assistant 两态（开场与追问都是成对的师生轮），收窄存进 TutorDoc
     const session: TutorSession = {
@@ -650,15 +652,20 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
       summarizedUpTo: t.summary.summarizedUpTo,
       baseOffset: t.baseOffset,
     };
-    await harness.commit(async (tx) => {
+    const saved = await harness.commit(async (tx) => {
       const doc = await tx.doc(TutorDoc);
+      const prev = doc[threadKey];
+      // 真的「最近问的题」比这段陪学开始得晚：陪学已经过去了（陪学落点 sessionOnly 不是真的题，不算）
+      if (prev !== undefined && prev.sessionOnly !== true && Date.parse(prev.askedAt) > t.startedAt) return false;
       // 话题上从没问过题的（开门就「讲解 X」）、或上一条也是陪学落点：条目记成陪学落点
       // （sessionOnly）——它不是真的「最近问的题」，不参与「讲讲这一块」的指代
       doc[threadKey] =
         prev === undefined || prev.sessionOnly === true
           ? { atomId: t.atom.id, askedAt: startedAt, sessionOnly: true, session }
           : { ...prev, session };
+      return true;
     }, ctx);
+    if (!saved) tutoring.delete(threadKey);
   }
 
   /** 结束一段陪学：清掉 TutorDoc 里的 session 字段，题目记忆保留。 */
