@@ -1074,10 +1074,11 @@ describe("daemon 与终端里的命令共用一个库", () => {
     await expect(daemon.workspace.session.closed).resolves.toMatchObject({ kind: "closed" });
   });
 
-  it("同一个库同一时刻只能有一个 daemon：第二个起不来，并说清楚是谁占着", async () => {
+  it("同一个库同一时刻只能有一个 daemon：第二个起不来（报错说的是被另一个 daemon 挡了，不带 PID），第一个关掉之后就能起", async () => {
+    // open() 不注入 storage：startDaemon 真的认领库旁边的锁、真的开业务库
     const { open } = await fixture();
     const first = await open();
-    await expect(open()).rejects.toThrow(/另一个 daemon 正在用这个库/);
+    await expect(open()).rejects.toThrow("另一个 daemon 正在用这个库。一个库同一时刻只能有一个 daemon。");
     await first.close();
     daemons.pop();
     await open(); // 第一个关掉之后就能起了

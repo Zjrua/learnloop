@@ -261,7 +261,7 @@ function makeDeps(options: DaemonOptions): DaemonDeps {
 export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   const ctx = BACKGROUND_CONTEXT;
   if (options.storage === undefined) await mkdir(dirname(options.db), { recursive: true });
-  // 同一个库同一时刻只能有一个 daemon，用库旁边的锁文件认 PID。测试里传入现成的存储，不认领。
+  // 同一个库同一时刻只能有一个 daemon，用库旁边的独立锁库（IMMEDIATE 事务）。测试里传入现成的存储，不认领。
   const lock = options.storage === undefined ? await acquireDaemonLock(options.db) : undefined;
   const registry = createRegistry();
   registry.install(LoopTasks);

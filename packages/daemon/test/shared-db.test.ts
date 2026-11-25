@@ -1,21 +1,23 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
-import { execFile, spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { DatabaseSync } from "node:sqlite";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createSession, type Storage } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { GRACE_MS, HEARTBEAT_MS, acquireDaemonLock, nextIdInDb, sharingIds, type DaemonLockOptions } from "../src/shared-db.ts";
+import { acquireDaemonLock, nextIdInDb, sharingIds } from "../src/shared-db.ts";
 import { openSharedStorage } from "@learnloop/durable";
 
 const ctx = BACKGROUND_CONTEXT;
 const dirs: string[] = [];
-/** 测试里起过的「别的进程」，afterEach 里收掉 */
-const children: { pid: number; stop(): void }[] = [];
-afterEach(() => {
-  for (const c of children.splice(0)) c.stop();
+/** 测试里起过的子进程，afterEach 里收掉 */
+const children: ChildProcess[] = [];
+afterEach(async () => {
+  // 先收进程、后删目录：还在起动的子进程不会往已经删掉的目录里建锁库
+  for (const child of children.splice(0)) await stop(child);
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 const tempDb = (): string => {
@@ -77,7 +79,7 @@ describe("共用一个库：id 计数器", () => {
     await b.session.close(ctx);
   });
 
-  it("openSharedStorage 出的存储同样不撞号：另一个进程新建了记录之后，这边再发 id 不撞", async () => {
+  it("openSharedStorage 出的存储同样不撞号：另一个进程新建了记录之后，这边再发 id 不撞号", async () => {
     const db = tempDb();
     // daemon / CLI 的 openWritable / scripts 实际用的打开方式：包好 sharingIds 的存储
     const daemon = createSession(await openSharedStorage(db));
@@ -92,267 +94,341 @@ describe("共用一个库：id 计数器", () => {
   });
 });
 
-/** 一个已经退出的进程的 PID */
-const deadPid = (): number | undefined =>
-  spawnSync(process.execPath, ["-e", ""], { cwd: fileURLToPath(new URL("../../", import.meta.url)) }).pid;
-
-/** 一个活着的「别的进程」：什么都不干，等着被收掉。 */
-function liveProcess(): { pid: number; stop(): void } {
-  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
-  const proc = { pid: child.pid ?? -1, stop: () => child.kill() };
-  children.push(proc);
-  return proc;
+/** 收掉一个子进程：关掉它的 stdin（持有者借此 release、自己退出），三秒还不走就 SIGKILL。等它退出。 */
+function stop(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    const kill = setTimeout(() => child.kill("SIGKILL"), 3_000);
+    child.once("close", () => {
+      clearTimeout(kill);
+      resolve();
+    });
+    child.stdin?.end();
+  });
 }
 
-/** 假时钟 + 挂在它上面的心跳定时器：advance() 把钟拨过去，到点的心跳照常触发（按周期续上）。 */
-function fakeClock() {
-  let t = Date.now();
-  const timers: { next: number; every: number; cb: () => void }[] = [];
+/** 一个子进程跑完的结果：退出码、stdout、stderr */
+type Ran = { readonly code: number | null; readonly stdout: string; readonly stderr: string };
+
+/** 起一个真子进程跑 script（ESM，顶层 await 可用），收它的 stdout / stderr / 退出码。
+ *  endInput：一起动就关掉它的 stdin——给只该输的竞争者用：万一它认领成了，也会立刻放掉、退出，不会吊住测试。 */
+function startChild(
+  script: string,
+  args: readonly string[],
+  endInput = false,
+): { child: ChildProcess; done: Promise<Ran>; says(text: string): Promise<void> } {
+  const child = spawn(
+    process.execPath,
+    ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", script, ...args],
+    { stdio: ["pipe", "pipe", "pipe"] },
+  );
+  children.push(child);
+  let stdout = "";
+  let stderr = "";
+  let spoken: () => void = () => {};
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => {
+    stdout += chunk;
+    spoken();
+  });
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk: string) => {
+    stderr += chunk;
+  });
+  // close 而不是 exit：进程退了，输出也收齐了
+  const done = new Promise<Ran>((resolve) => child.once("close", (code) => resolve({ code, stdout, stderr })));
   return {
-    now: (): number => t,
-    options: {
-      now: (): number => t,
-      setInterval: (cb: () => void, delayMs: number) => {
-        const timer = { next: t + delayMs, every: delayMs, cb };
-        timers.push(timer);
-        return timer;
-      },
-      clearInterval: (handle: unknown) => {
-        const i = timers.indexOf(handle as (typeof timers)[number]);
-        if (i >= 0) timers.splice(i, 1);
-      },
-    } satisfies DaemonLockOptions,
-    /** 拨动时钟；返回这段时间里触发的心跳次数 */
-    advance(ms: number): number {
-      const until = t + ms;
-      let fired = 0;
-      for (let guard = 0; guard < 1000; guard++) {
-        const next = timers.filter((x) => x.next <= until).sort((a, b) => a.next - b.next)[0];
-        if (next === undefined) break;
-        t = Math.max(t, next.next);
-        next.next += next.every;
-        next.cb();
-        fired += 1;
-      }
-      t = until;
-      return fired;
-    },
+    child,
+    done,
+    /** 等它在 stdout 上说出 text；没说就退了，按失败处理 */
+    says: (text) =>
+      new Promise<void>((resolve, reject) => {
+        const check = (): void => {
+          if (stdout.includes(text)) resolve();
+        };
+        spoken = check;
+        check();
+        void done.then((ran) => reject(new Error(`子进程没等到「${text}」就退出了（退出码 ${ran.code}）：${ran.stderr.trim()}`)));
+      }),
   };
 }
 
-const lockPath = (db: string): string => `${db}.daemon.lock`;
-const lockOf = (db: string): { pid?: unknown; at?: unknown } => JSON.parse(readFileSync(lockPath(db), "utf8"));
-/** 写一份锁文件，mtime 拨到 ageMs 之前（按假时钟） */
-const writeLock = (db: string, body: string, clock: ReturnType<typeof fakeClock>, ageMs: number): void => {
-  writeFileSync(lockPath(db), body, "utf8");
-  const sec = (clock.now() - ageMs) / 1000;
-  utimesSync(lockPath(db), sec, sec);
-};
-const mtimeOf = (db: string): number => statSync(lockPath(db)).mtimeMs;
+const MODULE = new URL("../src/shared-db.ts", import.meta.url).href;
+const lockFile = (db: string): string => `${db}.daemon.lock.sqlite`;
+const legacyLockFile = (db: string): string => `${db}.daemon.lock`;
+/** 目录里跟锁有关的东西（名字里带 daemon.lock 的文件） */
+const lockEntries = (db: string): string[] => readdirSync(dirname(db)).filter((f) => f.includes("daemon.lock"));
+const acquired = (ran: Ran): boolean => ran.stdout.includes("ACQUIRED");
+const journalFile = (db: string): string => `${lockFile(db)}-journal`;
+/** 被挡下的进程报的话：整个一句，中间没有 PID（持有者那一行没提交，被挡的读不到是谁） */
+const BUSY = "另一个 daemon 正在用这个库。一个库同一时刻只能有一个 daemon。";
+/** 锁库里那张单行表（acquireDaemonLock 认领时建的） */
+const HOLDER = "holder (id INTEGER PRIMARY KEY CHECK (id = 1), pid INTEGER NOT NULL, started_at TEXT NOT NULL)";
+/** 一个子进程被挡下了：没认领成，以 2 退出，说的是被另一个 daemon 挡了 */
+function expectBlocked(ran: Ran): void {
+  expect(acquired(ran)).toBe(false);
+  expect(ran.code).toBe(2);
+  expect(ran.stderr).toContain(BUSY);
+  expect(ran.stderr).not.toContain("PID");
+}
 
-describe("一个库一个 daemon（锁文件）", () => {
-  it("同一个库认领两次：第二次被挡下，并说清楚是谁占着；放掉之后就能再认领", async () => {
+/** 子进程脚本：认领 db。成了就停住等 stdin 关闭（关了就 release、退出）；不成就把原因写到 stderr、以 2 退出。
+ *  synced：先把模块加载完，等到 t0 这一毫秒再冲进 acquireDaemonLock——多个进程同一刻抢。 */
+const claimScript = (synced: boolean): string => `
+  const [db, module, t0] = process.argv.slice(1);
+  const { acquireDaemonLock } = await import(module);
+  ${
+    synced
+      ? `
+  const wait = Number(t0) - Date.now();
+  if (wait > 40) await new Promise((r) => setTimeout(r, wait - 30));
+  while (Date.now() < Number(t0)) {}
+  `
+      : ""
+  }
+  try {
+    const lock = await acquireDaemonLock(db);
+    process.stdout.write("ACQUIRED\\n");
+    process.stdin.resume();
+    process.stdin.on("end", async () => {
+      await lock.release();
+      process.exit(0);
+    });
+  } catch (e) {
+    // 写出去之后再退：退得太快，原因会丢
+    process.stderr.write(String(e.message) + "\\n", () => process.exit(2));
+  }
+`;
+
+/** count 个真进程等到同一毫秒一起认领 db：赢的停住等 stdin，输的报了原因就退出。等输的都退了、赢的也报了之后把赢的收掉
+ *  （关它的 stdin → 它 release 后自己退出），交回每个进程的结果。 */
+async function race(db: string, count: number): Promise<Ran[]> {
+  const t0 = Date.now() + 3_000;
+  const racers = Array.from({ length: count }, () => startChild(claimScript(true), [db, MODULE, String(t0)]));
+  const winners = await Promise.all(racers.map((r) => r.says("ACQUIRED").then(() => r.child, () => undefined)));
+  for (const child of winners) child?.stdin?.end();
+  return Promise.all(racers.map((r) => r.done));
+}
+
+describe("一个库一个 daemon（独立锁库上的 IMMEDIATE 事务）", () => {
+  it("同一个库认领两次：第二次被挡下（报错不带 PID）；放掉之后就能再认领", async () => {
     const db = tempDb();
     const first = await acquireDaemonLock(db);
-    await expect(acquireDaemonLock(db)).rejects.toThrow(new RegExp(`另一个 daemon 正在用这个库（PID ${process.pid}`));
+    await expect(acquireDaemonLock(db)).rejects.toThrow(BUSY);
+    // 被挡下的那一次开过、关过几个连接：没把持有者的锁带掉——别的进程照样被挡
+    expectBlocked(await startChild(claimScript(false), [db, MODULE], true).done);
+
     await first.release();
     const second = await acquireDaemonLock(db);
     await second.release();
-    // 放两次不报错，锁文件也没留下
+    // 放两次不报错
     await second.release();
-    await expect(acquireDaemonLock(db)).resolves.toBeDefined();
-  });
-
-  it("持有者已经不在了，或锁文件坏了：过了宽限期就接管", async () => {
-    const db = tempDb();
-    const clock = fakeClock();
-    // 一个已经退出的进程的 PID：锁文件刚断气时先等一等（见下一个用例），过了宽限期就接管
-    writeLock(db, JSON.stringify({ pid: deadPid(), at: "2026-11-24T00:00:00.000Z" }), clock, GRACE_MS + 1_000);
-    const taken = await acquireDaemonLock(db, clock.options);
-    expect(lockOf(db).pid).toBe(process.pid);
-    await taken.release();
-
-    writeLock(db, "not json", clock, GRACE_MS + 1_000);
-    const repaired = await acquireDaemonLock(db, clock.options);
-    await repaired.release();
-    expect(existsSync(lockPath(db))).toBe(false);
-  });
-
-  it("两个 daemon 同时抢同一个库：恰好一个认领成功，另一个立刻被挡下", async () => {
-    const db = tempDb();
-    // 以前是「先读一眼、再写临时文件、rename 过去」：两边都读到没人持有，两个 rename 都成功，两个 daemon 都起来了。
-    // 认领必须是原子的——抢不到的那一方在创建这一步就输。
-    const results = await Promise.allSettled([acquireDaemonLock(db), acquireDaemonLock(db)]);
-    const ok = results.filter((r) => r.status === "fulfilled");
-    const no = results.filter((r) => r.status === "rejected") as PromiseRejectedResult[];
-    expect(ok).toHaveLength(1);
-    expect(no).toHaveLength(1);
-    expect((no[0]!.reason as Error).message).toContain("另一个 daemon");
-    // 败方从头到尾没拿到锁，胜方的锁完好无损：放掉之后还能再认领
-    const winner = (ok[0] as PromiseFulfilledResult<Awaited<ReturnType<typeof acquireDaemonLock>>>).value;
-    await winner.release();
-    await expect(acquireDaemonLock(db)).resolves.toBeDefined();
-  });
-
-  it("锁被别人接管之后，前任晚到的 release 不动它", async () => {
-    const db = tempDb();
-    const clock = fakeClock();
-    // A 认领了锁；之后 A 的进程没了，B 接管（真的接管一次：锁文件里换成 B 的凭据）
-    const a = await acquireDaemonLock(db, clock.options);
-    writeLock(db, JSON.stringify({ pid: deadPid(), at: "2026-11-25T00:00:00.000Z" }), clock, GRACE_MS + 1_000);
-    const b = await acquireDaemonLock(db, clock.options);
-    const bLock = readFileSync(lockPath(db), "utf8");
-    // A 的 release 这时才跑到：锁文件里已经不是自己的那一把，识相地不动它
-    await a.release();
-    expect(readFileSync(lockPath(db), "utf8")).toBe(bLock);
-    // B 还持有
-    await expect(acquireDaemonLock(db, clock.options)).rejects.toThrow(/另一个 daemon 正在用这个库/);
-    await b.release();
-    expect(existsSync(lockPath(db))).toBe(false);
-  });
-});
-
-describe("锁文件的宽限期与心跳", () => {
-  it("首次启动的空窗口：锁文件建好了还没写内容，这时来认领的被挡下；写完之后（持有者活着）还是被挡下", async () => {
-    const db = tempDb();
-    const clock = fakeClock();
-    // A 刚创建锁文件、还没写完内容
-    writeLock(db, "", clock, 0);
-    await expect(acquireDaemonLock(db, clock.options)).rejects.toThrow(/还没写完/);
-    // 被挡下的那一个没动锁文件
-    expect(readFileSync(lockPath(db), "utf8")).toBe("");
-    clock.advance(3_000);
-    await expect(acquireDaemonLock(db, clock.options)).rejects.toThrow(/还没写完/);
-
-    // A 写完了：持有者活着
-    const a = liveProcess();
-    writeFileSync(lockPath(db), JSON.stringify({ pid: a.pid, at: "2026-11-25T00:00:00.000Z" }), "utf8");
-    await expect(acquireDaemonLock(db, clock.options)).rejects.toThrow(new RegExp(`另一个 daemon 正在用这个库（PID ${a.pid}`));
-    // 恰好一个持有者：A
-    expect(lockOf(db).pid).toBe(a.pid);
-  });
-
-  it("陈旧锁：持有者已经不在了——锁文件是 11 秒前的就接管，3 秒前的还在宽限期内，被挡下", async () => {
-    const db = tempDb();
-    const clock = fakeClock();
-    const stale = JSON.stringify({ pid: deadPid(), at: "2026-11-25T00:00:00.000Z" });
-    writeLock(db, stale, clock, 3_000);
-    await expect(acquireDaemonLock(db, clock.options)).rejects.toThrow(/宽限/);
-    // 宽限期内不动它
-    expect(readFileSync(lockPath(db), "utf8")).toBe(stale);
-
-    writeLock(db, stale, clock, 11_000);
-    const taken = await acquireDaemonLock(db, clock.options);
-    // 恰好一个持有者：接管的那一个
-    expect(lockOf(db)).toMatchObject({ pid: process.pid });
-    await expect(acquireDaemonLock(db, clock.options)).rejects.toThrow(/另一个 daemon 正在用这个库/);
-    await taken.release();
-  });
-
-  it("锁文件里是合法的 JSON null：当成坏锁处理，不抛 TypeError", async () => {
-    const db = tempDb();
-    const clock = fakeClock();
-    writeLock(db, "null", clock, 1_000);
-    await expect(acquireDaemonLock(db, clock.options)).rejects.toThrow(/还没写完|损坏/);
-    writeLock(db, "null", clock, GRACE_MS + 1_000);
-    const taken = await acquireDaemonLock(db, clock.options);
-    await taken.release();
-  });
-
-  it("两个接管者同时抢同一份陈旧锁：恰好一个接成；胜方的锁文件是胜方的，放掉之后还能再认领", async () => {
-    const db = tempDb();
-    const clock = fakeClock();
-    writeLock(db, JSON.stringify({ pid: deadPid(), at: "2026-11-25T00:00:00.000Z" }), clock, GRACE_MS + 1_000);
-    const attempts = Array.from({ length: 8 }, () => acquireDaemonLock(db, clock.options));
-    const results = await Promise.allSettled(attempts);
-    const ok = results.filter((r) => r.status === "fulfilled") as PromiseFulfilledResult<Awaited<ReturnType<typeof acquireDaemonLock>>>[];
-    const no = results.filter((r) => r.status === "rejected") as PromiseRejectedResult[];
-    expect(ok).toHaveLength(1);
-    expect(no).toHaveLength(7);
-    for (const r of no) expect((r.reason as Error).message).toContain("另一个 daemon");
-    // 胜方的锁文件完好：是它自己的，别的接管者没留下东西（没有空文件、没有挪走的残片）
-    expect(lockOf(db)).toMatchObject({ pid: process.pid });
-    expect(readdirSync(dirname(db)).filter((f) => f.includes("daemon.lock"))).toEqual([basename(lockPath(db))]);
-    await expect(acquireDaemonLock(db, clock.options)).rejects.toThrow(/另一个 daemon 正在用这个库/);
-    await ok[0]!.value.release();
-    expect(existsSync(lockPath(db))).toBe(false);
-    await expect(acquireDaemonLock(db, clock.options)).resolves.toBeDefined();
-  });
-
-  it("五个真正的进程在同一毫秒抢接管同一份陈旧锁：同一时刻只有一个持有者，现场不留残片", async () => {
-    const db = tempDb();
-    const clock = fakeClock();
-    writeLock(db, JSON.stringify({ pid: deadPid(), at: "2026-11-25T00:00:00.000Z" }), clock, GRACE_MS + 1_000);
-    // 每个进程：等到 t0 这一毫秒一起冲进 acquireDaemonLock，接成的拿 0.6 秒再放，把自己的持有区间打出来
-    const t0 = Date.now() + 2500;
-    const script = `
-      const [db, t0, hold, module] = process.argv.slice(1);
-      const { acquireDaemonLock } = await import(module);
-      const wait = Number(t0) - Date.now();
-      if (wait > 40) await new Promise((r) => setTimeout(r, wait - 30));
-      while (Date.now() < Number(t0)) {}
-      try {
-        const lock = await acquireDaemonLock(db);
-        const at = Date.now();
-        await new Promise((r) => setTimeout(r, Number(hold)));
-        await lock.release();
-        console.log(\`OK \${at} \${Date.now()}\`);
-      } catch {
-        console.log("NO");
-      }
-    `;
-    const contender = (): Promise<string> =>
-      new Promise((resolve, reject) => {
-        execFile(
-          process.execPath,
-          ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", script, db, String(t0), "600", new URL("../src/shared-db.ts", import.meta.url).href],
-          { timeout: 60_000 },
-          (err, stdout) => (err === null ? resolve(stdout.trim()) : reject(err)),
-        );
-      });
-    const lines = await Promise.all(Array.from({ length: 5 }, contender));
-    const held = lines
-      .filter((l) => l.startsWith("OK"))
-      .map((l) => l.split(" ").slice(1).map(Number) as [number, number])
-      .sort((a, b) => a[0] - b[0]);
-    expect(lines).toHaveLength(5);
-    expect(held.length).toBeGreaterThanOrEqual(1);
-    // 谁的持有区间都不跟别人重叠
-    for (let i = 1; i < held.length; i++) expect(held[i]![0]).toBeGreaterThanOrEqual(held[i - 1]![1]);
-    // 都放完之后现场干净：没有锁文件，也没有挪走陈旧锁时留下的残片
-    expect(readdirSync(dirname(db))).toEqual([]);
+    const third = await acquireDaemonLock(db);
+    await third.release();
+    // 放掉之后目录里只有锁库自己（没提交的事务的 journal 随 ROLLBACK 没了）
+    expect(lockEntries(db)).toEqual([basename(lockFile(db))]);
   }, 60_000);
 
-  it("持有者每隔一阵刷新锁文件的 mtime（心跳）；release 之后不再刷新", async () => {
+  it("持有者在时别的进程来认领：以非零状态退出，报错说的是被另一个 daemon 挡了", async () => {
     const db = tempDb();
-    const clock = fakeClock();
-    const lock = await acquireDaemonLock(db, clock.options);
-    const before = Math.round(mtimeOf(db));
-    // 默认每 5 秒一次：拨过 3 个周期，心跳触发了 3 次，mtime 跟着到了现在
-    expect(clock.advance(3 * HEARTBEAT_MS)).toBe(3);
-    expect(Math.round(mtimeOf(db))).toBe(clock.now());
-    expect(clock.now()).toBeGreaterThan(before);
+    const lock = await acquireDaemonLock(db);
+    expectBlocked(await startChild(claimScript(false), [db, MODULE], true).done);
+    // 被挡下的那一个没动锁：持有者还在
+    await expect(acquireDaemonLock(db)).rejects.toThrow(BUSY);
     await lock.release();
-    expect(existsSync(lockPath(db))).toBe(false);
-    // 心跳定时器已经清掉：再拨钟也不会再触发
-    expect(clock.advance(5 * HEARTBEAT_MS)).toBe(0);
+  }, 60_000);
+
+  it("持有者被 SIGKILL：锁随进程立刻释放，下一个认领不用等", async () => {
+    const db = tempDb();
+    const holder = startChild(claimScript(false), [db, MODULE]);
+    await holder.says("ACQUIRED");
+    holder.child.kill("SIGKILL");
+    await holder.done;
+    // 不加任何等待
+    const startedAt = Date.now();
+    const lock = await acquireDaemonLock(db);
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+    // 现在持有的是这一个：别的进程照样被挡
+    expectBlocked(await startChild(claimScript(false), [db, MODULE], true).done);
+    await lock.release();
+  }, 60_000);
+
+  /** 抢之前的锁库状态。已有 holder 表：认领时 CREATE TABLE IF NOT EXISTS 是空操作，只剩 INSERT OR IGNORE 那一步。 */
+  const STATES: readonly (readonly [string, (lock: string) => void])[] = [
+    ["全新的锁库", (): void => {}],
+    [
+      "已有 holder 表的锁库",
+      (lock): void => {
+        const conn = new DatabaseSync(lock);
+        conn.exec(`CREATE TABLE ${HOLDER}`);
+        conn.close();
+      },
+    ],
+  ];
+  for (const count of [2, 4, 8]) {
+    for (const [state, prepare] of STATES) {
+      it(`${count} 个真正的进程在同一毫秒抢${state}，5 轮：每轮恰好一个赢家，其余被挡下`, async () => {
+        const base = tempDb();
+        for (let round = 0; round < 5; round++) {
+          // 每轮一个新目录、一个新锁库
+          const db = join(dirname(base), `round-${round}`, "loop.sqlite");
+          mkdirSync(dirname(db));
+          prepare(lockFile(db));
+          // 所有进程都报了结果之后才数赢家（赢家那时还持着），然后才放
+          const runs = await race(db, count);
+          const won = runs.filter(acquired);
+          expect(won, `第 ${round} 轮`).toHaveLength(1);
+          expect(won[0]?.code).toBe(0);
+          for (const lost of runs) if (!acquired(lost)) expectBlocked(lost);
+          // 赢的收掉之后现场干净：目录里只有锁库，那一行没留下（留下了下一次就插不进），锁能再认领
+          expect(lockEntries(db), `第 ${round} 轮`).toEqual([basename(lockFile(db))]);
+          const lock = await acquireDaemonLock(db);
+          await lock.release();
+        }
+      }, 120_000);
+    }
+  }
+
+  it("别的进程只是短暂拿着锁库的读锁（同一刻来抢的对方正要退出）：认领照样成功，不被它挡下", async () => {
+    const db = tempDb();
+    // 读锁就是 SHARED。认领只要 RESERVED（BEGIN IMMEDIATE），不用升到 EXCLUSIVE，别的连接拿着读锁也挡不住它
+    // （BEGIN EXCLUSIVE 就不一样了：得等所有 SHARED 都放掉）。
+    const reader = startChild(
+      `
+      import { DatabaseSync } from "node:sqlite";
+      const conn = new DatabaseSync(process.argv[1]);
+      conn.exec("BEGIN");
+      conn.prepare("SELECT count(*) FROM sqlite_schema").get();
+      process.stdout.write("READING\\n");
+      setTimeout(() => { conn.close(); process.exit(0); }, 40);
+      `,
+      [lockFile(db)],
+    );
+    await reader.says("READING");
+    const lock = await acquireDaemonLock(db);
+    await reader.done;
+    // 现在持有的是这一个：别的进程照样被挡
+    expectBlocked(await startChild(claimScript(false), [db, MODULE], true).done);
+    await lock.release();
+  }, 60_000);
+
+  it("锁库是另一个文件：daemon 持有锁时 pi-durable 照常开业务库、写会话，第二个认领照样被挡", async () => {
+    const db = tempDb();
+    const lock = await acquireDaemonLock(db);
+    // daemon 开业务库：startDaemon 里走的就是这条路（Harness.open 包在外面）
+    const daemon = createSession(await openSharedStorage(db));
+    await daemon.commit((tx) => tx.createConversation({ ownership: { kind: "ownerless" } }), ctx);
+    // 业务库开着、写着，锁还是同一个 daemon 的
+    await expect(acquireDaemonLock(db)).rejects.toThrow(BUSY);
+    await daemon.commit((tx) => tx.createConversation({ ownership: { kind: "ownerless" } }), ctx);
+    // 终端里的命令（另一个存储对象）读得到 daemon 写的
+    const cli = await processOn(db, false);
+    expect(await conversations(cli.storage)).toBe(2);
+    await cli.session.close(ctx);
+    await daemon.close(ctx);
+    await lock.release();
+    const next = await acquireDaemonLock(db);
+    await next.release();
   });
 
-  it("释放与认领交叠：A 心跳过几次之后 release，同一刻 B 来认领——最终恰好一个持有者，锁文件不残留成空文件", async () => {
+  it("锁库坏了（不是一个 SQLite 文件）：报「认领不了」和它的路径，不报被别的 daemon 挡了", async () => {
     const db = tempDb();
-    const clock = fakeClock();
-    const a = await acquireDaemonLock(db, clock.options);
-    expect(clock.advance(2 * HEARTBEAT_MS + 1)).toBe(2);
+    writeFileSync(lockFile(db), "not a database", "utf8");
+    const error = await acquireDaemonLock(db).then(undefined, (e: Error) => e.message);
+    expect(error).toContain(`认领不了锁库 ${lockFile(db)}`);
+    expect(error).not.toContain("另一个 daemon");
+  });
 
-    // A 还没放完：B 被挡下；之后 A 放完，再来一个才能认领
-    const [released, bResult] = await Promise.allSettled([a.release(), acquireDaemonLock(db, clock.options)]);
-    expect(released.status).toBe("fulfilled");
-    if (bResult.status === "fulfilled") await bResult.value.release();
-    // 交叠之后：要么没锁文件，要么是一份完好的锁（不会是空文件或残片）
-    if (existsSync(lockPath(db))) expect(lockOf(db).pid).toEqual(expect.any(Number));
-    const c = await acquireDaemonLock(db, clock.options);
-    expect(lockOf(db).pid).toBe(process.pid);
-    await expect(acquireDaemonLock(db, clock.options)).rejects.toThrow(/另一个 daemon 正在用这个库/);
-    await c.release();
+  it("旧方案的锁文件（<db>.daemon.lock）还在，但里面已经没有活着的 daemon：认领时顺手清掉", async () => {
+    const db = tempDb();
+    for (const content of [
+      // 记着的进程已经不在了
+      JSON.stringify({ pid: 2147483647, at: "2026-11-24T00:00:00.000Z" }),
+      // 旧版本刚建了文件、还没写完：空的，或者只写了半截
+      "",
+      '{"pid":12',
+      // 内容不是它该有的样子
+      "null",
+      JSON.stringify({ pid: "1234", at: "2026-11-24T00:00:00.000Z" }),
+    ]) {
+      writeFileSync(legacyLockFile(db), content, "utf8");
+      const lock = await acquireDaemonLock(db);
+      expect(existsSync(legacyLockFile(db))).toBe(false);
+      await lock.release();
+    }
+  });
+
+  it("旧方案的锁文件里记着一个还活着的进程：上一版的 daemon 还开着这个库——拒绝启动、不动它的文件；它退了之后再认领就成功", async () => {
+    const db = tempDb();
+    const legacy = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"]);
+    children.push(legacy);
+    await once(legacy, "spawn");
+    if (legacy.pid === undefined) throw new Error("子进程没起来");
+    const content = JSON.stringify({ pid: legacy.pid, at: "2026-11-24T00:00:00.000Z" });
+    writeFileSync(legacyLockFile(db), content, "utf8");
+
+    await expect(acquireDaemonLock(db)).rejects.toThrow(new RegExp(`上一个版本的 daemon（PID ${legacy.pid}）`));
+    // 它的锁文件原样留着；新方案的锁库也没建
+    expect(readFileSync(legacyLockFile(db), "utf8")).toBe(content);
+    expect(lockEntries(db)).toEqual([basename(legacyLockFile(db))]);
+
+    legacy.kill("SIGKILL");
+    await once(legacy, "close");
+    const lock = await acquireDaemonLock(db);
+    expect(existsSync(legacyLockFile(db))).toBe(false);
+    await lock.release();
+  }, 60_000);
+
+  it("锁库是 <db>.daemon.lock.sqlite：持有期间目录里跟锁有关的只有它和它的 journal，放掉之后 journal 没了", async () => {
+    const db = tempDb();
+    const lock = await acquireDaemonLock(db);
+    expect(existsSync(lockFile(db))).toBe(true);
+    expect(existsSync(legacyLockFile(db))).toBe(false);
+    // 没提交的事务里写过东西：journal 热着。锁库不是 WAL（没有 -wal / -shm）
+    expect(lockEntries(db).filter((f) => f !== basename(journalFile(db)))).toEqual([basename(lockFile(db))]);
+    await lock.release();
+    expect(lockEntries(db)).toEqual([basename(lockFile(db))]);
+  });
+
+  it("持有者开着 IMMEDIATE 事务、插了行、没提交时被 SIGKILL（留下它的 journal）：下一个认领照样立即成功", async () => {
+    const db = tempDb();
+    // 照 acquireDaemonLock 里的 SQL 摆出「认领成了、还没放」的现场：开着的事务没提交
+    const midway = `
+      import { DatabaseSync } from "node:sqlite";
+      const conn = new DatabaseSync(process.argv[1]);
+      conn.exec("PRAGMA busy_timeout = 200");
+      conn.exec("BEGIN IMMEDIATE");
+      conn.exec("CREATE TABLE IF NOT EXISTS ${HOLDER}");
+      conn.prepare("INSERT OR IGNORE INTO holder (id, pid, started_at) VALUES (1, ?, ?)").run(process.pid, "2026-11-26T00:00:00.000Z");
+      process.stdout.write("MIDWAY\\n");
+      process.stdin.resume();
+    `;
+    const holder = startChild(midway, [lockFile(db)]);
+    await holder.says("MIDWAY");
+    holder.child.kill("SIGKILL");
+    await holder.done;
+    expect(existsSync(journalFile(db))).toBe(true);
+    // 不加任何等待
+    const startedAt = Date.now();
+    const lock = await acquireDaemonLock(db);
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+    // 现在持有的是这一个：别的进程照样被挡
+    expectBlocked(await startChild(claimScript(false), [db, MODULE], true).done);
+    await lock.release();
+  }, 60_000);
+
+  it("holder 表里已经有一行提交过的记录：插不进自己那一行，照被挡下处理，也没把锁攥在手里", async () => {
+    const db = tempDb();
+    const conn = new DatabaseSync(lockFile(db));
+    conn.exec(`CREATE TABLE ${HOLDER}`);
+    conn.prepare("INSERT INTO holder (id, pid, started_at) VALUES (1, ?, ?)").run(2147483647, "2026-11-26T00:00:00.000Z");
+    conn.close();
+    await expect(acquireDaemonLock(db)).rejects.toThrow(BUSY);
+    // 被挡下的那一次回滚、关了连接：清掉那一行之后，同一个进程立刻认领成功
+    const clean = new DatabaseSync(lockFile(db));
+    clean.exec("DELETE FROM holder");
+    clean.close();
+    const lock = await acquireDaemonLock(db);
+    await lock.release();
   });
 });
