@@ -51,6 +51,10 @@ export function loadFeishuConfig(env: Record<string, string | undefined> = proce
   };
 }
 
+/** 一段语音从下载到交给 daemon 最多等多久（等 token、下载、读响应体都算在内）。
+ *  超时按「没取下来」处理：告诉学生再说一次，题继续等——一个卡住的下载不能一直占着这个话题的队。 */
+export const VOICE_DOWNLOAD_TIMEOUT_MS = 60_000;
+
 /** 适配器依赖的外部能力。默认实现：SDK 长连接 + 全局 fetch。 */
 export type FeishuTransport = {
   /** 建立长连接；每收到一条消息事件就调用 handler，每收到一次卡片回调就调用 onAction */
@@ -236,12 +240,19 @@ type FeishuResponse = { code?: number; msg?: string; tenant_access_token?: strin
 
 export function createFeishuChannel(
   config: FeishuConfig,
-  options: { readonly transport?: FeishuTransport; readonly domain?: string; readonly onLog?: (line: string) => void } = {},
+  options: {
+    readonly transport?: FeishuTransport;
+    readonly domain?: string;
+    readonly onLog?: (line: string) => void;
+    /** 语音下载链的截止时间（毫秒），默认 VOICE_DOWNLOAD_TIMEOUT_MS */
+    readonly voiceDownloadTimeoutMs?: number;
+  } = {},
 ): FeishuChannel {
   const transport = options.transport ?? sdkTransport;
   const base = (options.domain ?? "https://open.feishu.cn").replace(/\/$/, "");
   const log = options.onLog ?? (() => {});
   const doFetch = transport.fetch;
+  const voiceDownloadTimeoutMs = options.voiceDownloadTimeoutMs ?? VOICE_DOWNLOAD_TIMEOUT_MS;
 
   let inbound: ((msg: import("./channel.ts").InboundMessage) => Promise<void>) | undefined;
   let cached: { value: string; expiresAt: number } | undefined;
@@ -253,6 +264,8 @@ export function createFeishuChannel(
     try {
       return await doFetch(url, init);
     } catch (e) {
+      // 是我们自己掐断的（下载超时）：原因就是超时，别再说成「连不上」
+      if (init.signal?.aborted === true) throw e;
       throw new Error(`连不上飞书接口：${describeError(e)}`);
     }
   }
@@ -302,27 +315,68 @@ export function createFeishuChannel(
   }
 
   /** 下载消息里的语音。文件名只是给转写服务一个像样的扩展名；服务端按内容判断格式。 */
-  async function download(messageId: string, fileKey: string, freshToken = false): Promise<{ bytes: Uint8Array; filename: string }> {
+  async function download(
+    messageId: string,
+    fileKey: string,
+    freshToken = false,
+    signal?: AbortSignal,
+  ): Promise<{ bytes: Uint8Array; filename: string }> {
     if (freshToken) cached = undefined;
     const res = await fetchOrThrow(
       `${base}/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/resources/${encodeURIComponent(fileKey)}?type=file`,
-      { headers: { Authorization: `Bearer ${await tenantToken()}` } },
+      { headers: { Authorization: `Bearer ${await tenantToken()}` }, ...(signal === undefined ? {} : { signal }) },
     );
     if (!res.ok) {
       const data = (await res.json().catch(() => undefined)) as FeishuResponse | undefined;
       // 401 / 403，或 token 相关的错误码：多半是 token 的事，换一个新的再试一次；别的原因原样报错
       if (!freshToken && (res.status === 401 || res.status === 403 || TOKEN_ERRORS.has(data?.code ?? -1))) {
-        return download(messageId, fileKey, true);
+        return download(messageId, fileKey, true, signal);
       }
       throw new Error(`下载语音失败 ${res.status}${data?.code === undefined ? "" : `（飞书 ${data.code}：${data.msg ?? ""}）`}`);
     }
     return { bytes: new Uint8Array(await res.arrayBuffer()), filename: `${messageId}.ogg` };
   }
 
-  /** 入站投递按到达顺序串行：语音要等下载完才转交，不能让后到的文字先插队。
-   *  只保证「调用 inbound() 的顺序」与到达一致（daemon 那头对处理本身也是串行的）；
-   *  下载也因此一个个来，不再并行。 */
-  let inboundOrder: Promise<void> = Promise.resolve();
+  /** 取一条语音，整条链带截止时间（等 token、下载、读响应体都算在内）。到点了两手一起做：掐断在途的
+   *  下载，同时让等它的那一方按超时走——所以哪怕卡在取 token 上，也不会一直等下去。 */
+  async function fetchVoice(messageId: string, fileKey: string): Promise<{ bytes: Uint8Array; filename: string }> {
+    const controller = new AbortController();
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        download(messageId, fileKey, false, controller.signal),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            const timeout = new Error(`下载语音超时（${voiceDownloadTimeoutMs} 毫秒内没取到）`);
+            controller.abort(timeout);
+            reject(timeout);
+          }, voiceDownloadTimeoutMs);
+          // 这个定时器不撑着进程
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  /** 入站按话题排队：同一个话题里的文字、语音、按钮点击按到达顺序交给 daemon（语音要等下载完才轮到它）；
+   *  不同话题各排各的队，互不等待——一个话题的语音卡在下载上，不挡别的话题。
+   *  只保证「调用 inbound() 的顺序」与到达一致（daemon 那头对处理本身仍是串行的）。 */
+  const inboundOrder = new Map<string, Promise<void>>();
+
+  /** 把一件事排到某个话题的队尾。这一队排空之后把队从表里拿掉，话题再多也不会越攒越多。 */
+  function enqueue(threadKey: string, task: () => void | Promise<void>): void {
+    const run = (inboundOrder.get(threadKey) ?? Promise.resolve())
+      .then(task)
+      .catch((e: unknown) => {
+        log(`处理飞书消息出错：${describeError(e)}`);
+      });
+    inboundOrder.set(threadKey, run);
+    void run.then(() => {
+      if (inboundOrder.get(threadKey) === run) inboundOrder.delete(threadKey);
+    });
+  }
 
   function handleEvent(event: unknown): void {
     const parsed = parseEvent(event);
@@ -354,10 +408,10 @@ export function createFeishuChannel(
       }).catch((e: unknown) => log(`处理飞书消息出错：${describeError(e)}`));
     };
     if (parsed.kind === "audio") {
-      // 语音占住自己的位子：下载完在原位投递；下载失败也在原位回复学生，别把空消息交给 daemon
-      inboundOrder = inboundOrder.then(async () => {
+      // 语音占住自己的位子：下载完在原位投递；下载失败（或超时）也在原位回复学生，别把空消息交给 daemon
+      enqueue(parsed.threadKey, async () => {
         try {
-          deliver(await download(parsed.messageId, parsed.fileKey));
+          deliver(await fetchVoice(parsed.messageId, parsed.fileKey));
         } catch (e: unknown) {
           log(`语音下载失败：${describeError(e)}`);
           void channel
@@ -367,8 +421,8 @@ export function createFeishuChannel(
       });
       return;
     }
-    // 文字排在前面那些位子之后：还有语音没投出去（下载没完成），文字不会被先投递
-    inboundOrder = inboundOrder.then(() => {
+    // 文字排在这个话题里前面那些位子之后：还有语音没投出去（下载没完成），文字不会被先投递
+    enqueue(parsed.threadKey, () => {
       deliver();
     });
   }
@@ -410,14 +464,17 @@ export function createFeishuChannel(
         note: `已选：${label ?? act}${card.note === undefined ? "" : `\n${card.note}`}`,
       }).catch((e: unknown) => log(`更新卡片失败：${describeError(e)}`));
     }
-    void inbound!({
-      id: `card:${key}`,
-      threadKey,
-      text: "",
-      button: { id: act, value: click.value },
-      // feishu:chat: 开头的就是与机器人的单聊（群里的顶层消息从来不处理，不会出现别的 chat 话题）
-      ...(threadKey.startsWith("feishu:chat:") ? { home: true } : {}),
-    }).catch((e: unknown) => log(`处理卡片按钮出错：${describeError(e)}`));
+    // 和文字、语音排同一条队：这个话题里前面还有语音没下载完的话，点击排在它后面
+    enqueue(threadKey, () =>
+      inbound!({
+        id: `card:${key}`,
+        threadKey,
+        text: "",
+        button: { id: act, value: click.value },
+        // feishu:chat: 开头的就是与机器人的单聊（群里的顶层消息从来不处理，不会出现别的 chat 话题）
+        ...(threadKey.startsWith("feishu:chat:") ? { home: true } : {}),
+      }),
+    );
   }
 
   /** 更新一张已发出的卡片（点过之后收掉按钮）。 */

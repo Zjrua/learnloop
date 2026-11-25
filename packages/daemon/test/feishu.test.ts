@@ -37,6 +37,13 @@ const cardClick = (value: Record<string, unknown>, openId = "ou_me", messageId =
   token: "tok",
 });
 const turn = (): Promise<void> => new Promise((r) => setImmediate(r));
+/** 让出几轮事件循环 */
+const turns = async (n: number): Promise<void> => {
+  for (let i = 0; i < n; i++) await turn();
+};
+/** 另一个单聊（话题 B）里发来的一条文字 */
+const otherChatText = (message_id: string, text = "来一题") =>
+  event({ message_id, chat_id: "oc_2", chat_type: "p2p", message_type: "text", content: JSON.stringify({ text }) });
 
 describe("cardJson（learnloop 的卡片 → 飞书卡片）", () => {
   it("标题按结果配色；正文是 lark_md；按钮的 value 里带着分派要用的三样东西：哪个按钮、回到哪个话题、说的是哪个知识点", () => {
@@ -577,6 +584,103 @@ describe("createFeishuChannel（假的传输层）", () => {
     expect(calls).toHaveLength(1);
     // 日志里带上发消息的人：想配 allowOpenId，从这里抄 open_id
     expect(logs).toContain("← [feishu:chat:oc_1]（ou_me） 来一题");
+  });
+
+  /** 语音资源的响应被一道手动放行的闸门挡住（模拟下载很慢），其余请求照常。 */
+  const gatedFetch = (gate: Promise<void>): typeof fetch =>
+    (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({ method: init?.method ?? "GET", url, auth: undefined, body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined });
+      if (url.includes("tenant_access_token")) {
+        return new Response(JSON.stringify({ code: 0, tenant_access_token: "t-ok", expire: 7200 }), { status: 200 });
+      }
+      if (url.includes("/resources/")) {
+        await gate;
+        return new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 });
+      }
+      return new Response(JSON.stringify({ code: 0, msg: "success" }), { status: 200 });
+    }) as typeof fetch;
+
+  /** 开一个带闸门的通道：语音下载要等 gate 放行。收到的入站消息记进 got。 */
+  function gated(gate: Promise<void>, extra: { voiceDownloadTimeoutMs?: number; onLog?: (line: string) => void } = {}): InboundMessage[] {
+    const got: InboundMessage[] = [];
+    feishu = createFeishuChannel(CONFIG, {
+      ...extra,
+      transport: {
+        listen: (_config, h, onAction) => {
+          handler = h;
+          actionHandler = onAction;
+          return { close() {} };
+        },
+        fetch: gatedFetch(gate),
+      },
+    });
+    feishu.channel.onMessage?.(async (m) => {
+      got.push(m);
+    });
+    feishu.start();
+    return got;
+  }
+
+  it("话题 A 的语音一直没下载完：话题 B 的文字照常交给 inbound，不用等它", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const got = gated(gate);
+    handler?.(p2p(audioMsg("a1"))); // 话题 A：feishu:chat:oc_1
+    handler?.(otherChatText("b1")); // 话题 B：feishu:chat:oc_2
+    await turns(20);
+    // 以前全通道只有一条队：B 的文字要等 A 的语音下载完才轮得到
+    expect(got).toEqual([{ id: "b1", threadKey: "feishu:chat:oc_2", text: "来一题", home: true }]);
+    release();
+    await turns(20);
+    expect(got.map((m) => [m.id, m.threadKey])).toEqual([
+      ["b1", "feishu:chat:oc_2"],
+      ["a1", "feishu:chat:oc_1"],
+    ]);
+    expect(got[1]?.audio).toMatchObject({ filename: "a1.ogg" });
+  });
+
+  it("同一个话题里：先到的语音还没下载完，后到的按钮点击排在它后面，不插队", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const got = gated(gate);
+    handler?.(p2p(audioMsg("a1")));
+    actionHandler?.(cardClick({ act: "again" })); // 同一个单聊 feishu:chat:oc_1
+    await turns(20);
+    // 以前按钮点击绕过队列、直接交给 daemon：它会排到语音前面
+    expect(got).toEqual([]);
+    release();
+    await turns(20);
+    expect(got.map((m) => m.id)).toEqual(["a1", "card:om_card:ou_me:again"]);
+    expect(got[1]?.button).toEqual({ id: "again", value: { act: "again" } });
+  });
+
+  it("语音下载超过截止时间：告诉学生再说一次，同话题里排在后面的消息接着处理；迟到的下载不再交出去", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const logs: string[] = [];
+    const got = gated(gate, { voiceDownloadTimeoutMs: 30, onLog: (line) => void logs.push(line) });
+    handler?.(p2p(audioMsg("a1")));
+    handler?.(p2p(textMsg("t1", "来一题")));
+    await turns(20);
+    expect(got).toEqual([]);
+    // 截止时间到了（30 毫秒）：以前这条队会一直等下去
+    await new Promise((r) => setTimeout(r, 120));
+    expect(got.map((m) => m.id)).toEqual(["t1"]);
+    const replies = calls.filter((c) => c.url.includes("/im/v1/messages?receive_id_type"));
+    expect(replies).toHaveLength(1);
+    expect(replies[0]?.body).toEqual({ receive_id: "oc_1", msg_type: "text", content: JSON.stringify({ text: "这段语音没取下来，请再发一次，或者直接打字。" }) });
+    expect(logs.some((l) => l.startsWith("语音下载失败：") && l.includes("超时"))).toBe(true);
+    // 下载这时候才完成：已经按超时处理过了，不再交给 daemon
+    release();
+    await turns(20);
+    expect(got.map((m) => m.id)).toEqual(["t1"]);
   });
 
   it("单聊里发来图片这类看不懂的消息：回一句提示；话题里和群里的不回", async () => {
