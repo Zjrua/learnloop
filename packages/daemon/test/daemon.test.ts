@@ -18,6 +18,7 @@ import {
   type RhythmValue,
 } from "@learnloop/durable";
 import type { JudgeResult, LlmConfig, LlmMessage, TutorOpening } from "@learnloop/agent";
+import { openWritable } from "../../cli/src/shared.ts";
 import { MAX_SEND_ATTEMPTS, startDaemon, type Daemon } from "../src/daemon.ts";
 import type { Channel, InboundMessage } from "../src/channel.ts";
 import { IGNORED_COOLDOWN_MS, SETTLE_GRACE_MS } from "../src/rhythm.ts";
@@ -860,6 +861,50 @@ describe("daemon 与终端里的命令共用一个库", () => {
     expect((await plain.session.snapshot(UnjudgedDoc, BACKGROUND_CONTEXT))).toBeDefined();
     expect((await plain.session.snapshot(TutorDoc, BACKGROUND_CONTEXT))).toBeDefined();
     await plain.close();
+  });
+
+  it("真正走 CLI 的 openWritable 与 daemon 交替写：不撞号、不互相盖、会话不报废", async () => {
+    const { open, channel, db, dir } = await fixture();
+    const daemon = await open();
+    await daemon.inbound(msg("s0", "状态")); // daemon 先读过一遍证据链
+
+    // 终端里 learnloop check：真正走 CLI 的 openWritable（与 daemon 同一套共用库的打开方式）
+    const cli = await openWritable({ rest: [], atomsDir: dir, db, graph });
+    await cli.recordEvidence(A.id, "feynman", true, "终端第一条", "2026-10-20");
+    await cli.close();
+    await breathe();
+
+    // daemon 出题判分：发的 id 不和终端里的会话撞，证据接在终端那条后面
+    await daemon.inbound(msg("q1", "来一题"));
+    expect(channel.texts().at(-1)).toContain("到期 A");
+    await daemon.inbound(msg("a1", "这是对的"));
+    expect(channel.texts().at(-1)).toContain("✅ 答对了");
+
+    // 终端里又学了一次（study：新建学习对话、追加 entry）并记了证据
+    const again = await openWritable({ rest: [], atomsDir: dir, db, graph });
+    const study = await again.newConversation();
+    await again.appendEntry(study, "turn", [{ role: "user", content: "讲一下 B" }]);
+    await again.recordEvidence(B.id, "quiz", false, "终端第二条", "2026-10-21");
+    await again.close();
+    await breathe();
+
+    // daemon 再出一题、判分
+    await daemon.inbound(msg("q2", "来一题"));
+    await daemon.inbound(msg("a2", "对的"));
+    expect(channel.texts().at(-1)).toContain("✅ 答对了");
+
+    // 第三个全新 Workspace 读回：两边的证据都在、顺序正确、会话数正确
+    const after = await Workspace.open(createSession(await openNodeSqliteStorage(db)), BACKGROUND_CONTEXT);
+    expect((await after.mastery())[A.id]?.evidence.map((e) => e.note)).toEqual(["first", "终端第一条", "很好"]);
+    expect((await after.mastery())[B.id]?.evidence.map((e) => e.note)).toEqual(["wrong", "终端第二条", "很好"]);
+    const raw = await openNodeSqliteStorage(db);
+    expect((await raw.scanConversations({}, 100, undefined, BACKGROUND_CONTEXT)).items).toHaveLength(2);
+    await after.close();
+
+    // 全程不抛、daemon 的会话没报废：正常关掉，结束时不是 failed
+    await daemon.close();
+    daemons.pop();
+    await expect(daemon.workspace.session.closed).resolves.toMatchObject({ kind: "closed" });
   });
 
   it("同一个库同一时刻只能有一个 daemon：第二个起不来，并说清楚是谁占着", async () => {

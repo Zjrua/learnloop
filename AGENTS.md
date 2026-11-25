@@ -48,7 +48,7 @@ daemon 摄取链接生成的只是**候选**，放在 `atoms/.candidates/`（加
 - `llm.ts` 的 `chat()` 只返回正文，绝不返回 `reasoning_content`：思考占满输出额度时正文为空，以前会把一大段英文推理当成导师的话回给学生并记进历史。空正文且是被截断会加倍额度重试一次，仍为空就抛错——陪学走 `askTutor`（返回提示，不让会话崩掉），检验落三态的 `unavailable`。新增调用 `chat()` 的地方要自己决定怎么向用户解释这个错误。
 - `LEARNLOOP_BASE_URL` 要带 `/v1`：代码里拼的是 `${baseUrl}/chat/completions`；不带 `/v1` 会打到网关的网页首页，返回 200 但内容是 HTML。
 - daemon 是单库：pi-durable 的 `Harness` 继承自 `Session`，`Workspace.open(harness, ctx)` 让 durable task 与证据读写共用一个会话。任务挂在 mastery 的根会话上，**daemon 不要调 `harness.root()`**——根会话的约定是「最小的 ownerless conversation」（见 `Workspace.open`），多出一个更小的会话 mastery 就读丢了。
-- **这个库不是 daemon 独占的**：终端里的 learnloop 命令是第二个写进程（`study` 每次新建一个会话、追加 entry；`check` / `review` 改证据链），而 pi-durable 明言「一个存储同一时刻只能有一个进程写，没有跨进程锁」。daemon 长开，所以它打开库的方式是特制的（`packages/daemon/src/shared-db.ts`）：
+- **这个库不是 daemon 独占的**：终端里的 learnloop 命令是第二个写进程（`study` 每次新建一个会话、追加 entry；`check` / `review` 改证据链），而 pi-durable 明言「一个存储同一时刻只能有一个进程写，没有跨进程锁」。与别的进程共用库的打开方式是一处实现（`packages/durable/src/shared-storage.ts`：`openSharedStorage`，配 `documentRetentionMs: 0`）——daemon、CLI 的 `openWritable` 与 scripts 的写脚本都走它；`packages/daemon/src/shared-db.ts` 转出它、只留单实例锁：
   - 读过的文档用完即丢（`documentRetentionMs: 0`）。默认会在内存里留十分钟，而调度器每十分钟必读一次证据链，缓存等于永不失效——daemon 拿旧的原子记录当底稿写回，终端里刚记的证据就被盖掉（临时库上实测丢过一条）。
   - 发 id 之前先把计数器抬到库里的实际进度（按 pi-durable 的内部结构读，`shared-db.test.ts` 有哨兵测试，升级后内部一变就红）。默认各进程各记一个计数器：终端里学一次，daemon 再建任务就发出一个已被占用的 id，pi-durable 把它当致命错误，整个会话报废。
   - 启动时 `Workspace.ensureDocs()` 把 learnloop 自己的文档一次建齐；新增一种文档要登记进 `ALL_DOCS`（测试对着源码数 `defineDoc`）。

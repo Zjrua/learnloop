@@ -10,6 +10,7 @@ import {
   type RhythmValue,
   type UnjudgedValue,
   Workspace,
+  openSharedStorage,
   openSnapshot,
 } from "@learnloop/durable";
 import { type LlmConfig, loadEnvFile, loadLlmConfig } from "@learnloop/agent";
@@ -93,11 +94,15 @@ export async function readState(ctx: CliContext): Promise<ReadState> {
   }
 }
 
-/** 写命令用：可写工作区。调用方负责 close()。 */
+/** 写命令用：可写工作区。调用方负责 close()。
+ *  与 daemon 共用同一个库（openSharedStorage + 文档不缓存）：终端里发的 id 不和长开的 daemon 撞号，
+ *  刚从库里读的证据链也不会是 daemon 写之前的旧稿（见 @learnloop/durable 的 shared-storage.ts）。 */
 export async function openWritable(ctx: CliContext): Promise<Workspace> {
-  const { openNodeSqliteStorage } = await import("@earendil-works/pi-durable/storage/sqlite/node");
   await mkdir(join(ctx.db, ".."), { recursive: true });
-  return Workspace.open(createSession(await openNodeSqliteStorage(ctx.db)), BACKGROUND_CONTEXT);
+  return Workspace.open(
+    createSession(await openSharedStorage(ctx.db), { documentRetentionMs: 0 }),
+    BACKGROUND_CONTEXT,
+  );
 }
 
 /** study / check / settle 的 LLM 配置。

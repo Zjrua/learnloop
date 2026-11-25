@@ -8,6 +8,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createSession, type Storage } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { acquireDaemonLock, nextIdInDb, sharingIds } from "../src/shared-db.ts";
+import { openSharedStorage } from "@learnloop/durable";
 
 const ctx = BACKGROUND_CONTEXT;
 const dirs: string[] = [];
@@ -71,6 +72,20 @@ describe("共用一个库：id 计数器", () => {
     await expect(a.session.commit((tx) => tx.createConversation({ ownership: { kind: "ownerless" } }), ctx)).rejects.toThrow();
     await expect(a.session.closed).resolves.toMatchObject({ kind: "failed" });
     await b.session.close(ctx);
+  });
+
+  it("openSharedStorage 出的存储同样不撞号：另一个进程新建了记录之后，这边再发 id 不撞", async () => {
+    const db = tempDb();
+    // daemon / CLI 的 openWritable / scripts 实际用的打开方式：包好 sharingIds 的存储
+    const daemon = createSession(await openSharedStorage(db));
+    const cli = await processOn(db, false);
+    await cli.session.commit((tx) => tx.createConversation({ ownership: { kind: "ownerless" } }), ctx);
+    await daemon.commit((tx) => tx.createConversation({ ownership: { kind: "ownerless" } }), ctx);
+    const third = await processOn(db, false);
+    expect(await conversations(third.storage)).toBe(2);
+    await daemon.close(ctx);
+    await cli.session.close(ctx);
+    await third.session.close(ctx);
   });
 });
 

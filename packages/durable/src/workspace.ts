@@ -230,7 +230,7 @@ export const TutorDoc = defineDoc<TutorValue>({
 
 /** learnloop 自己的 session 文档，一共这几种。daemon 启动时一次建齐（`Workspace.ensureDocs`）：
  *  库不是 daemon 独占的，终端里的命令也会用；谁第一个用到一种文档，谁就替它新建一条持久化记录。
- *  daemon 长开着的时候由终端那边来建，daemon 手里的 id 计数器就会落后（见 daemon 包的 shared-db.ts）。
+ *  daemon 长开着的时候由终端那边来建，daemon 手里的 id 计数器就会落后（见本包的 shared-storage.ts）。
  *  新增一种文档必须登记在这里——有测试对着源码数 defineDoc 的个数。 */
 export const ALL_DOCS = [MasteryDoc, UnjudgedDoc, RhythmDoc, ThreadRouteDoc, OutboxDoc, TutorDoc] as const;
 

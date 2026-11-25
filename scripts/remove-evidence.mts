@@ -5,8 +5,7 @@
 // 确需重算时用 --state 显式指定。
 import { createSession } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { Workspace, MasteryDoc } from "@learnloop/durable";
-import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { MasteryDoc, Workspace, openSharedStorage } from "@learnloop/durable";
 
 const args = process.argv.slice(2);
 const [slug, at] = args;
@@ -18,7 +17,8 @@ if (!slug || !at || (forcedState && forcedState !== "learning" && forcedState !=
 }
 const atomId = slug.startsWith("ka/") ? slug : `ka/${slug}`;
 const db = `${process.env.HOME}/.learnloop/learnloop.sqlite`;
-const session = createSession(await openNodeSqliteStorage(db));
+// 与 daemon / CLI 同一套共用库的打开方式（见 @learnloop/durable 的 shared-storage.ts）
+const session = createSession(await openSharedStorage(db), { documentRetentionMs: 0 });
 const ws = await Workspace.open(session, BACKGROUND_CONTEXT);
 const rec = (await ws.mastery())[atomId];
 if (!rec) { console.error(`无 ${atomId} 记录`); process.exit(1); }

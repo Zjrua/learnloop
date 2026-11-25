@@ -5,8 +5,7 @@
 //   通过不影响 done 判定语义：连续 2 次同类型通过仍由 recordEvidence 自动推进。
 import { createSession } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { Workspace } from "@learnloop/durable";
-import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { Workspace, openSharedStorage } from "@learnloop/durable";
 import { loadAtoms } from "../packages/cli/src/loader.ts";
 
 const [slug, verdict, ...noteParts] = process.argv.slice(2);
@@ -30,7 +29,8 @@ if (!atom) {
 }
 
 const db = `${process.env.HOME}/.learnloop/learnloop.sqlite`;
-const session = createSession(await openNodeSqliteStorage(db));
+// 与 daemon / CLI 同一套共用库的打开方式（见 @learnloop/durable 的 shared-storage.ts）
+const session = createSession(await openSharedStorage(db), { documentRetentionMs: 0 });
 const ws = await Workspace.open(session, BACKGROUND_CONTEXT);
 await ws.recordEvidence(atom.id, atom.check.type, passed, note);
 const rec = (await ws.mastery())[atom.id]!;
