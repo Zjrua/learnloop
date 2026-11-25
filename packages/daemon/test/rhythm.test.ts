@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { defaultRhythm } from "@learnloop/durable";
-import { IGNORED_COOLDOWN_MS, SETTLE_GRACE_MS, canPush, openPush } from "../src/rhythm.ts";
+import { IGNORED_COOLDOWN_MS, SETTLE_GRACE_MS, canPush } from "../src/rhythm.ts";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -32,12 +32,9 @@ describe("canPush（主动触达的门禁）", () => {
   it("有一道题还在等回答就不追加；等它超时", () => {
     const now = at(15);
     const rhythm = { ...defaultRhythm(), quietHours: { start: 3, end: 4 }, pushes: [{ at: now.toISOString(), atomId: "ka/a" }] };
-    expect(openPush(rhythm, 60_000, now)?.atomId).toBe("ka/a");
     const gate = canPush(rhythm, now, 60_000);
     expect(gate).toMatchObject({ allowed: false, reason: "有一道题还在等回答" });
     expect((gate as { retryAt: number }).retryAt).toBe(now.getTime() + 60_000);
-    // 过了时限、仍然没人答：不再算「在等」
-    expect(openPush(rhythm, 60_000, new Date(now.getTime() + 61_000))).toBeUndefined();
   });
 
   it("刚超时、结果还没记下来的那道题：先等它结清，不让调度器抢在前面再推一道", () => {

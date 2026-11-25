@@ -55,17 +55,6 @@ export function dayKey(now: Date): string {
 /** 一条触达记录是哪天的（本地日期）。 */
 const dayOf = (push: PushRecord): string => dayKey(new Date(push.at));
 
-/** 最近一条还没了结的主动触达：发出不到 ttl 毫秒，学生既没回答也没超时。 */
-export function openPush(rhythm: RhythmValue, ttlMs: number, now: Date): PushRecord | undefined {
-  for (let i = rhythm.pushes.length - 1; i >= 0; i--) {
-    const push = rhythm.pushes[i];
-    if (push !== undefined && push.outcome === undefined && Date.parse(push.at) + ttlMs > now.getTime()) {
-      return push;
-    }
-  }
-  return undefined;
-}
-
 /** 现在能不能主动找人。不能时给出原因和「最早什么时候再看」的时刻。 */
 export function canPush(rhythm: RhythmValue, now: Date, ttlMs: number): PushGate {
   const pushes = rhythm.pushes;

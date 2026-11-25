@@ -130,9 +130,6 @@ export function gradeCard(outcome: CheckOutcome, atomId: string): OutboundCard {
       };
 }
 
-/** 文字形态（终端通道、日志）。 */
-export const gradeReply = (outcome: CheckOutcome, atomId: string): string => cardAsText(gradeCard(outcome, atomId));
-
 /** 这道题了结了：解掉话题绑定（只在绑定还指向这道题时）；撤回还没送出去的题目；给主动触达的记录补上结果。
  *  题目根本没送到学生手里时记成 undelivered——那不是「没理会」，不该触发退避。 */
 async function settleAsk(
