@@ -5,6 +5,12 @@ import { MINUTES_PER_ITEM, planFragment, type FragmentItem } from "@learnloop/ag
 import { readyAtoms, unlocks } from "@learnloop/core";
 import { fail, id, optionValue, readState, type CliContext } from "../shared.ts";
 
+/** 「3」可以，「0」「1.5」「abc」不行。 */
+const isPositiveInteger = (raw: string): boolean => {
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0;
+};
+
 const fragmentLine = (item: FragmentItem): readonly [string, string] => {
   if (item.why === "due") return ["⏰", `到期复习，已逾期 ${Math.abs(item.dueInDays)} 天`];
   if (item.why === "learning") return ["🔥", "学过，还差一次通过"];
@@ -12,15 +18,26 @@ const fragmentLine = (item: FragmentItem): readonly [string, string] => {
 };
 
 export async function nextCommand(ctx: CliContext): Promise<void> {
+  // 选项全部先解析、先校验：参数不对就不去开库（以前先 readState 再看 --limit，next --limit --all 打印「拓扑序前 NaN 个」）
   const { graph } = ctx;
-  const { states, mastery } = await readState(ctx);
   const limitArg = optionValue(ctx.rest, "--limit");
+  if (limitArg !== undefined && !isPositiveInteger(limitArg)) fail("--limit 需要一个正整数（如 3）");
   const limit = limitArg === undefined ? 5 : Number(limitArg);
 
   const minutesArg = optionValue(ctx.rest, "--minutes");
-  if (minutesArg !== undefined) {
-    const minutes = Number(minutesArg);
-    if (!Number.isFinite(minutes) || minutes <= 0) fail("--minutes 需要一个正数（如 5）");
+  if (minutesArg !== undefined && (!Number.isFinite(Number(minutesArg)) || Number(minutesArg) <= 0)) {
+    fail("--minutes 需要一个正数（如 5）");
+  }
+  const minutes = minutesArg === undefined ? undefined : Number(minutesArg);
+
+  let lineFilter: string[] | undefined;
+  if (ctx.rest.includes("--line")) {
+    const v = optionValue(ctx.rest, "--line") ?? fail("--line 需要线名（如 ml 或 ml,eval）");
+    lineFilter = v.split(",").map((s) => s.trim()).filter(Boolean);
+  }
+
+  const { states, mastery } = await readState(ctx);
+  if (minutes !== undefined) {
     const plan = planFragment({ graph, states, mastery, minutes });
     console.log(`⏱️ 碎片 ${minutes} 分钟，能做 ${plan.items.length} 道：\n`);
     for (const item of plan.items) {
@@ -39,12 +56,6 @@ export async function nextCommand(ctx: CliContext): Promise<void> {
       console.log("答完一题就记一条证据：learnloop check <slug>，或在 daemon 的通道里回「来一题」。");
     }
     return;
-  }
-
-  let lineFilter: string[] | undefined;
-  if (ctx.rest.includes("--line")) {
-    const v = optionValue(ctx.rest, "--line") ?? fail("--line 需要线名（如 ml 或 ml,eval）");
-    lineFilter = v.split(",").map((s) => s.trim()).filter(Boolean);
   }
 
   let ready = readyAtoms(graph, states);

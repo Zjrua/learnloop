@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { existsSync } from "node:fs";
 import { loadAtoms } from "./loader.ts";
-import { type CliContext, fail, parseValueOption } from "./shared.ts";
+import { type CliContext, fail, optionValue } from "./shared.ts";
 import { nextCommand } from "./commands/next.ts";
 import { statusCommand } from "./commands/status.ts";
 import { reviewCommand } from "./commands/review.ts";
@@ -84,14 +84,9 @@ async function main(): Promise<void> {
   if (run === undefined) fail(`未知命令: ${cmd}（可用: ${Object.keys(COMMANDS).join(" / ")} / help）`);
 
   const ws = defaultWorkspace();
-  let atomsDir = ws.atomsDir;
-  let db = ws.db;
-  const atomsOpt = parseValueOption(rest, "--atoms");
-  if (atomsOpt.kind === "empty") fail("--atoms 需要一个目录参数");
-  if (atomsOpt.kind === "value") atomsDir = atomsOpt.value;
-  const dbOpt = parseValueOption(rest, "--db");
-  if (dbOpt.kind === "empty") fail("--db 需要一个路径参数");
-  if (dbOpt.kind === "value") db = dbOpt.value;
+  // 全局选项先解析：用得不对（缺值、值是另一个选项、空串、传了两次）在读原子库之前就报错
+  const atomsDir = optionValue(rest, "--atoms") ?? ws.atomsDir;
+  const db = optionValue(rest, "--db") ?? ws.db;
 
   const loaded = await loadAtoms(atomsDir);
   if (!loaded.ok) fail(loaded.errors.join("\n  "));

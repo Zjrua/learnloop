@@ -29,8 +29,9 @@ export async function checkCommand(ctx: CliContext): Promise<void> {
   const slug = positional(ctx.rest);
   if (slug === undefined) fail("用法: learnloop check <atom-slug> [--voice <音频文件>]（如 check lc0053）");
   const atom = atomBySlug(ctx.graph, slug);
-  const llm = await loadLlm("check");
+  // 选项先解析：参数不对就不去读配置、开库
   const voiceFile = optionValue(ctx.rest, "--voice");
+  const llm = await loadLlm("check");
   const workspace = await openWritable(ctx);
 
   // 语音作答：先转写成文字，再走和打字一样的检验

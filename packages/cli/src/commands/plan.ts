@@ -5,12 +5,13 @@ import { fail, id, optionValue, readState, type CliContext } from "../shared.ts"
 import { unjudgedItems, unjudgedLine } from "../view.ts";
 
 export async function planCommand(ctx: CliContext): Promise<void> {
-  const state = await readState(ctx);
+  // 选项先解析：参数不对就不去开库
   let lines: string[] | undefined;
   if (ctx.rest.includes("--lines")) {
     const v = optionValue(ctx.rest, "--lines") ?? fail("--lines 需要线名（如 ml,eval）");
     lines = v.split(",").map((s) => s.trim()).filter(Boolean);
   }
+  const state = await readState(ctx);
   const plan = planDay({
     graph: state.graph,
     states: state.states,

@@ -72,24 +72,52 @@ export function positional(rest: readonly string[]): string | undefined {
   return undefined;
 }
 
-/** `--x <值>` 选项的解析结果：未传 / 传了但缺值 / 合法值。 */
+/** `--x <值>` 选项的解析结果：没传 / 合法值，以及四种用得不对的形态——
+ *  empty（缺值）、flag（值是另一个选项）、blank（空串或全是空白）、duplicate（传了不止一次）。 */
 export type ValueOption =
   | { readonly kind: "missing" }
   | { readonly kind: "empty" }
+  | { readonly kind: "flag"; readonly flag: string }
+  | { readonly kind: "blank" }
+  | { readonly kind: "duplicate"; readonly values: readonly string[] }
   | { readonly kind: "value"; readonly value: string };
 
-/** 区分一个带值选项的三种形态（纯函数，供测试与报错共用）。 */
+/** 解析一个带值选项（纯函数，供测试与报错共用）。用得不对的不替学生猜：`--db --atoms` 不把 `--db` 当库名、
+ *  `--atoms a --atoms b` 不悄悄取第一个。 */
 export function parseValueOption(rest: readonly string[], name: string): ValueOption {
-  const i = rest.indexOf(name);
-  if (i < 0) return { kind: "missing" };
-  const value = rest[i + 1];
-  return value === undefined ? { kind: "empty" } : { kind: "value", value };
+  // 每次出现时紧跟在它后面的那个参数（没跟就是 undefined）
+  const values = rest.flatMap((arg, i): (string | undefined)[] => (arg === name ? [rest[i + 1]] : []));
+  if (values.length === 0) return { kind: "missing" };
+  if (values.length > 1) return { kind: "duplicate", values: values.map((v) => v ?? "") };
+  const value = values[0];
+  if (value === undefined) return { kind: "empty" };
+  if (value.trim() === "") return { kind: "blank" };
+  if (value.startsWith("--")) return { kind: "flag", flag: value };
+  return { kind: "value", value };
 }
 
-/** 选项的值（`--db <path>` 形态）；没给这个选项时为 undefined，传了但缺值时报错退出。 */
+/** 这个选项用得不对时的说明；没问题时 undefined。 */
+export function optionProblem(name: string, parsed: ValueOption): string | undefined {
+  switch (parsed.kind) {
+    case "empty":
+      return `${name} 需要一个值`;
+    case "flag":
+      return `${name} 需要一个值（后面跟的是另一个选项 ${parsed.flag}）`;
+    case "blank":
+      return `${name} 需要一个值（收到的是空串）`;
+    case "duplicate":
+      return `${name} 只能传一次（收到了 ${parsed.values.join("、")}）`;
+    default:
+      return undefined;
+  }
+}
+
+/** 选项的值（`--db <path>` 形态）；没给这个选项时为 undefined，用得不对（缺值 / 值是另一个选项 / 空串 /
+ *  重复传）时报错退出。所有带值选项都从这里走。 */
 export function optionValue(rest: readonly string[], name: string): string | undefined {
   const parsed = parseValueOption(rest, name);
-  if (parsed.kind === "empty") return fail(`${name} 需要一个值`);
+  const problem = optionProblem(name, parsed);
+  if (problem !== undefined) return fail(problem);
   return parsed.kind === "value" ? parsed.value : undefined;
 }
 
