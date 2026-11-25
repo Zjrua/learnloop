@@ -72,10 +72,25 @@ export function positional(rest: readonly string[]): string | undefined {
   return undefined;
 }
 
-/** 选项的值（`--db <path>` 形态）；没给这个选项时为 undefined。 */
-export function optionValue(rest: readonly string[], name: string): string | undefined {
+/** `--x <值>` 选项的解析结果：未传 / 传了但缺值 / 合法值。 */
+export type ValueOption =
+  | { readonly kind: "missing" }
+  | { readonly kind: "empty" }
+  | { readonly kind: "value"; readonly value: string };
+
+/** 区分一个带值选项的三种形态（纯函数，供测试与报错共用）。 */
+export function parseValueOption(rest: readonly string[], name: string): ValueOption {
   const i = rest.indexOf(name);
-  return i < 0 ? undefined : rest[i + 1];
+  if (i < 0) return { kind: "missing" };
+  const value = rest[i + 1];
+  return value === undefined ? { kind: "empty" } : { kind: "value", value };
+}
+
+/** 选项的值（`--db <path>` 形态）；没给这个选项时为 undefined，传了但缺值时报错退出。 */
+export function optionValue(rest: readonly string[], name: string): string | undefined {
+  const parsed = parseValueOption(rest, name);
+  if (parsed.kind === "empty") return fail(`${name} 需要一个值`);
+  return parsed.kind === "value" ? parsed.value : undefined;
 }
 
 /** 纯读命令的状态来源。库不存在 = 空证据（首次使用）；存在则走只读快照，真库不会被写。 */

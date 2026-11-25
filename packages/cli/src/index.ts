@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { existsSync } from "node:fs";
 import { loadAtoms } from "./loader.ts";
-import { type CliContext, fail } from "./shared.ts";
+import { type CliContext, fail, parseValueOption } from "./shared.ts";
 import { nextCommand } from "./commands/next.ts";
 import { statusCommand } from "./commands/status.ts";
 import { reviewCommand } from "./commands/review.ts";
@@ -86,10 +86,12 @@ async function main(): Promise<void> {
   const ws = defaultWorkspace();
   let atomsDir = ws.atomsDir;
   let db = ws.db;
-  for (let i = 0; i < rest.length; i++) {
-    if (rest[i] === "--atoms") atomsDir = rest[i + 1] ?? fail("--atoms 需要一个目录参数");
-    if (rest[i] === "--db") db = rest[i + 1] ?? fail("--db 需要一个路径参数");
-  }
+  const atomsOpt = parseValueOption(rest, "--atoms");
+  if (atomsOpt.kind === "empty") fail("--atoms 需要一个目录参数");
+  if (atomsOpt.kind === "value") atomsDir = atomsOpt.value;
+  const dbOpt = parseValueOption(rest, "--db");
+  if (dbOpt.kind === "empty") fail("--db 需要一个路径参数");
+  if (dbOpt.kind === "value") db = dbOpt.value;
 
   const loaded = await loadAtoms(atomsDir);
   if (!loaded.ok) fail(loaded.errors.join("\n  "));
