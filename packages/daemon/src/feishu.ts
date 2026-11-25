@@ -55,6 +55,10 @@ export function loadFeishuConfig(env: Record<string, string | undefined> = proce
  *  超时按「没取下来」处理：告诉学生再说一次，题继续等——一个卡住的下载不能一直占着这个话题的队。 */
 export const VOICE_DOWNLOAD_TIMEOUT_MS = 60_000;
 
+/** 取 tenant_access_token 的请求最多等多久。请求悬挂（连不上也不报错）时不能让 pending 永不清除、
+ *  之后所有发送都卡死：到点掐断在途的请求，下一次发送重新取。 */
+export const TOKEN_REQUEST_TIMEOUT_MS = 15_000;
+
 /** 适配器依赖的外部能力。默认实现：SDK 长连接 + 全局 fetch。 */
 export type FeishuTransport = {
   /** 建立长连接；每收到一条消息事件就调用 handler，每收到一次卡片回调就调用 onAction */
@@ -246,6 +250,8 @@ export function createFeishuChannel(
     readonly onLog?: (line: string) => void;
     /** 语音下载链的截止时间（毫秒），默认 VOICE_DOWNLOAD_TIMEOUT_MS */
     readonly voiceDownloadTimeoutMs?: number;
+    /** 取 token 请求的截止时间（毫秒），默认 TOKEN_REQUEST_TIMEOUT_MS */
+    readonly tokenTimeoutMs?: number;
   } = {},
 ): FeishuChannel {
   const transport = options.transport ?? sdkTransport;
@@ -253,6 +259,7 @@ export function createFeishuChannel(
   const log = options.onLog ?? (() => {});
   const doFetch = transport.fetch;
   const voiceDownloadTimeoutMs = options.voiceDownloadTimeoutMs ?? VOICE_DOWNLOAD_TIMEOUT_MS;
+  const tokenTimeoutMs = options.tokenTimeoutMs ?? TOKEN_REQUEST_TIMEOUT_MS;
 
   let inbound: ((msg: import("./channel.ts").InboundMessage) => Promise<void>) | undefined;
   let cached: { value: string; expiresAt: number } | undefined;
@@ -272,18 +279,38 @@ export function createFeishuChannel(
 
   function requestToken(): Promise<string> {
     return (async () => {
-      const res = await fetchOrThrow(`${base}/open-apis/auth/v3/tenant_access_token/internal`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ app_id: config.appId, app_secret: config.appSecret }),
-      });
-      const data = (await res.json()) as FeishuResponse;
-      if (data.code !== 0 || data.tenant_access_token === undefined) {
-        // 不回显接口的 msg：取 token 失败的报错可能带着请求参数
-        throw new Error(`取 tenant_access_token 失败（code ${data.code ?? res.status}）——核对 LEARNLOOP_FEISHU_APP_ID / _APP_SECRET`);
+      // 和 fetchVoice 同一招：到点两手一起做——掐断在途的请求，同时让等它的一方按超时走。
+      // 超时是 reject，tenantToken 的 finally 照样清 pending，下一次发送重新取。
+      const controller = new AbortController();
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        const res = await Promise.race([
+          fetchOrThrow(`${base}/open-apis/auth/v3/tenant_access_token/internal`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ app_id: config.appId, app_secret: config.appSecret }),
+            signal: controller.signal,
+          }),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              const timeout = new Error(`取 tenant_access_token 超时（${tokenTimeoutMs} 毫秒内没返回）`);
+              controller.abort(timeout);
+              reject(timeout);
+            }, tokenTimeoutMs);
+            // 这个定时器不撑着进程
+            timer.unref?.();
+          }),
+        ]);
+        const data = (await res.json()) as FeishuResponse;
+        if (data.code !== 0 || data.tenant_access_token === undefined) {
+          // 不回显接口的 msg：取 token 失败的报错可能带着请求参数
+          throw new Error(`取 tenant_access_token 失败（code ${data.code ?? res.status}）——核对 LEARNLOOP_FEISHU_APP_ID / _APP_SECRET`);
+        }
+        cached = { value: data.tenant_access_token, expiresAt: Date.now() + (data.expire ?? 7200) * 1000 - TOKEN_SKEW_MS };
+        return cached.value;
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
       }
-      cached = { value: data.tenant_access_token, expiresAt: Date.now() + (data.expire ?? 7200) * 1000 - TOKEN_SKEW_MS };
-      return cached.value;
     })();
   }
 

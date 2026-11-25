@@ -511,6 +511,32 @@ describe("createFeishuChannel（假的传输层）", () => {
     expect(tokens).toBe(2);
   });
 
+  it("取 token 的请求悬挂不动：到截止时间抛超时，之后重新取——一次悬挂不再卡死所有发送", async () => {
+    let tokenCalls = 0;
+    let sendCalls = 0;
+    feishu = createFeishuChannel(CONFIG, {
+      tokenTimeoutMs: 50,
+      transport: {
+        listen: () => ({ close() {} }),
+        fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+          const url = String(input);
+          if (url.includes("tenant_access_token")) {
+            tokenCalls += 1;
+            // 第一个 token 请求永远不返回
+            if (tokenCalls === 1) return new Promise<Response>(() => {});
+            return new Response(JSON.stringify({ code: 0, tenant_access_token: "t-ok", expire: 7200 }), { status: 200 });
+          }
+          sendCalls += 1;
+          return new Response(JSON.stringify({ code: 0, msg: "success", data: { message_id: "om_new" } }), { status: 200 });
+        }) as typeof fetch,
+      },
+    });
+    await expect(feishu.channel.send("feishu:chat:oc_chat", { text: "x" })).rejects.toThrow(/超时/);
+    await feishu.channel.send("feishu:chat:oc_chat", { text: "y" });
+    expect(tokenCalls).toBe(2);
+    expect(sendCalls).toBe(1);
+  });
+
   it("网络层失败：报错里带上原因（发件箱靠它写日志）", async () => {
     const reset = Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
     feishu = createFeishuChannel(CONFIG, {
