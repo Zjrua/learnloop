@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { buildValidationSet, runJudgeValidation, stubVerdict, type ValSample } from "./judge-validation.ts";
+import { buildArchiveDoc, buildValidationSet, runJudgeValidation, stubVerdict, type ValSample } from "./judge-validation.ts";
 import { cohensKappa, degenerateBaseline, judgeMetrics } from "./stats.ts";
 
 const llm = { baseUrl: "http://llm.test/v1", apiKey: "k", model: "m" };
@@ -15,6 +15,8 @@ function stubJudge(reply: (question: string) => string): void {
 }
 
 const json = (passed: boolean, feedback: string): string => JSON.stringify({ passed, feedback });
+
+const validation = buildValidationSet();
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -70,7 +72,6 @@ describe("runJudgeValidation（unavailable 不算误判）", () => {
 });
 
 describe("degenerateBaseline 与 dry-run 桩（两个数必须来自不同计算）", () => {
-  const validation = buildValidationSet();
 
   it("默认验证集上永远-pass 的 accuracy = ok 样本占比（8/20 = 0.40）", () => {
     const okRatio = validation.filter((s) => s.label).length / validation.length;
@@ -90,5 +91,37 @@ describe("degenerateBaseline 与 dry-run 桩（两个数必须来自不同计算
     const stubAccuracy = judgeMetrics({ tp, fp, fn, tn }).accuracy;
     const baseline = degenerateBaseline(validation.map((s) => s.label)).accuracy;
     expect(stubAccuracy).not.toBeCloseTo(baseline);
+  });
+});
+
+describe("buildArchiveDoc（judge 回归归档）", () => {
+  it("默认验证集全部判定 → 归档里逐样本行数 = 样本数（20）", async () => {
+    stubJudge(() => json(true, "ok"));
+    const r = await runJudgeValidation(llm);
+    const doc = buildArchiveDoc({ date: "2026-11-25", model: "m", result: r, samples: validation });
+    expect(doc.split("\n").filter((l) => /^\| S\d+ /.test(l))).toHaveLength(validation.length);
+    expect(doc).toContain("judge 回归 2026-11-25");
+    expect(doc).toContain("模型：m");
+  });
+
+  it("unavailable 的样本单独标出，不混进逐样本表", async () => {
+    const replies: Record<string, string> = {
+      Q1: json(true, "讲对了"),
+      Q2: json(false, "概念错误"),
+      Q3: "我不会判",
+      Q4: json(false, "误判"),
+    };
+    stubJudge((q) => replies[q] ?? "");
+    const four: ValSample[] = [
+      { id: "S1", question: "Q1", reference: "r", answer: "a", label: true },
+      { id: "S2", question: "Q2", reference: "r", answer: "a", label: false, defect: "概念错误" },
+      { id: "S3", question: "Q3", reference: "r", answer: "a", label: false, defect: "缺关键要素" },
+      { id: "S4", question: "Q4", reference: "r", answer: "a", label: true },
+    ];
+    const r = await runJudgeValidation(llm, four);
+    const doc = buildArchiveDoc({ date: "2026-11-25", model: "m", result: r, samples: four });
+    expect(doc.split("\n").filter((l) => /^\| S\d+ /.test(l))).toHaveLength(3);
+    expect(doc).toContain("unavailable 样本");
+    expect(doc).toContain("- S3（标注 not_ok，无判定与 feedback）");
   });
 });

@@ -113,6 +113,54 @@ export type JudgeValResult = {
   }[];
 };
 
+/** judge 回归的归档文档（Markdown）：日期、模型、矩阵与指标、逐样本判定。
+ * 归档进 eval/archives/，让「20/20」这类口头声明有仓内可查的记录。 */
+export function buildArchiveDoc(input: {
+  readonly date: string;
+  readonly model: string;
+  readonly result: JudgeValResult;
+  readonly samples: readonly ValSample[];
+}): string {
+  const { date, model, result: r, samples } = input;
+  const labelName = (l: boolean) => (l ? "ok" : "not_ok");
+  const brief = (s: string) => s.slice(0, 120).replace(/\s+/g, " ");
+  const lines: string[] = [
+    `# judge 回归 ${date}`,
+    "",
+    `- 日期：${date}`,
+    `- 模型：${model}`,
+    `- 验证集：${samples.length} 样本（${samples.filter((s) => s.label).length} ok + ${samples.filter((s) => !s.label).length} not_ok），正类 = fail`,
+    "",
+    "## 指标",
+    "",
+    `- 混淆矩阵：tp=${r.confusion.tp} fp=${r.confusion.fp} fn=${r.confusion.fn} tn=${r.confusion.tn}`,
+    `- accuracy = ${r.metrics.accuracy.toFixed(2)}  Wilson 95% CI [${r.metrics.accuracyCi[0].toFixed(2)}, ${r.metrics.accuracyCi[1].toFixed(2)}]`,
+    `- precision(fail) = ${r.metrics.precision.toFixed(2)}  recall = ${r.metrics.recall.toFixed(2)}  f1 = ${r.metrics.f1.toFixed(2)}`,
+    `- Cohen's κ = ${r.kappa.toFixed(2)}`,
+    `- 退化基线（永远-pass）accuracy = ${r.degenerateBaseline.accuracy.toFixed(2)}`,
+    `- unavailable: ${r.unavailable}（未计入）${r.unavailableIds.length > 0 ? `：${r.unavailableIds.join(", ")}` : ""}`,
+    "",
+    "## 逐样本判定",
+    "",
+    "| id | 标注 | 判定 | 对错 | feedback（前 120 字） |",
+    "| --- | --- | --- | --- | --- |",
+  ];
+  for (const s of r.samples) {
+    lines.push(
+      `| ${s.id} | ${labelName(s.label)} | ${s.predicted ? "pass" : "fail"} | ${s.ok ? "✓" : "✗"} | ${brief(s.feedback)} |`,
+    );
+  }
+  if (r.unavailable > 0) {
+    lines.push("", "## unavailable 样本（判分器故障，未计入）", "");
+    for (const id of r.unavailableIds) {
+      const s = samples.find((x) => x.id === id);
+      lines.push(`- ${id}（标注 ${s === undefined ? "?" : labelName(s.label)}，无判定与 feedback）`);
+    }
+  }
+  lines.push("", "局限：人工构造非盲标；S- 为明显缺陷，结论限「明显缺陷检出」；prevalence 50% 不可外推 PPV。", "");
+  return lines.join("\n");
+}
+
 /** 跑 judge 验证：每样本判 1 次（judge 内部已要求严格 JSON，多次投票留 M5 按需加）。 */
 export async function runJudgeValidation(
   llm: LlmConfig,

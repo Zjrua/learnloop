@@ -6,10 +6,11 @@
  *   node --experimental-strip-types eval/run.ts judge --dry-run   # 桩，不调 LLM
  */
 
-import { buildValidationSet, runJudgeValidation, stubVerdict } from "./judge-validation.ts";
+import { buildArchiveDoc, buildValidationSet, runJudgeValidation, stubVerdict } from "./judge-validation.ts";
 import { cohensKappa, degenerateBaseline, judgeMetrics, mcnemarExact, wilsonCi } from "./stats.ts";
 import { loadEnvFile, loadLlmConfig } from "@learnloop/agent";
-import { join } from "node:path";
+import { mkdir, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 
 const cmd = process.argv[2] ?? "help";
 
@@ -80,6 +81,18 @@ async function judgeCmd(dryRun: boolean): Promise<void> {
     console.log("全部判定正确。");
   }
   console.log(`\n局限: 人工构造非盲标; S- 为明显缺陷, 结论限"明显缺陷检出"; prevalence 50% 不可外推 PPV。`);
+
+  // 归档：--archive <path> 或默认 eval/archives/judge-<日期>.md，逐样本判定留仓内可查的记录
+  const archiveIdx = process.argv.indexOf("--archive");
+  const date = new Date().toISOString().slice(0, 10);
+  const archivePath =
+    archiveIdx >= 0 && process.argv[archiveIdx + 1] !== undefined
+      ? process.argv[archiveIdx + 1]!
+      : join("eval/archives", `judge-${date}.md`);
+  const doc = buildArchiveDoc({ date, model: llm.model, result: r, samples });
+  await mkdir(dirname(archivePath), { recursive: true });
+  await writeFile(archivePath, doc, "utf8");
+  console.log(`归档: ${archivePath}`);
 }
 
 if (cmd === "self-check") {
