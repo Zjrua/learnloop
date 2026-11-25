@@ -245,6 +245,51 @@ describe("createFeishuChannel（假的传输层）", () => {
     expect(JSON.stringify(calls[0]?.body)).toBe(JSON.stringify({ app_id: "cli_x", app_secret: "sec" }));
   });
 
+  it("语音与文字按到达顺序投递：语音没下载完，后到的文字不会被先投出去", async () => {
+    // 语音资源的响应被一道手动放行的闸门挡住，模拟下载很慢
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const got: InboundMessage[] = [];
+    feishu = createFeishuChannel(CONFIG, {
+      transport: {
+        listen: (_config, h) => {
+          handler = h;
+          return { close() {} };
+        },
+        fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+          const url = String(input);
+          calls.push({ method: init?.method ?? "GET", url, auth: undefined, body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined });
+          if (url.includes("tenant_access_token")) {
+            return new Response(JSON.stringify({ code: 0, tenant_access_token: "t-ok", expire: 7200 }), { status: 200 });
+          }
+          if (url.includes("/resources/")) {
+            await gate;
+            return new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 });
+          }
+          return new Response(JSON.stringify({ code: 0, msg: "success" }), { status: 200 });
+        }) as typeof fetch,
+      },
+    });
+    feishu.channel.onMessage?.(async (m) => {
+      got.push(m);
+    });
+    feishu.start();
+    // 先到语音、再到文字
+    handler?.(p2p(audioMsg("m5")));
+    handler?.(p2p(textMsg("t1", "来一题")));
+    for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+    // 语音还在下载：谁都没被投递，文字没有抢跑
+    expect(got).toEqual([]);
+    release();
+    for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+    // 投递顺序与到达顺序一致：先是语音（带着音频），再是文字
+    expect(got.map((m) => m.id)).toEqual(["m5", "t1"]);
+    expect(got[0]?.audio).toMatchObject({ filename: "m5.ogg" });
+    expect(got[1]).toMatchObject({ id: "t1", text: "来一题" });
+  });
+
   it("发到话题里用 reply（留在话题内），发到单聊用 create；token 只取一次", async () => {
     const ch = open();
     await ch.channel.send("feishu:topic:root_9", { text: "✅ 通过" });

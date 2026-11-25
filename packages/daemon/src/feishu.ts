@@ -319,6 +319,11 @@ export function createFeishuChannel(
     return { bytes: new Uint8Array(await res.arrayBuffer()), filename: `${messageId}.ogg` };
   }
 
+  /** 入站投递按到达顺序串行：语音要等下载完才转交，不能让后到的文字先插队。
+   *  只保证「调用 inbound() 的顺序」与到达一致（daemon 那头对处理本身也是串行的）；
+   *  下载也因此一个个来，不再并行。 */
+  let inboundOrder: Promise<void> = Promise.resolve();
+
   function handleEvent(event: unknown): void {
     const parsed = parseEvent(event);
     const sender = senderOpenId(event);
@@ -349,18 +354,23 @@ export function createFeishuChannel(
       }).catch((e: unknown) => log(`处理飞书消息出错：${describeError(e)}`));
     };
     if (parsed.kind === "audio") {
-      void download(parsed.messageId, parsed.fileKey)
-        .then((audio) => deliver(audio))
-        .catch((e: unknown) => {
-          // 语音没取下来：直接告诉学生，别把一条「没有文字的消息」交给 daemon
+      // 语音占住自己的位子：下载完在原位投递；下载失败也在原位回复学生，别把空消息交给 daemon
+      inboundOrder = inboundOrder.then(async () => {
+        try {
+          deliver(await download(parsed.messageId, parsed.fileKey));
+        } catch (e: unknown) {
           log(`语音下载失败：${describeError(e)}`);
           void channel
             .send(parsed.threadKey, { text: "这段语音没取下来，请再发一次，或者直接打字。" })
             .catch(() => {});
-        });
+        }
+      });
       return;
     }
-    deliver();
+    // 文字排在前面那些位子之后：还有语音没投出去（下载没完成），文字不会被先投递
+    inboundOrder = inboundOrder.then(() => {
+      deliver();
+    });
   }
 
   /** 配了 LEARNLOOP_FEISHU_OPEN_ID 就只理这个人的消息和点击。 */
