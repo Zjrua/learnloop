@@ -13,7 +13,7 @@ import { mkdir, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { Harness, createRegistry } from "@earendil-works/pi-durable";
-import type { Storage, TaskId } from "@earendil-works/pi-durable";
+import type { Storage, TaskId, Tx } from "@earendil-works/pi-durable";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { deriveStates, type Atom, type Graph } from "@learnloop/core";
 import {
@@ -502,36 +502,42 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
    *  回复的幂等键由事件派生，见 post。 */
   let current: { readonly id: string; readonly sent: readonly string[] } | undefined;
   let said = 0;
-  /** 写进发件箱。Worker 不直接回话，都从这里走。
+  /** post 的事务体：回复写进发件箱（发件箱写入只有这一处）——post 自己一个 commit 走它，
+   *  陪学追问的合并提交也走它。event = 正在处理的那条入站事件；不在入站处理里发的（目前没有）传 undefined。
    *
    *  幂等键（条目 id，飞书拿它当 uuid）：在处理某条入站事件时由「事件 + 回复内容」的摘要定下来。同一条事件
    *  没处理完就崩了、重启后重投，重新处理时一字不差的回复算出同一个键，不再发——不管上次那条是送出去了、
    *  还留在发件箱里，还是已经被放弃（去重记录的 replies 与发件箱的写入在同一个 commit 里落库）。
    *  内容不一样的（比如重试时导师答得不一样、上次发的是出错提示）是另一条回复，照常发。
    *  不在入站处理里发的（目前没有）才用时间戳。 */
+  async function postIn(
+    tx: Tx,
+    threadKey: string,
+    msg: { readonly text: string; readonly card?: OutboundCard },
+    event: { readonly id: string; readonly sent: readonly string[] } | undefined,
+  ): Promise<void> {
+    let id: string;
+    if (event === undefined) {
+      id = `say:${Date.now()}:${(said += 1)}`;
+    } else {
+      const key = replyKey(event.id, msg);
+      if (event.sent.includes(key)) return;
+      id = `${SAY_PREFIX}${key}`;
+      await commitInboundReply(tx, event.id, key);
+    }
+    await commitOutbox(tx, {
+      id,
+      threadKey,
+      text: msg.text,
+      ...(msg.card === undefined ? {} : { card: msg.card }),
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  /** Worker 不直接回话，都从发件箱走（自己一个 commit）。 */
   const post = (threadKey: string, msg: { readonly text: string; readonly card?: OutboundCard }): Promise<unknown> => {
     const event = current;
-    return harness.commit(
-      async (tx) => {
-        let id: string;
-        if (event === undefined) {
-          id = `say:${Date.now()}:${(said += 1)}`;
-        } else {
-          const key = replyKey(event.id, msg);
-          if (event.sent.includes(key)) return;
-          id = `${SAY_PREFIX}${key}`;
-          await commitInboundReply(tx, event.id, key);
-        }
-        await commitOutbox(tx, {
-          id,
-          threadKey,
-          text: msg.text,
-          ...(msg.card === undefined ? {} : { card: msg.card }),
-          createdAt: new Date().toISOString(),
-        });
-      },
-      ctx,
-    );
+    return harness.commit((tx) => postIn(tx, threadKey, msg, event), ctx);
   };
   const say = (threadKey: string, text: string): Promise<unknown> => post(threadKey, { text });
   const sayCard = (threadKey: string, card: OutboundCard): Promise<unknown> =>
@@ -638,11 +644,11 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
     });
   }
 
-  /** 陪学状态写回 TutorDoc（history + 摘要，一个 commit）：重启后这段陪学还在。题目记忆保留。
+  /** saveTutoring 的提交体：陪学状态写回 TutorDoc（history + 摘要）。返回 false = 这个话题在陪学开始之后
+   *  又出过题（多半是调度器推的），这段陪学已经过去了，不写——回话照发，只是不把它盖到新题上。
    *  底稿（这个话题上最近问的题）在提交里读：提交外读了、提交里整条盖回去的话，其间调度器记下的新题
-   *  就被旧值盖掉了。这个话题在陪学开始之后又出过题（多半是调度器推的）的话，这段陪学已经过去了，
-   *  不写——回话照发，只是不把它盖到新题上。 */
-  async function saveTutoring(threadKey: string, t: Tutoring): Promise<void> {
+   *  就被旧值盖掉了。 */
+  async function saveTutoringIn(tx: Tx, threadKey: string, t: Tutoring): Promise<boolean> {
     const startedAt = new Date(t.startedAt).toISOString();
     // 陪学历史只有 user/assistant 两态（开场与追问都是成对的师生轮），收窄存进 TutorDoc
     const session: TutorSession = {
@@ -653,19 +659,22 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
       summarizedUpTo: t.summary.summarizedUpTo,
       baseOffset: t.baseOffset,
     };
-    const saved = await harness.commit(async (tx) => {
-      const doc = await tx.doc(TutorDoc);
-      const prev = doc[threadKey];
-      // 真的「最近问的题」比这段陪学开始得晚：陪学已经过去了（陪学落点 sessionOnly 不是真的题，不算）
-      if (prev !== undefined && prev.sessionOnly !== true && Date.parse(prev.askedAt) > t.startedAt) return false;
-      // 话题上从没问过题的（开门就「讲解 X」）、或上一条也是陪学落点：条目记成陪学落点
-      // （sessionOnly）——它不是真的「最近问的题」，不参与「讲讲这一块」的指代
-      doc[threadKey] =
-        prev === undefined || prev.sessionOnly === true
-          ? { atomId: t.atom.id, askedAt: startedAt, sessionOnly: true, session }
-          : { ...prev, session };
-      return true;
-    }, ctx);
+    const doc = await tx.doc(TutorDoc);
+    const prev = doc[threadKey];
+    // 真的「最近问的题」比这段陪学开始得晚：陪学已经过去了（陪学落点 sessionOnly 不是真的题，不算）
+    if (prev !== undefined && prev.sessionOnly !== true && Date.parse(prev.askedAt) > t.startedAt) return false;
+    // 话题上从没问过题的（开门就「讲解 X」）、或上一条也是陪学落点：条目记成陪学落点
+    // （sessionOnly）——它不是真的「最近问的题」，不参与「讲讲这一块」的指代
+    doc[threadKey] =
+      prev === undefined || prev.sessionOnly === true
+        ? { atomId: t.atom.id, askedAt: startedAt, sessionOnly: true, session }
+        : { ...prev, session };
+    return true;
+  }
+
+  /** 陪学状态写回 TutorDoc（history + 摘要，一个 commit）：重启后这段陪学还在。题目记忆保留。 */
+  async function saveTutoring(threadKey: string, t: Tutoring): Promise<void> {
+    const saved = await harness.commit((tx) => saveTutoringIn(tx, threadKey, t), ctx);
     if (!saved) tutoring.delete(threadKey);
   }
 
@@ -802,29 +811,42 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
     });
   }
 
-  /** 陪学中的一轮答疑。窗口长了会压成摘要（见 history.ts）。 */
-  async function tutorTurn(threadKey: string, t: Tutoring, asked: string): Promise<string> {
+  /** 陪学中的一轮答疑。窗口长了会压成摘要（见 history.ts）。
+   *  追加 history（TutorDoc）、回复入箱、标 done 在同一个 commit 里：要么都在、要么都不在——
+   *  落库之后才崩的（没等到回执），三样都齐，重投进来直接丢弃，history 不会重复追加、回复不会重发；
+   *  落库之前崩的什么都不落，重投重新答一轮（模型调用留在提交外，重放会再花一次 token，可接受）。
+   *  内存里的陪学状态提交成功才更新；不写的（话题上之后又出了题）由提交体返回 false，这里删掉这段陪学。 */
+  async function tutorTurn(threadKey: string, t: Tutoring, asked: string): Promise<void> {
     // baseOffset 告诉摘要这一段 history 开头裁掉过多少条：绝对偏移（summarizedUpTo）才换算得回来
     const { recent, state } = await condenseHistory(options.llm, t.history, t.summary, t.baseOffset);
-    t.summary = state;
     const masteryLine = buildMasteryLine((await workspace.mastery())[t.atom.id]);
     let reply: string;
     try {
-      reply = await deps.tutorFollowUp(t.atom, recent, asked, masteryLine, t.summary.summary);
+      reply = await deps.tutorFollowUp(t.atom, recent, asked, masteryLine, state.summary);
     } catch (e) {
-      return `导师这次没答上来（${describeError(e)}）。再发一次，或者换个问法。`;
+      // 没答上来不落 history，只回个错误提示
+      t.summary = state;
+      await say(threadKey, `导师这次没答上来（${describeError(e)}）。再发一次，或者换个问法。`);
+      return;
     }
     const turns: LlmMessage[] = [...t.history, { role: "user", content: asked }, { role: "assistant", content: reply }];
     // 裁剪时同步重定位：被裁掉的总条数记进 baseOffset，摘要的绝对偏移不用动
-    if (turns.length > 24) {
-      t.baseOffset += turns.length - 24;
-      t.history = turns.slice(-24);
-    } else {
-      t.history = turns;
-    }
-    // 写回 TutorDoc：这段陪学重启后还在（一个 commit）
-    await saveTutoring(threadKey, t);
-    return reply;
+    const trimmed = turns.length > 24;
+    const next: Tutoring = trimmed
+      ? { ...t, history: turns.slice(-24), baseOffset: t.baseOffset + (turns.length - 24), summary: state }
+      : { ...t, history: turns, summary: state };
+    const event = current;
+    const saved = await harness.commit(async (tx) => {
+      // ① history 落库（话题上之后又出过题就不写，见 saveTutoringIn）；不写也照常回话、照常标 done
+      const wrote = await saveTutoringIn(tx, threadKey, next);
+      // ② 回复入箱
+      await postIn(tx, threadKey, { text: reply }, event);
+      // ③ 这条事件处理完了（inbound 收尾再标一次也不双写：已 done 的条目什么都不写）
+      if (event !== undefined) await commitInboundDone(tx, event.id);
+      return wrote;
+    }, ctx);
+    if (saved) tutoring.set(threadKey, next);
+    else tutoring.delete(threadKey);
   }
 
   /** 学生自己要一道题：按 5 分钟的碎片挑，刚学完的那块优先。同一话题上还有题在等就先撤掉它。 */
@@ -954,7 +976,8 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
         const active = await activeTutoring(threadKey);
         if (active !== undefined && (named === undefined || named.id === active.atom.id)) {
           // 陪学进行中、没换话题（或者点的还是这块）：这就是这段陪学里的追问，接着在这块知识的上下文里答
-          await say(threadKey, await tutorTurn(threadKey, active, text));
+          // （回复入箱在 tutorTurn 里，与 history、标 done 同一次提交）
+          await tutorTurn(threadKey, active, text);
           break;
         }
         // 没在陪学（或者点了别的知识点）：开一段新的陪学
@@ -974,7 +997,7 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
       case "chat": {
         const active = await activeTutoring(threadKey);
         if (active === undefined) await say(threadKey, await chatWorker(threadKey, text, viaVoice));
-        else await say(threadKey, await tutorTurn(threadKey, active, text));
+        else await tutorTurn(threadKey, active, text);
         break;
       }
       case "ingest":
@@ -1119,6 +1142,7 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
     // 回答投给题目、建题这两种效果，与标 done 在同一个 commit 里落库（见 deliverAnswer 与 createMicroCheck）。
     // 回答在投出去之前还先绑了 taskId（见 process 的 attach 分支）：信号提交之前崩了的，重投不走 Router、
     // 只投那道题（见 handle 的重放路径）——话题上后来换的新题不会被这份旧答案投到。
+    // 陪学追问的 history 与回复也一样（见 tutorTurn）：落库之后才崩的，重投进来是 done，直接丢弃。
     const admitted = await admit(msg.id);
     if (admitted === undefined) return;
     current = { id: msg.id, sent: admitted.replies };

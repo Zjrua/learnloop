@@ -1248,6 +1248,44 @@ describe("daemon：重启之后", () => {
     expect(channel.texts().at(-1)).toBe("答疑 到期 A：再展开说说");
   });
 
+  it("陪学追问的 history、回复、标 done 同一次提交：刚落库就崩 → 重启重投，不重复追加历史、回复只发一次", async () => {
+    const { open, channel, clock, db, logs, tutorOpenings, tutorFollowUps } = await fixture();
+    // 「落了库才崩」：提交落盘了、进程在得知成功之前死掉——重投进来重放的就是这个窗口。
+    // TutorDoc 的更新提交里认不出文档 kind（只有数字 id 和 delta ops），靠追问原文认出这次提交
+    const crash = { on: false, after: true, match: (batch: string) => batch.includes("那第二步是为什么？") };
+    const first = await open({ storage: crashingStorage(await openNodeSqliteStorage(db), crash) });
+    await first.inbound(msg("q1", "来一题"));
+    await first.inbound(msg("a1", "我不太清楚"));
+    await first.inbound(msg("s1", "讲解"));
+    expect(tutorOpenings).toHaveLength(1);
+    expect((await first.workspace.tutorMemory())[THREAD]?.session?.history).toHaveLength(2);
+
+    // 追问的这一轮（history 落库、回复入箱、标 done）刚落库就崩：效果都在，进程没等到回执
+    crash.on = true;
+    await first.inbound(msg("f1", "那第二步是为什么？"));
+    expect(logs.some((l) => l.includes("进程崩了"))).toBe(true);
+    await first.close().catch(() => {});
+    daemons.pop();
+    clock.clear();
+
+    // 重启：崩溃前那条回复还在发件箱里，启动补送——只送这一次
+    const second = await open();
+    await second.idle();
+    expect(channel.texts().filter((t) => t.includes("答疑"))).toEqual(["答疑 到期 A：那第二步是为什么？"]);
+
+    // 飞书重投同一条事件：三样效果已经一起落库（done），直接丢弃——导师不再跑一轮，history 不重复追加
+    await second.inbound(msg("f1", "那第二步是为什么？"));
+    expect(tutorFollowUps).toHaveLength(1);
+    const memory = (await second.workspace.tutorMemory())[THREAD];
+    // 开场两轮 + 这一次的问与答
+    expect(memory?.session?.history).toHaveLength(4);
+    expect(channel.texts().filter((t) => t.includes("答疑"))).toHaveLength(1);
+    const entry = (
+      (await second.workspace.session.snapshot(InboundSeenDoc, BACKGROUND_CONTEXT)) ?? { items: [] as SeenEntry[] }
+    ).items.find((e) => e.id === "f1");
+    expect(entry).toMatchObject({ status: "done" });
+  });
+
   it("崩溃在答案信号提交之前 → 重启 → 话题上换了新题：重投的旧答案只投原题，不改投到新题", async () => {
     const { open, channel, clock, db, logs } = await fixture();
     const crash = { on: false, match: (batch: string) => batch.includes("learnloop.student-answer") };
