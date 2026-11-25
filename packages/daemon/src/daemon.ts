@@ -837,10 +837,7 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
       const result = await harness.signal(taskId, StudentAnswer, "answer", { text }, ctx);
       if (result === "closed" || result === "not_found") {
         // 那道题已经结束（比如刚好超时）：只清掉仍指向它的绑定，当作新消息重新路由
-        await harness.commit(async (tx) => {
-          const routes = await tx.doc(ThreadRouteDoc);
-          if (routes[threadKey]?.taskId === open!.taskId) delete routes[threadKey];
-        }, ctx);
+        await clearRoute(threadKey, open!.taskId);
         if (!rerouted) return process(threadKey, text, true, viaVoice);
         return undefined;
       }
