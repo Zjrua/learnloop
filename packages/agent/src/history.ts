@@ -14,11 +14,13 @@ export const STUDY_WINDOW = 12;
 export type SummaryState = {
   /** 当前画像；还没挤压过任何对话时为 undefined */
   readonly summary: string | undefined;
-  /** history 里已经压进画像的前缀条数 */
-  readonly summarizedCount: number;
+  /** 会话内累计的消息序号：第 0..summarizedUpTo 条已压进画像（**绝对偏移**，含已被裁掉的消息）。
+   *  相对计数（「history 里前多少条」）在调用方裁剪历史后会失真——overflow 的起点变了，
+   *  摘要就不再吸收新内容（见 condenseHistory 的 baseOffset）。 */
+  readonly summarizedUpTo: number;
 };
 
-export const EMPTY_SUMMARY: SummaryState = { summary: undefined, summarizedCount: 0 };
+export const EMPTY_SUMMARY: SummaryState = { summary: undefined, summarizedUpTo: 0 };
 
 /** 窗口切分：recent 保留末尾 windowSize 条；溢出整对切（history 总是 user/assistant 成对追加）。 */
 export function splitWindow(history: readonly LlmMessage[], windowSize: number): {
@@ -52,22 +54,26 @@ export async function summarizeOverflow(
 }
 
 /** 一轮对话前调用：返回这一轮该带的历史，以及推进后的画像状态。
- * 只摘要「还没压过」的溢出——同一个前缀不会被反复送进摘要模型。 */
+ * 只摘要「还没压过」的溢出——同一个前缀不会被反复送进摘要模型。
+ * baseOffset：history 开头已经被调用方裁掉的总条数（裁了不告的话，绝对偏移就换算不回当前
+ * history 的下标）。不裁剪的调用方（study 命令）用默认值 0。 */
 export async function condenseHistory(
   llm: LlmConfig,
   history: readonly LlmMessage[],
   state: SummaryState,
+  baseOffset = 0,
   summarize: typeof summarizeOverflow = summarizeOverflow,
 ): Promise<{ recent: LlmMessage[]; state: SummaryState }> {
   const { recent, overflow } = splitWindow(history, STUDY_WINDOW);
-  const fresh = overflow.slice(state.summarizedCount);
+  // 绝对偏移换算回当前 history 的下标：裁剪之后 overflow 的起点不再是 0
+  const fresh = overflow.slice(Math.max(0, state.summarizedUpTo - baseOffset));
   if (fresh.length === 0) return { recent, state };
   try {
     const summary = await summarize(llm, fresh, state.summary);
-    return { recent, state: { summary, summarizedCount: overflow.length } };
+    return { recent, state: { summary, summarizedUpTo: baseOffset + overflow.length } };
   } catch {
     // 摘要模型不可用：降级为拼接溢出原文的头部，窗口照常
     const raw = fresh.map((m) => m.content).join("\n").slice(0, 500);
-    return { recent, state: { summary: mergeSummary(state.summary, raw), summarizedCount: overflow.length } };
+    return { recent, state: { summary: mergeSummary(state.summary, raw), summarizedUpTo: baseOffset + overflow.length } };
   }
 }

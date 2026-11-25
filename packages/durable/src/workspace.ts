@@ -222,8 +222,10 @@ export type TutorSession = {
   history: TutorTurn[];
   /** 学生画像（较早的对话压成的，见 agent/history.ts） */
   summary?: string;
-  /** history 里已经压进画像的前缀条数 */
-  summarizedCount: number;
+  /** 会话内累计的、已压进画像的消息条数（绝对偏移，含被裁掉的） */
+  summarizedUpTo: number;
+  /** history 开头已被裁掉的总条数：summarizedUpTo 换算回当前 history 下标用 */
+  baseOffset: number;
 };
 
 export type TutorMemory = {

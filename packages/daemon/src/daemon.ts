@@ -577,7 +577,7 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
   // ---- 陪学（「学」的意图）----
   // 学生想弄懂一块知识时进来：导师先把这块讲清楚（他刚答过题就结合着讲），之后他在这个话题上接着问，
   // 都在这块知识的上下文里答。来一题、停、或者改学别的知识点，这段陪学就结束了。
-  type Tutoring = { atom: Atom; startedAt: number; history: LlmMessage[]; summary: SummaryState };
+  type Tutoring = { atom: Atom; startedAt: number; history: LlmMessage[]; summary: SummaryState; baseOffset: number };
   const tutoring = new Map<string, Tutoring>();
 
   // 重启恢复：TutorDoc 里还开着的陪学装回内存（startedAt 用持久化的值；原子已不在库里的不恢复）
@@ -590,7 +590,8 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
       atom,
       startedAt: Date.parse(s.startedAt),
       history: [...s.history],
-      summary: { summary: s.summary, summarizedCount: s.summarizedCount },
+      summary: { summary: s.summary, summarizedUpTo: s.summarizedUpTo },
+      baseOffset: s.baseOffset,
     });
   }
 
@@ -604,7 +605,8 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
       startedAt,
       history: t.history as TutorTurn[],
       ...(t.summary.summary === undefined ? {} : { summary: t.summary.summary }),
-      summarizedCount: t.summary.summarizedCount,
+      summarizedUpTo: t.summary.summarizedUpTo,
+      baseOffset: t.baseOffset,
     };
     await harness.commit(async (tx) => {
       const doc = await tx.doc(TutorDoc);
@@ -736,6 +738,7 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
         { role: "assistant", content: text },
       ],
       summary: EMPTY_SUMMARY,
+      baseOffset: 0,
     });
     await saveTutoring(threadKey, tutoring.get(threadKey)!);
     const putAway = open !== undefined ? "刚才那道题已经收起来了——看过讲解再答就不算数。" : "";
@@ -751,7 +754,8 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
 
   /** 陪学中的一轮答疑。窗口长了会压成摘要（见 history.ts）。 */
   async function tutorTurn(threadKey: string, t: Tutoring, asked: string): Promise<string> {
-    const { recent, state } = await condenseHistory(options.llm, t.history, t.summary);
+    // baseOffset 告诉摘要这一段 history 开头裁掉过多少条：绝对偏移（summarizedUpTo）才换算得回来
+    const { recent, state } = await condenseHistory(options.llm, t.history, t.summary, t.baseOffset);
     t.summary = state;
     const masteryLine = buildMasteryLine((await workspace.mastery())[t.atom.id]);
     let reply: string;
@@ -761,7 +765,13 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
       return `导师这次没答上来（${describeError(e)}）。再发一次，或者换个问法。`;
     }
     const turns: LlmMessage[] = [...t.history, { role: "user", content: asked }, { role: "assistant", content: reply }];
-    t.history = turns.length > 24 ? turns.slice(-24) : turns;
+    // 裁剪时同步重定位：被裁掉的总条数记进 baseOffset，摘要的绝对偏移不用动
+    if (turns.length > 24) {
+      t.baseOffset += turns.length - 24;
+      t.history = turns.slice(-24);
+    } else {
+      t.history = turns;
+    }
     // 写回 TutorDoc：这段陪学重启后还在（一个 commit）
     await saveTutoring(threadKey, t);
     return reply;
