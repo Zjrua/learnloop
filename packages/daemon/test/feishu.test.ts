@@ -685,6 +685,27 @@ describe("createFeishuChannel（假的传输层）", () => {
     expect(got[1]?.button).toEqual({ id: "again", value: { act: "again" } });
   });
 
+  it("按钮点击也只排到调用时点：阻塞的按钮 handler 不卡同话题后续文字", async () => {
+    const ch = open();
+    const got: InboundMessage[] = [];
+    // 按钮的 handler 永不返回：模拟 daemon 那头卡住
+    const blocked = new Promise<void>(() => {});
+    ch.channel.onMessage?.(async (m) => {
+      got.push(m);
+      if (m.button !== undefined) await blocked;
+    });
+    ch.start();
+    actionHandler?.(cardClick({ act: "again", thread: "feishu:chat:oc_1" }));
+    handler?.(p2p(textMsg("t1", "来一题")));
+    await turns(20);
+    // 文字也交给了 handler，没有被卡死的按钮挡在队里
+    expect(got.map((m) => m.id)).toEqual(["card:om_card:ou_me:again", "t1"]);
+    // 别的话题照常
+    handler?.(otherChatText("b1"));
+    await turns(10);
+    expect(got.at(-1)).toMatchObject({ id: "b1", threadKey: "feishu:chat:oc_2" });
+  });
+
   it("语音下载超过截止时间：告诉学生再说一次，同话题里排在后面的消息接着处理；迟到的下载不再交出去", async () => {
     let release!: () => void;
     const gate = new Promise<void>((r) => {

@@ -494,16 +494,17 @@ export function createFeishuChannel(
       }).catch((e: unknown) => log(`更新卡片失败：${describeError(e)}`));
     }
     // 和文字、语音排同一条队：这个话题里前面还有语音没下载完的话，点击排在它后面
-    enqueue(threadKey, () =>
-      inbound!({
+    enqueue(threadKey, () => {
+      // 只排到调用时点（与文字的 deliver 一致）：handler 卡住不挡同话题后面排进来的消息
+      void inbound!({
         id: `card:${key}`,
         threadKey,
         text: "",
         button: { id: act, value: click.value },
         // feishu:chat: 开头的就是与机器人的单聊（群里的顶层消息从来不处理，不会出现别的 chat 话题）
         ...(threadKey.startsWith("feishu:chat:") ? { home: true } : {}),
-      }),
-    );
+      }).catch((e: unknown) => log(`处理飞书消息出错：${describeError(e)}`));
+    });
   }
 
   /** 更新一张已发出的卡片（点过之后收掉按钮）。 */
