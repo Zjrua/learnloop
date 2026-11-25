@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -55,10 +56,28 @@ describe("ingestUrl", () => {
     expect(report).toMatchObject({ accepted: 2, rejected: 1 });
     expect(seen[0]).toContain("正文 of https://example.com/posts/hash");
     const file = readdirSync(dir)[0]!;
-    expect(file).toBe("2026-11-23-example.com.yaml");
+    const expectedHash = createHash("sha256").update("https://example.com/posts/hash").digest("hex").slice(0, 8);
+    expect(file).toBe(`2026-11-23-example.com-${expectedHash}.yaml`);
     const doc = parse(readFileSync(join(dir, file), "utf8")) as { source: string; atoms: { id: string }[] };
     expect(doc.source).toBe("https://example.com/posts/hash");
     expect(doc.atoms.map((a) => a.id)).toEqual(["ka/a", "ka/b"]);
+  });
+
+  it("同日同站两个不同 URL → 两个文件；同一 URL 摄两次 → 一个文件且 generatedAt 更新", async () => {
+    const deps = {
+      readUrl: async (url: string) => `正文 of ${url}`,
+      complete: async () => JSON.stringify([good("a")]),
+    };
+    await ingestUrl(deps, "https://example.com/one", dir, new Date("2026-11-23T00:00:00Z"));
+    await ingestUrl(deps, "https://example.com/two", dir, new Date("2026-11-23T00:00:00Z"));
+    expect(readdirSync(dir).length).toBe(2);
+
+    const report = await ingestUrl(deps, "https://example.com/one", dir, new Date("2026-11-23T12:00:00Z"));
+    expect(readdirSync(dir).length).toBe(2);
+    expect(report.path).toBeDefined();
+    const doc = parse(readFileSync(report.path!, "utf8")) as { source: string; generatedAt: string };
+    expect(doc.source).toBe("https://example.com/one");
+    expect(doc.generatedAt).toBe("2026-11-23T12:00:00.000Z");
   });
 
   it("读不出正文就不调模型", async () => {

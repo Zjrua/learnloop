@@ -3,6 +3,7 @@
  * 生成的只是候选，放在 atoms/.candidates/（加载器不读这个子目录）。入不入库由人定：
  * 四线原子是生成物，新原子要么并进 gen-atoms.ts 的 ROWS，要么作为手写原子放进 atoms/。 */
 
+import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { stringify } from "yaml";
@@ -93,7 +94,9 @@ export async function ingestUrl(deps: IngestDeps, url: string, candidatesDir: st
   if (atoms.length === 0) return { accepted: 0, rejected };
 
   const host = new URL(url).hostname.replace(/^www\./, "");
-  const path = join(candidatesDir, `${now.toISOString().slice(0, 10)}-${host}.yaml`);
+  // 文件身份带 URL 的稳定短哈希：同日同站不同链接各写各的，同一链接重复摄取是更新不是新增。
+  const hash = createHash("sha256").update(url).digest("hex").slice(0, 8);
+  const path = join(candidatesDir, `${now.toISOString().slice(0, 10)}-${host}-${hash}.yaml`);
   await mkdir(dirname(path), { recursive: true });
   await writeFile(
     path,
