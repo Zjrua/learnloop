@@ -76,7 +76,7 @@ daemon 摄取链接生成的只是**候选**，放在 `atoms/.candidates/`（加
 | 路径 | 职责 |
 |---|---|
 | `packages/core` | atom schema + 校验、依赖图（拓扑/环检测/状态推导）、判定三态词表（`verdict.ts`）——纯函数，无 IO |
-| `packages/durable` | pi-durable 封装：Workspace、证据链状态机（`recordEvidence` 带 `at` 支持历史导入；`commitEvidence` / `commitUnjudged` 供事务内调用）、未判定 / 节奏 / 话题路由 / 发件箱四份 session doc、只读快照（`snapshot.ts`） |
+| `packages/durable` | pi-durable 封装：Workspace、证据链状态机（`recordEvidence` 带 `at` 支持历史导入；`commitEvidence` / `commitUnjudged` 供事务内调用）、九份 session doc（Mastery / Unjudged / Rhythm / ThreadRoute / Outbox / Tutor 陪学上下文 / InboundSeen 入站去重 / DeadLetter 丢信留痕 / AssessorFail 评估器故障留痕）、只读快照（`snapshot.ts`） |
 | `packages/agent` | loop 动作：study 陪学（fail 反馈注入 / `/hint` / 渐进摘要）、聊天里的陪学讲解（`tutor.ts`：开场讲解 + 答疑）与判分反馈规则、check 检验（三态）、plan 节奏调度与碎片计划（`planFragment`）、review 遗忘曲线、settle 沉淀、语音与联网（`voice.ts`：DeepSeek 语音识别 / 带联网工具的问答，接口形态照官方文档；**合成（TTS）适配器是未接线原型**，做法见 gotcha，daemon 目前不发语音） |
 | `packages/cli` | 参数解析与命令分发（`index.ts`，help 文本也在这里）；命令实现在 `commands/`，status / plan / history 的纯计算在 `view.ts` |
 | `packages/daemon` | 常驻的 Router-Worker：Router（`router.ts` 确定性门禁 + `assessor.ts` 模型评估）、主动触达门禁（`rhythm.ts`）、durable task（`tasks.ts`：碎片检验 `MicroCheck`、调度器 `Scheduler`）、摄取（`ingest.ts`）、陪学的接线（`daemon.ts`：学 / 练分开、卡片按钮分派）、通道抽象与卡片（`channel.ts`）、飞书（`feishu.ts`，含卡片与回调）、与其他进程共用库的方式（`shared-db.ts`：文档不缓存、id 对齐、单实例锁）、错误说明（`errors.ts`）、接线（`daemon.ts`） |
@@ -98,7 +98,7 @@ daemon 摄取链接生成的只是**候选**，放在 `atoms/.candidates/`（加
 
 **M7 · 多模态与语音 🚧**（2026-11-24 第一阶段落地）：
 
-- 已落地：碎片计划 `learnloop next --minutes N`（只挑几分钟里答得完的检验，到期复习优先）；语音作答 `learnloop check <slug> --voice <音频文件>`（DeepSeek 语音识别，需要 `DEEPSEEK_API_KEY`）；链接摄取——daemon 通道里丢一个链接，拆成候选原子写进 `atoms/.candidates/`；有 `DEEPSEEK_API_KEY` 时通道里的问答走带联网工具的问答。接口形态照 DeepSeek 官方文档核实（`/v1/tools/asr`、`/v1/tools/tts`、`deepseek_web_search` / `deepseek_read_url`），2026-11-24 又用真实 key 实测三个接口都通：合成出 wav、同一段再识别回来逐字一致、联网问答带来源；飞书语音条下载后直接送识别也已实测。
+- 已落地：碎片计划 `learnloop next --minutes N`（只挑几分钟里答得完的检验，到期复习优先）；语音作答 `learnloop check <slug> --voice <音频文件>`（DeepSeek 语音识别，需要 `DEEPSEEK_API_KEY`）；链接摄取——daemon 通道里丢一个链接，拆成候选原子写进 `atoms/.candidates/`（仅支持本地网页文本 `fetchPageText`，PDF / 截图 / DeepSeek 文档工具不在当前范围）；有 `DEEPSEEK_API_KEY` 时通道里的问答走带联网工具的问答。接口形态照 DeepSeek 官方文档核实（`/v1/tools/asr`、`/v1/tools/tts`、`deepseek_web_search` / `deepseek_read_url`），2026-11-24 又用真实 key 实测三个接口都通：合成出 wav、同一段再识别回来逐字一致、联网问答带来源；飞书语音条下载后直接送识别也已实测。
 - 未做：语音回复（发语音的链路已用临时脚本打通，做法见 gotcha；还没接进通道，现在只发文字和卡片）；拍照批改推导（OCR / 图像理解）；独立的 DeepSeek SDK 包与流式输出。
 
 **M8 · 主动调度与 superagent 式协调 🚧**（原本文档的「M7 行为与运行可信」并入这里；2026-11-24 第一阶段落地）：
@@ -108,7 +108,7 @@ daemon 摄取链接生成的只是**候选**，放在 `atoms/.candidates/`（加
   - Worker 不直接回话，只写发件箱（`OutboxDoc`），与任务状态在同一个 commit 里落库，崩溃不丢
   - 碎片检验 `MicroCheck`（durable task）：出题 → 睡下等回答的 signal 或超时 → 判分；证据与任务终态在同一个 commit 里，重启不重复记证据
   - 调度器 `Scheduler`（durable task）：下一个到期时刻纯从证据链推，睡到那时；**默认 observe**（按 auto 的规则在影子记录上推演——影子题同样占着时限、每日上限、冷却与退避，每一步决策都记，`learnloop rhythm` 看），确认后 `--mode auto`；模式值不认识时什么都不做
-  - 主动触达门禁 `canPush`：有题在等就不追加、免打扰时段、每日上限（按本地日期）、上一题没人理冷却一小时、连续两次没理退避、刚超时未结清先等；学生自己要的题还在等回答时，主动推送让位
+  - 主动触达门禁 `canPush`：有题在等就不追加、免打扰时段、每日上限（按本地日期；默认每日上限 3，偏离 v3 路线图的 2 是有意取舍——碎片日里 3 次更贴近真实使用，2026-11-24）、上一题没人理冷却一小时、连续两次没理退避、刚超时未结清先等；学生自己要的题还在等回答时，主动推送让位
   - 话题绑定 `ThreadRouteDoc`：同一话题的后续消息直投，绕过 Router
   - 通道抽象 + 终端通道（本地端到端验证过）+ 飞书通道（文字收发、收语音并转写、答题判分已用真实应用走通；可选发送人白名单）
   - 发件箱投递失败不丢也不挡：同一时刻只跑一轮，送不出去的消息按退避重试（5 秒起，一次比一次久），连续 8 次放弃；题目被放弃时连同那道题一起撤回，主动触达记成「没送到」；入站消息串行处理
@@ -120,7 +120,7 @@ daemon 摄取链接生成的只是**候选**，放在 `atoms/.candidates/`（加
   - 判分反馈辩证（`JUDGE_FEEDBACK_RULES`）：先肯定、再指差、给方向性提示，不评价人；判定标准不放松，判分回归改前改后都是 20/20。标题不再写「❌ 未通过」（`verdictTitle`）
   - 卡片：判分结果和讲解是带按钮的卡片（「看讲解」「再来一题」），飞书发交互卡片、终端回文字；按钮点击经 `card.action.trigger` 回调转成入站消息，不花 token
 - 未做：陪学讲解与判分卡片用一段时间之后的效果评估（刚落地，按钮链路已实测）；`InterestDoc`（从问答里收集薄弱点信号）；语音回复；hermes 接管例行判分；`scripts/record-check.mts` 的 observe→auto（daemon 自己的写路径已受门禁与三态保护，脚本那条还没动）。
-- 架构取舍：Router-Worker 用 learnloop 自己的模块加 pi-durable 的 task / sleep / signal 实现，**不是** pi 的 Extension / agent loop——study 与 judge 仍走自有 `chat()`（见「不做」）。
+- 架构取舍：Router-Worker 用 learnloop 自己的模块加 pi-durable 的 task / sleep / signal 实现，**不是** Worker Agent Extension，依旧使用 Harness 与 `defineExtension`——study 与 judge 仍走自有 `chat()`（见「不做」）。
 
 **M9 / M10（Web 工作台 / Electron 桌面端）**：未开始。碎片学习目前靠终端通道验证、飞书通道承载；Web 与桌面端是否还需要，等飞书真实用起来再定。
 

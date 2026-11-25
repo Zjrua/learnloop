@@ -199,7 +199,7 @@ learnloop/
      proactiveHistory: { at: string; atomId: string; outcome: "accepted" | "snoozed" | "ignored" }[];
      /** Judge unavailable 待重判记录（status 命令第一屏可见） */
      pendingUnavailable: { at: string; atomId: string; check: string; reason: string }[];
-     /** 免打扰时段与每日主动触达上限（默认 ≤ 2 次/天） */
+     /** 免打扰时段与每日主动触达上限（默认 ≤ 2 次/天；实现默认 3，见 AGENTS.md） */
      quietHours: { start: number; end: number };
      dailyProactiveCap: number;
    };
