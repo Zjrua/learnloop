@@ -4,6 +4,8 @@ import { MemoryStorage, createSession } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
   ALL_DOCS,
+  INBOUND_REPLIES_LIMIT,
+  INBOUND_SEEN_LIMIT,
   AssessorFailDoc,
   DeadLetterDoc,
   InboundSeenDoc,
@@ -14,6 +16,11 @@ import {
   TutorDoc,
   UnjudgedDoc,
   Workspace,
+  commitInboundDone,
+  commitInboundReply,
+  commitInboundSeen,
+  inboundSeenDone,
+  type SeenEntry,
 } from "../src/workspace.ts";
 
 const ctx = BACKGROUND_CONTEXT;
@@ -188,6 +195,73 @@ describe("ALL_DOCS 与 ensureDocs", () => {
     ];
     expect(await defined()).toEqual(ALL_DOCS.map(() => true));
     expect((await w.mastery())["ka/a"]?.evidence).toHaveLength(1);
+    await w.close();
+  });
+});
+
+describe("入站去重记录（InboundSeenDoc，两段式）", () => {
+  const AT = "2026-11-25T00:00:00.000Z";
+  const seen = async (w: Workspace): Promise<SeenEntry[]> =>
+    ((await w.session.snapshot(InboundSeenDoc, ctx)) ?? { items: [] }).items;
+  /** 登记这条事件。true = 要处理，false = 处理过了（丢弃）。 */
+  const register = async (w: Workspace, id: string): Promise<boolean> =>
+    (await w.session.commit((tx) => commitInboundSeen(tx, id, AT), ctx)) !== undefined;
+  const done = (w: Workspace, id: string): Promise<void> =>
+    w.session.commit((tx) => commitInboundDone(tx, id), ctx);
+
+  it("新事件登记成 pending；还没处理完的重投进来还要处理，处理完（done）的丢弃", async () => {
+    const w = await openWorkspace();
+    expect(await register(w, "e1")).toBe(true);
+    expect(await seen(w)).toEqual([{ id: "e1", at: AT, status: "pending" }]);
+    // 处理到一半（没标 done）时重投：记录还是那一条，仍然要处理
+    expect(await register(w, "e1")).toBe(true);
+    expect(await seen(w)).toHaveLength(1);
+    await done(w, "e1");
+    expect(await seen(w)).toEqual([{ id: "e1", at: AT, status: "done" }]);
+    expect(await register(w, "e1")).toBe(false);
+    await w.close();
+  });
+
+  it("旧格式（只有 id、没有状态字段）读进来当作处理完：不重放，也不报错", async () => {
+    const w = await openWorkspace();
+    // 升级之前的版本写下的记录：只有 id 和时刻
+    await w.session.commit(async (tx) => {
+      (await tx.doc(InboundSeenDoc)).items.push({ id: "old1", at: "2026-11-01T00:00:00.000Z" });
+    }, ctx);
+    expect(inboundSeenDone((await seen(w))[0]!)).toBe(true);
+    expect(await register(w, "old1")).toBe(false);
+    expect(await seen(w)).toHaveLength(1);
+    // 新事件照常登记
+    expect(await register(w, "new1")).toBe(true);
+    expect((await seen(w)).map((e) => e.id)).toEqual(["old1", "new1"]);
+    await w.close();
+  });
+
+  it("这次处理发过的回复记在记录上：没处理完的那次发过的，重投进来时交还给处理的一方", async () => {
+    const w = await openWorkspace();
+    expect(await w.session.commit((tx) => commitInboundSeen(tx, "e1", AT), ctx)).toEqual({ replies: [] });
+    for (const key of ["k1", "k2"]) await w.session.commit((tx) => commitInboundReply(tx, "e1", key), ctx);
+    expect((await seen(w))[0]?.replies).toEqual(["k1", "k2"]);
+    // 上一次没走完就重投：登记时把上次发过的键交还回去（重新处理时这几条不再发）
+    expect(await w.session.commit((tx) => commitInboundSeen(tx, "e1", AT), ctx)).toEqual({ replies: ["k1", "k2"] });
+    // 有界：只留最近的一些（k1、k2 被挤出去）
+    for (let i = 0; i < INBOUND_REPLIES_LIMIT; i++) await w.session.commit((tx) => commitInboundReply(tx, "e1", `n${i}`), ctx);
+    const replies = (await seen(w))[0]?.replies ?? [];
+    expect(replies).toHaveLength(INBOUND_REPLIES_LIMIT);
+    expect(replies[0]).toBe(`n0`);
+    expect(replies.at(-1)).toBe(`n${INBOUND_REPLIES_LIMIT - 1}`);
+    // 记录不在了（被上限挤出去）：什么都不做
+    await expect(w.session.commit((tx) => commitInboundReply(tx, "gone", "k"), ctx)).resolves.toBeUndefined();
+    await w.close();
+  });
+
+  it("有界：超过上限时最旧的被挤出去", async () => {
+    const w = await openWorkspace();
+    for (let i = 0; i < INBOUND_SEEN_LIMIT + 5; i++) await register(w, `e${i}`);
+    const items = await seen(w);
+    expect(items).toHaveLength(INBOUND_SEEN_LIMIT);
+    expect(items[0]?.id).toBe("e5");
+    expect(items.at(-1)?.id).toBe(`e${INBOUND_SEEN_LIMIT + 4}`);
     await w.close();
   });
 });

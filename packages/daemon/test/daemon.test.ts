@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { createSession } from "@earendil-works/pi-durable";
+import { createSession, type Storage } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { buildGraph, parseAtom } from "@learnloop/core";
 import {
@@ -19,6 +19,7 @@ import {
   type OutboundCard,
   type OutboxItem,
   type RhythmValue,
+  type SeenEntry,
 } from "@learnloop/durable";
 import type { JudgeResult, LlmConfig, LlmMessage, TutorOpening } from "@learnloop/agent";
 import { openWritable } from "../../cli/src/shared.ts";
@@ -121,8 +122,15 @@ async function fixture(): Promise<{
   logs: string[];
   /** 发件箱送失败后的重试定时器（默认实现是 setTimeout；这里由 fire() 手动触发） */
   retry: { armed(): number; fire(): Promise<number | undefined> };
-  /** voice：none = 没配语音识别；否则是转写桩。assessor：默认的意图桩之外可以按用例覆盖 */
-  open(opts?: { unknownHome?: boolean; ttlMs?: number; voice?: VoiceStub; assessor?: Assessor }): Promise<Daemon>;
+  /** voice：none = 没配语音识别；否则是转写桩。assessor：默认的意图桩之外可以按用例覆盖。
+   *  storage：换一个存储层（比如在某次提交上出事的代理）；不传就开 db */
+  open(opts?: {
+    unknownHome?: boolean;
+    ttlMs?: number;
+    voice?: VoiceStub;
+    assessor?: Assessor;
+    storage?: Storage;
+  }): Promise<Daemon>;
   /** 问答每次收到的消息（含 system） */
   chatInputs: readonly (readonly LlmMessage[])[];
   /** 陪学开场每次收到的：讲哪个原子、带着什么上下文 */
@@ -166,10 +174,11 @@ async function fixture(): Promise<{
     },
   };
 
-  const open = async (opts: { unknownHome?: boolean; ttlMs?: number; voice?: VoiceStub; assessor?: Assessor } = {}): Promise<Daemon> => {
+  const open = async (opts: { unknownHome?: boolean; ttlMs?: number; voice?: VoiceStub; assessor?: Assessor; storage?: Storage } = {}): Promise<Daemon> => {
     const voice: VoiceStub = opts.voice ?? VOICE_STUB;
     const daemon = await startDaemon({
       db,
+      ...(opts.storage === undefined ? {} : { storage: opts.storage }),
       atomsDir: dir,
       graph,
       channel,
@@ -224,6 +233,29 @@ const msg = (id: string, text: string, extra: Partial<InboundMessage> = {}): Inb
 const VOICE = { bytes: new Uint8Array([1]), filename: "a.ogg" };
 /** 一次卡片按钮点击 */
 const click = (id: string, button: NonNullable<InboundMessage["button"]>): InboundMessage => ({ id, threadKey: THREAD, text: "", button });
+
+/** 存储层代理：crash.on 开着时，命中 crash.match 的那次提交让进程「崩了」——会话随之报废，它之前的提交都已落盘。
+ *  默认那次提交不执行（崩在效果落库之前）；after = true 时先落库再崩（崩在效果落库之后、处理走完之前）。 */
+function crashingStorage(
+  real: Storage,
+  crash: { on: boolean; match: (batch: string) => boolean; after?: boolean },
+): Storage {
+  return new Proxy(real, {
+    get(target, property) {
+      if (property === "commit") {
+        return async (...args: Parameters<Storage["commit"]>) => {
+          if (crash.on && crash.match(JSON.stringify(args[0]))) {
+            if (crash.after === true) await target.commit(...args);
+            throw new Error("进程崩了");
+          }
+          return target.commit(...args);
+        };
+      }
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
 
 const outboxOf = async (daemon: Daemon): Promise<OutboxItem[]> =>
   ((await daemon.workspace.session.snapshot(OutboxDoc, BACKGROUND_CONTEXT)) ?? { items: [] }).items;
@@ -1208,5 +1240,195 @@ describe("daemon：重启之后", () => {
     expect(last.history.some((m) => m.role === "user" && m.content.includes("那第二步是为什么？"))).toBe(true);
     expect(last.history.some((m) => m.role === "assistant" && m.content.includes("讲解 到期 A"))).toBe(true);
     expect(channel.texts().at(-1)).toBe("答疑 到期 A：再展开说说");
+  });
+});
+
+describe("daemon：入站去重是两段式的（登记 → 处理 → 标 done）", () => {
+  const seenOf = async (daemon: Daemon): Promise<SeenEntry[]> =>
+    ((await daemon.workspace.session.snapshot(InboundSeenDoc, BACKGROUND_CONTEXT)) ?? { items: [] }).items;
+
+  /** 模拟「效果已经落库、去重记录还没标成 done 就崩了」：把这条记录拨回 pending。 */
+  const crashBeforeDone = (daemon: Daemon, id: string): Promise<unknown> =>
+    daemon.workspace.session.commit(async (tx) => {
+      const entry = (await tx.doc(InboundSeenDoc)).items.find((e) => e.id === id);
+      if (entry !== undefined) entry.status = "pending";
+    }, BACKGROUND_CONTEXT);
+
+  const reopen = async (daemon: Daemon): Promise<void> => {
+    await daemon.close();
+    daemons.pop();
+  };
+
+  it("登记之后、回答投出去之前崩了：重启后重投同一事件，回答不丢——恰好记一条证据、只回一次", async () => {
+    const { open, channel, clock, db, logs } = await fixture();
+    const crash = { on: false, match: (batch: string) => batch.includes("learnloop.student-answer") };
+    const first = await open({ storage: crashingStorage(await openNodeSqliteStorage(db), crash) });
+    await first.inbound(msg("q1", "来一题"));
+    expect(channel.texts()).toHaveLength(1);
+
+    // 学生答了，但「把回答投给那道题」的那次提交没执行（进程在这一刻崩了）：登记已经落盘，回答没有
+    crash.on = true;
+    await first.inbound(msg("a1", "这是对的回答"));
+    expect(logs.some((l) => l.includes("进程崩了"))).toBe(true);
+    await first.close().catch(() => {});
+    daemons.pop();
+    clock.clear();
+    const after = await Workspace.open(createSession(await openNodeSqliteStorage(db)), BACKGROUND_CONTEXT);
+    expect((await after.mastery())["ka/due-a"]?.evidence).toHaveLength(1);
+    expect(await after.threadRoutes()).toMatchObject({ [THREAD]: { atomId: "ka/due-a" } });
+    await after.close();
+    expect(channel.texts()).toHaveLength(1);
+
+    // 重启，飞书把同一事件重投进来：重新处理，不丢
+    const second = await open();
+    await second.idle();
+    await second.inbound(msg("a1", "这是对的回答"));
+    expect(channel.texts().filter((t) => t.includes("✅ 答对了"))).toHaveLength(1);
+    expect((await second.workspace.mastery())["ka/due-a"]?.evidence).toHaveLength(2);
+    expect(await second.workspace.threadRoutes()).toEqual({});
+    expect((await seenOf(second)).find((e) => e.id === "a1")).toMatchObject({ status: "done" });
+
+    // 处理完之后再重投（同进程）：丢弃，证据数不变、没有第二次回复
+    await second.inbound(msg("a1", "这是对的回答"));
+    expect((await second.workspace.mastery())["ka/due-a"]?.evidence).toHaveLength(2);
+    expect(channel.texts()).toHaveLength(2);
+    await reopen(second);
+
+    // 重启后重投：同样丢弃
+    const third = await open();
+    await third.idle();
+    await third.inbound(msg("a1", "这是对的回答"));
+    expect((await third.workspace.mastery())["ka/due-a"]?.evidence).toHaveLength(2);
+    expect(channel.texts()).toHaveLength(2);
+  });
+
+  it("旧库的去重记录（只有 id、没有状态字段）读进来当作处理过：不重放历史，也不报错", async () => {
+    const { open, channel, db } = await fixture();
+    // 升级之前的版本写下的记录：只有 id 和时刻
+    const old = await Workspace.open(createSession(await openNodeSqliteStorage(db)), BACKGROUND_CONTEXT);
+    await old.session.commit(async (tx) => {
+      (await tx.doc(InboundSeenDoc)).items.push({ id: "m1", at: "2026-11-01T00:00:00.000Z" });
+    }, BACKGROUND_CONTEXT);
+    await old.close();
+
+    const daemon = await open();
+    await daemon.inbound(msg("m1", "来一题"));
+    expect(channel.texts()).toEqual([]);
+    expect(await daemon.workspace.threadRoutes()).toEqual({});
+    // 没见过的照常处理
+    await daemon.inbound(msg("m2", "来一题"));
+    expect(channel.texts()).toHaveLength(1);
+    expect((await seenOf(daemon)).map((e) => [e.id, e.status])).toEqual([
+      ["m1", undefined],
+      ["m2", "done"],
+    ]);
+  });
+
+  it("回复已经发出去、去重记录还没标成 done 就崩了：重启后重投，不重复回复", async () => {
+    const { open, channel, clock } = await fixture();
+    const first = await open();
+    await first.inbound(msg("m1", "计划"));
+    expect(channel.texts()).toEqual([expect.stringContaining("今日计划")]);
+    await crashBeforeDone(first, "m1");
+    await reopen(first);
+    clock.clear();
+
+    const second = await open();
+    await second.inbound(msg("m1", "计划"));
+    expect(channel.texts()).toHaveLength(1);
+    expect(await seenOf(second)).toMatchObject([{ id: "m1", status: "done" }]);
+    // 只挡重投的那一条：新的照常回
+    await second.inbound(msg("m2", "计划"));
+    expect(channel.texts()).toHaveLength(2);
+  });
+
+  it("重新处理时只挡「上次发过的一字不差的那条」：内容不同的回复（比如这次才答上来）照常发", async () => {
+    const { open, channel } = await fixture();
+    const daemon = await open();
+    await daemon.inbound(msg("v1", "问题一"));
+    expect(channel.texts()).toEqual(["答：问题一"]);
+    expect(await seenOf(daemon)).toMatchObject([{ id: "v1", status: "done", replies: [expect.stringMatching(/^[0-9a-f]{40}$/)] }]);
+
+    // 上次发过的是「问题一」的回答；重投进来重新处理，这次要发的是另一条回复：不能被挡
+    await crashBeforeDone(daemon, "v1");
+    await daemon.inbound(msg("v1", "问题二"));
+    expect(channel.texts()).toEqual(["答：问题一", "答：问题二"]);
+
+    // 一字不差的才挡：上次已经发过「问题一」的回答，不再发第二遍
+    await crashBeforeDone(daemon, "v1");
+    await daemon.inbound(msg("v1", "问题一"));
+    expect(channel.texts()).toEqual(["答：问题一", "答：问题二"]);
+    expect(await seenOf(daemon)).toMatchObject([{ id: "v1", status: "done" }]);
+  });
+
+  it("回复还在发件箱里没送出去时重投：不重复放第二条，通道恢复后只送一次", async () => {
+    const { open, channel, retry } = await fixture();
+    const daemon = await open();
+    let broken = true;
+    const realSend = channel.send.bind(channel);
+    channel.send = async (threadKey, m) => {
+      if (broken) throw new Error("飞书接口 502");
+      await realSend(threadKey, m);
+    };
+    await daemon.inbound(msg("m1", "计划"));
+    expect(await outboxOf(daemon)).toHaveLength(1);
+    await crashBeforeDone(daemon, "m1");
+
+    await daemon.inbound(msg("m1", "计划"));
+    expect(await outboxOf(daemon)).toHaveLength(1);
+
+    broken = false;
+    await retry.fire();
+    expect(channel.texts()).toEqual([expect.stringContaining("今日计划")]);
+    expect(await outboxOf(daemon)).toEqual([]);
+  });
+
+  it("回答信号刚落库就崩了（还没开始判）：重启后题照常判分，重投不再处理——证据不多不少、不重复回复", async () => {
+    const { open, channel, clock, db, logs } = await fixture();
+    // 信号与「这条事件处理完了」要是同一次提交：它落库之后进程崩了，两样都在，重投进来是 done
+    const crash = { on: false, after: true, match: (batch: string) => batch.includes("learnloop.student-answer") };
+    const first = await open({ storage: crashingStorage(await openNodeSqliteStorage(db), crash) });
+    await first.inbound(msg("q1", "来一题"));
+    crash.on = true;
+    await first.inbound(msg("a1", "这是对的回答"));
+    expect(logs.some((l) => l.includes("进程崩了"))).toBe(true);
+    await first.close().catch(() => {});
+    daemons.pop();
+    clock.clear();
+
+    const second = await open();
+    await second.idle();
+    // 那道题从检查点续跑：判分、回复
+    expect(channel.texts()).toHaveLength(2);
+    expect(channel.texts()[1]).toContain("✅ 答对了");
+    expect((await second.workspace.mastery())["ka/due-a"]?.evidence).toHaveLength(2);
+
+    // 重投同一事件：处理过了，丢弃——不会把这份回答当成新消息再路由一遍
+    await second.inbound(msg("a1", "这是对的回答"));
+    expect(channel.texts()).toHaveLength(2);
+    expect((await second.workspace.mastery())["ka/due-a"]?.evidence).toHaveLength(2);
+  });
+
+  it("建题的那次提交刚落库就崩了：重启后题照常发出，重投「来一题」不再建一道", async () => {
+    const { open, channel, clock, db, logs } = await fixture();
+    const crash = { on: false, after: true, match: (batch: string) => batch.includes("learnloop.micro-check") };
+    const first = await open({ storage: crashingStorage(await openNodeSqliteStorage(db), crash) });
+    crash.on = true;
+    await first.inbound(msg("q1", "来一题"));
+    expect(logs.some((l) => l.includes("进程崩了"))).toBe(true);
+    await first.close().catch(() => {});
+    daemons.pop();
+    clock.clear();
+
+    const second = await open();
+    await second.idle();
+    expect(channel.texts()).toHaveLength(1);
+
+    // 重投同一事件：处理过了（与建题同一次提交），丢弃
+    await second.inbound(msg("q1", "来一题"));
+    expect(channel.texts()).toHaveLength(1);
+    expect(await second.workspace.threadRoutes()).toMatchObject({ [THREAD]: { atomId: "ka/due-a" } });
+    await second.inbound(msg("a1", "对的"));
+    expect(channel.texts().at(-1)).toContain("✅ 答对了");
   });
 });

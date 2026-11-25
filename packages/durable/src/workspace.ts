@@ -254,18 +254,27 @@ export const TutorDoc = defineDoc<TutorValue>({
   initial: (): TutorValue => ({}),
 });
 
-/** 已处理过的入站事件 id（InboundSeenDoc，全库一份，有界）：通道（飞书）会重投同一事件，
- *  进程内存里的记录一重启就没了——同一事件会被再走一遍 Router（又建一道题）。 */
+/** 入站事件的去重记录（InboundSeenDoc，全库一份，有界）：通道（飞书）会重投同一事件，
+ *  进程内存里的记录一重启就没了——同一事件会被再走一遍 Router（又建一道题）。
+ *  记录是两段式的：收到时登记成 pending，处理成功走完才标 done。 */
 export type SeenEntry = {
   id: string;
-  /** 处理时刻（ISO 时间戳） */
+  /** 第一次收到的时刻（ISO 时间戳） */
   at: string;
+  /** pending = 收到了、业务效果还没落库（处理到一半崩了，或者处理出错、已经回了学生）：重投时要重新处理；
+   *  done = 效果已经落库：重投丢弃。旧数据没有这个字段，当作 done——旧库升级后不会把历史重放一遍。 */
+  status?: "pending" | "done";
+  /** 这次处理里已经往发件箱放过的回复的幂等键（有界）。处理没走完就崩了的话，重投后重新处理时靠它认出
+   *  「这条上次已经发过」，不再发。 */
+  replies?: string[];
 };
 
 export type InboundSeenValue = { items: SeenEntry[] };
 
 /** 去重记录的上限：最多留这么多条，旧的挤出去（与以前的进程内上限一致） */
 export const INBOUND_SEEN_LIMIT = 500;
+/** 一条事件的去重记录里最多记多少条已发回复的键：一条消息的回复本来就只有几条，超了最早的被挤出去 */
+export const INBOUND_REPLIES_LIMIT = 16;
 
 export const InboundSeenDoc = defineDoc<InboundSeenValue>({
   kind: "learnloop.inbound-seen",
@@ -429,6 +438,43 @@ export async function commitUnjudged(
 /** 追加一条待投递的消息。 */
 export async function commitOutbox(tx: Tx, item: OutboxItem): Promise<void> {
   (await tx.doc(OutboxDoc)).items.push(item);
+}
+
+/** 这条去重记录算不算处理完：没有 status 的旧格式算处理完。 */
+export function inboundSeenDone(entry: SeenEntry): boolean {
+  return (entry.status ?? "done") === "done";
+}
+
+/** 登记一条入站事件。返回 undefined = 处理过了（done，含旧格式），丢弃；否则要处理：新事件记成 pending，
+ *  上次没处理完的（也是 pending）重新处理，replies 是上一次没走完的处理已经发过的回复的键（首次处理时为空）。
+ *  登记先于处理——效果落库、处理成功走完之后由 commitInboundDone 标成 done。 */
+export async function commitInboundSeen(
+  tx: Tx,
+  id: string,
+  at: string,
+): Promise<{ readonly replies: readonly string[] } | undefined> {
+  const d = await tx.doc(InboundSeenDoc);
+  const prev = d.items.find((e) => e.id === id);
+  if (prev !== undefined && inboundSeenDone(prev)) return undefined;
+  if (prev !== undefined) return { replies: [...(prev.replies ?? [])] };
+  d.items.push({ id, at, status: "pending" });
+  if (d.items.length > INBOUND_SEEN_LIMIT) d.items.splice(0, d.items.length - INBOUND_SEEN_LIMIT);
+  return { replies: [] };
+}
+
+/** 记下：这次处理往发件箱放了一条键为 key 的回复（与发件箱的写入放在同一个 commit 里）。 */
+export async function commitInboundReply(tx: Tx, id: string, key: string): Promise<void> {
+  const d = await tx.doc(InboundSeenDoc);
+  const entry = d.items.find((e) => e.id === id);
+  if (entry === undefined) return;
+  entry.replies = [...(entry.replies ?? []), key].slice(-INBOUND_REPLIES_LIMIT);
+}
+
+/** 一条入站事件处理成功走完：标成 done，之后重投丢弃。已经是 done 的（效果落库的那次提交里就标过的）什么都不写。 */
+export async function commitInboundDone(tx: Tx, id: string): Promise<void> {
+  const d = await tx.doc(InboundSeenDoc);
+  const entry = d.items.find((e) => e.id === id);
+  if (entry !== undefined && !inboundSeenDone(entry)) entry.status = "done";
 }
 
 /** LearnLoop 工作区：持有一个 durable Session 和根会话。 */

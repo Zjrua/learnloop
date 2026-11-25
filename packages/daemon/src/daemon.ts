@@ -8,6 +8,7 @@
  *   Worker 不直接回话，只写发件箱；daemon 把发件箱投递回通道。
  * 主动找人（到期复习）只由 Scheduler 发起，默认 observe：按 auto 的规则推演并记录，不真推。 */
 
+import { createHash } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
@@ -18,16 +19,17 @@ import { deriveStates, type Atom, type Graph } from "@learnloop/core";
 import {
   ASSESSOR_FAIL_LIMIT,
   DEAD_LETTER_LIMIT,
-  INBOUND_SEEN_LIMIT,
   AssessorFailDoc,
   DeadLetterDoc,
-  InboundSeenDoc,
   OutboxDoc,
   RhythmDoc,
   ThreadRouteDoc,
   TutorDoc,
   Workspace,
   cardAsText,
+  commitInboundDone,
+  commitInboundReply,
+  commitInboundSeen,
   commitOutbox,
   type AssessorFailValue,
   type DeadLetter,
@@ -94,6 +96,11 @@ const RETRY_BACKOFF_MS = [5_000, 15_000, 30_000, 60_000, 120_000, 300_000] as co
 export const MAX_SEND_ATTEMPTS = 8;
 /** 单次投递等多久：通道一直不返回（网络黑洞）就按失败重入队，不能把整条队列堵死 */
 export const SEND_TIMEOUT_MS = 15_000;
+/** 入站事件触发的回复在发件箱里的 id（也是发送幂等键）：say:<事件 + 回复内容的摘要>（44 个字符——飞书的 uuid 至多 50 个）。
+ *  同一条事件重投后重新处理，一字不差的回复算出同一个键。 */
+const SAY_PREFIX = "say:";
+const replyKey = (eventId: string, msg: { readonly text: string; readonly card?: OutboundCard }): string =>
+  createHash("sha256").update(JSON.stringify([eventId, msg.text, msg.card ?? null])).digest("hex").slice(0, 40);
 
 export type DaemonDeps = {
   readonly judge: NonNullable<CheckContext["judge"]>;
@@ -490,20 +497,41 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
     return draining;
   };
 
+  /** 正在处理的那条入站事件（入站是串行的，同一时刻至多一条）。sent = 上一次没走完的处理已经发过的回复的键。
+   *  回复的幂等键由事件派生，见 post。 */
+  let current: { readonly id: string; readonly sent: readonly string[] } | undefined;
   let said = 0;
-  /** 写进发件箱。Worker 不直接回话，都从这里走。 */
-  const post = (threadKey: string, msg: { readonly text: string; readonly card?: OutboundCard }): Promise<unknown> =>
-    harness.commit(
-      (tx) =>
-        commitOutbox(tx, {
-          id: `say:${Date.now()}:${(said += 1)}`,
+  /** 写进发件箱。Worker 不直接回话，都从这里走。
+   *
+   *  幂等键（条目 id，飞书拿它当 uuid）：在处理某条入站事件时由「事件 + 回复内容」的摘要定下来。同一条事件
+   *  没处理完就崩了、重启后重投，重新处理时一字不差的回复算出同一个键，不再发——不管上次那条是送出去了、
+   *  还留在发件箱里，还是已经被放弃（去重记录的 replies 与发件箱的写入在同一个 commit 里落库）。
+   *  内容不一样的（比如重试时导师答得不一样、上次发的是出错提示）是另一条回复，照常发。
+   *  不在入站处理里发的（目前没有）才用时间戳。 */
+  const post = (threadKey: string, msg: { readonly text: string; readonly card?: OutboundCard }): Promise<unknown> => {
+    const event = current;
+    return harness.commit(
+      async (tx) => {
+        let id: string;
+        if (event === undefined) {
+          id = `say:${Date.now()}:${(said += 1)}`;
+        } else {
+          const key = replyKey(event.id, msg);
+          if (event.sent.includes(key)) return;
+          id = `${SAY_PREFIX}${key}`;
+          await commitInboundReply(tx, event.id, key);
+        }
+        await commitOutbox(tx, {
+          id,
           threadKey,
           text: msg.text,
           ...(msg.card === undefined ? {} : { card: msg.card }),
           createdAt: new Date().toISOString(),
-        }),
+        });
+      },
       ctx,
     );
+  };
   const say = (threadKey: string, text: string): Promise<unknown> => post(threadKey, { text });
   const sayCard = (threadKey: string, card: OutboundCard): Promise<unknown> =>
     post(threadKey, { text: cardAsText(card), card });
@@ -524,12 +552,23 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
     },
   });
 
-  const createMicroCheck = (input: { threadKey: string; atom: Atom; proactive: boolean }): Promise<unknown> =>
-    harness.commit(
-      (tx) =>
-        tx.createTask(MicroCheck, { ...input, ttlMs }, { ownership: { kind: "conversation" }, conversationId: rootId }),
+  /** 建一道碎片检验。任务本身就是触发它的那条入站消息的全部效果，所以「这条事件处理完了」与它在同一个
+   *  commit 里落库：要么都在、要么都不在——重投时不会出现「题已经建了、事件却等着重新处理」而再建一道。 */
+  const createMicroCheck = (input: { threadKey: string; atom: Atom; proactive: boolean }): Promise<unknown> => {
+    const event = current;
+    return harness.commit(
+      async (tx) => {
+        const taskId = await tx.createTask(
+          MicroCheck,
+          { ...input, ttlMs },
+          { ownership: { kind: "conversation" }, conversationId: rootId },
+        );
+        if (event !== undefined) await commitInboundDone(tx, event.id);
+        return taskId;
+      },
       ctx,
     );
+  };
 
   // ---- 入站 ----
   const chatHistory = new Map<string, LlmMessage[]>();
@@ -834,7 +873,15 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
       const taskId = open!.taskId as TaskId;
       // 没有内容可投：什么都不做，题目继续等着
       if (text === "") return taskId;
-      const result = await harness.signal(taskId, StudentAnswer, "answer", { text }, ctx);
+      // 回答信号与「这条事件处理完了」在同一个 commit 里落库（要么都在、要么都不在）：重投时不会出现
+      // 「信号投进去了、事件却还等着重新处理」——那会把一份判过的回答当成新消息再路由一遍。
+      // 题已经不在了的（closed / not_found）不算处理完：下面当作新消息重新路由。
+      const event = current;
+      const result = await harness.commit(async (tx) => {
+        const delivered = await tx.signal(taskId, StudentAnswer, "answer", { text });
+        if (delivered === "delivered" && event !== undefined) await commitInboundDone(tx, event.id);
+        return delivered;
+      }, ctx);
       if (result === "closed" || result === "not_found") {
         // 那道题已经结束（比如刚好超时）：只清掉仍指向它的绑定，当作新消息重新路由
         await clearRoute(threadKey, open!.taskId);
@@ -954,19 +1001,15 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
     }
   }
 
-  async function inbound(msg: InboundMessage): Promise<void> {
-    // 入站去重是持久的（InboundSeenDoc）：飞书会重投同一事件，进程内存里的记录一重启就没了，
-    // 同一事件会被再走一遍 Router（比如又建一道题）。先登记再处理——处理中途崩了，重启后也不会重放。
-    const seenDoc = (await harness.snapshot(InboundSeenDoc, ctx)) ?? { items: [] };
-    if (seenDoc.items.some((e) => e.id === msg.id)) return;
-    await harness.commit(
-      async (tx) => {
-        const d = await tx.doc(InboundSeenDoc);
-        d.items.push({ id: msg.id, at: new Date(nowMs()).toISOString() });
-        if (d.items.length > INBOUND_SEEN_LIMIT) d.items.splice(0, d.items.length - INBOUND_SEEN_LIMIT);
-      },
-      ctx,
-    );
+  /** 登记这条入站事件：处理过的（done，含没有状态字段的旧格式）返回 undefined，丢弃；上次处理到一半没走完的
+   *  （pending）和没见过的事件要处理（没见过的登记成 pending）。 */
+  const admit = (id: string) =>
+    harness.commit((tx) => commitInboundSeen(tx, id, new Date(nowMs()).toISOString()), ctx);
+
+  /** 处理一条已经登记过的入站消息。返回处理有没有成功走完：中途出错、已经回了学生的不算完——
+   *  去重记录留着 pending，重投进来会再试一次（已经发出去的回复不会重发，见 post）。 */
+  async function handle(msg: InboundMessage): Promise<boolean> {
+    let failed = false;
     // 学生第一次从「主场」会话发来消息：记住它，主动触达以后发到这里
     if (msg.home === true) await rememberHome(msg.threadKey);
 
@@ -977,9 +1020,10 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
       } catch (e) {
         log(`处理按钮出错：${describeError(e)}`);
         await say(msg.threadKey, `点这个按钮时出了点问题：${(e as Error).message}`);
+        failed = true;
       }
       await finish();
-      return;
+      return !failed;
     }
 
     let text = msg.text;
@@ -1013,6 +1057,7 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
     } catch (e) {
       log(`处理消息出错：${(e as Error).message}`);
       await say(msg.threadKey, `处理这条消息时出了点问题：${(e as Error).message}`);
+      failed = true;
     } finally {
       // 回答投出去了，那道题却在我读到之前就已经按「没人答」了结（时限边缘的几毫秒）：告诉学生
       if (answered !== undefined) {
@@ -1024,6 +1069,24 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
       }
       await finish();
     }
+    return !failed;
+  }
+
+  async function inbound(msg: InboundMessage): Promise<void> {
+    // 入站去重是持久的（InboundSeenDoc），两段式：收到时登记成 pending，处理成功走完才标 done。
+    // 飞书会重投同一事件：处理过的（done）丢弃；登记之后、效果落库之前进程崩了的，重启后重投进来还是 pending，
+    // 重新处理——答案不会丢。以前一登记就算处理过，崩在这一段里的回答重投时被直接丢掉。
+    // 回答投给题目、建题这两种效果，与标 done 在同一个 commit 里落库（见 process 与 createMicroCheck）。
+    const admitted = await admit(msg.id);
+    if (admitted === undefined) return;
+    current = { id: msg.id, sent: admitted.replies };
+    let handled: boolean;
+    try {
+      handled = await handle(msg);
+    } finally {
+      current = undefined;
+    }
+    if (handled) await harness.commit((tx) => commitInboundDone(tx, msg.id), ctx);
   }
 
   /** 一条消息处理完的收尾：等任务安静下来，再把回复送出去。不管上面顺不顺利都要走到这里。 */
