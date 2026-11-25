@@ -77,7 +77,7 @@ daemon 摄取链接生成的只是**候选**，放在 `atoms/.candidates/`（加
 |---|---|
 | `packages/core` | atom schema + 校验、依赖图（拓扑/环检测/状态推导）、判定三态词表（`verdict.ts`）——纯函数，无 IO |
 | `packages/durable` | pi-durable 封装：Workspace、证据链状态机（`recordEvidence` 带 `at` 支持历史导入；`commitEvidence` / `commitUnjudged` 供事务内调用）、未判定 / 节奏 / 话题路由 / 发件箱四份 session doc、只读快照（`snapshot.ts`） |
-| `packages/agent` | loop 动作：study 陪学（fail 反馈注入 / `/hint` / 渐进摘要）、聊天里的陪学讲解（`tutor.ts`：开场讲解 + 答疑）与判分反馈规则、check 检验（三态）、plan 节奏调度与碎片计划（`planFragment`）、review 遗忘曲线、settle 沉淀、语音与联网（`voice.ts`：DeepSeek 语音识别 / 合成 / 带联网工具的问答，接口形态照官方文档） |
+| `packages/agent` | loop 动作：study 陪学（fail 反馈注入 / `/hint` / 渐进摘要）、聊天里的陪学讲解（`tutor.ts`：开场讲解 + 答疑）与判分反馈规则、check 检验（三态）、plan 节奏调度与碎片计划（`planFragment`）、review 遗忘曲线、settle 沉淀、语音与联网（`voice.ts`：DeepSeek 语音识别 / 带联网工具的问答，接口形态照官方文档；**合成（TTS）适配器是未接线原型**，做法见 gotcha，daemon 目前不发语音） |
 | `packages/cli` | 参数解析与命令分发（`index.ts`，help 文本也在这里）；命令实现在 `commands/`，status / plan / history 的纯计算在 `view.ts` |
 | `packages/daemon` | 常驻的 Router-Worker：Router（`router.ts` 确定性门禁 + `assessor.ts` 模型评估）、主动触达门禁（`rhythm.ts`）、durable task（`tasks.ts`：碎片检验 `MicroCheck`、调度器 `Scheduler`）、摄取（`ingest.ts`）、陪学的接线（`daemon.ts`：学 / 练分开、卡片按钮分派）、通道抽象与卡片（`channel.ts`）、飞书（`feishu.ts`，含卡片与回调）、与其他进程共用库的方式（`shared-db.ts`：文档不缓存、id 对齐、单实例锁）、错误说明（`errors.ts`）、接线（`daemon.ts`） |
 | `eval/` | judge 回归体系（accuracy / κ；判分故障的样本单独计数，不进混淆矩阵） |
