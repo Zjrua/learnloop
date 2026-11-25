@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -98,5 +98,35 @@ describe("一个库一个 daemon（锁文件）", () => {
     writeFileSync(`${db}.daemon.lock`, "not json", "utf8");
     const repaired = await acquireDaemonLock(db);
     await repaired.release();
+  });
+
+  it("两个 daemon 同时抢同一个库：恰好一个认领成功，另一个立刻被挡下", async () => {
+    const db = tempDb();
+    // 以前是「先读一眼、再写临时文件、rename 过去」：两边都读到没人持有，两个 rename 都成功，两个 daemon 都起来了。
+    // 认领必须是原子的——抢不到的那一方在创建这一步就输。
+    const results = await Promise.allSettled([acquireDaemonLock(db), acquireDaemonLock(db)]);
+    const ok = results.filter((r) => r.status === "fulfilled");
+    const no = results.filter((r) => r.status === "rejected") as PromiseRejectedResult[];
+    expect(ok).toHaveLength(1);
+    expect(no).toHaveLength(1);
+    expect((no[0]!.reason as Error).message).toContain("另一个 daemon");
+    // 败方从头到尾没拿到锁，胜方的锁完好无损：放掉之后还能再认领
+    const winner = (ok[0] as PromiseFulfilledResult<Awaited<ReturnType<typeof acquireDaemonLock>>>).value;
+    await winner.release();
+    await expect(acquireDaemonLock(db)).resolves.toBeDefined();
+  });
+
+  it("锁被别人接管之后，前任晚到的 release 不动它", async () => {
+    const db = tempDb();
+    // A 认领了锁；之后 A 的进程没了，B 接管（锁文件里换成 B 的 PID——这里随便造一个不是本进程的）
+    const a = await acquireDaemonLock(db);
+    const gone = spawnSync(process.execPath, ["-e", ""], { cwd: fileURLToPath(new URL("../../", import.meta.url)) });
+    writeFileSync(`${db}.daemon.lock`, JSON.stringify({ pid: gone.pid, at: "2026-11-25T00:00:00.000Z" }), "utf8");
+    // A 的 release 这时才跑到：锁文件里已经不是自己的 PID，识相地不动它
+    await a.release();
+    expect(JSON.parse(readFileSync(`${db}.daemon.lock`, "utf8"))).toEqual({
+      pid: gone.pid,
+      at: "2026-11-25T00:00:00.000Z",
+    });
   });
 });
