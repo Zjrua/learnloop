@@ -16,7 +16,7 @@ export type Intent =
   | { readonly kind: "plan" }
   | { readonly kind: "status" }
   | { readonly kind: "stop" }
-  | { readonly kind: "ingest"; readonly url: string }
+  | { readonly kind: "ingest"; readonly urls: readonly string[] }
   | { readonly kind: "chat" };
 
 export type Decision =
@@ -46,7 +46,7 @@ export type Assessment = {
 };
 export type Assessor = (text: string) => Promise<Assessment>;
 
-const URL_RE = /https?:\/\/[^\s<>"'）)\]]+/;
+const URL_RE = /https?:\/\/[^\s<>"'）)\]]+/gu;
 /** 链接之外最多带这么多个字，才算「这条消息就是一个链接」（沿用原来的阈值；真正把关的是下面那条客套字正则） */
 const LINK_EXTRA_MAX = 20;
 /** 链接之外只剩这些字才算丢链接：看看这个、麻烦帮我一下、这个链接、谢谢啦……「用 … 实现」这种带着说明的不算。 */
@@ -103,10 +103,15 @@ function commandOf(text: string): Intent | undefined {
 
 /** 问号（或吗 / 呢）收尾。 */
 const QUESTION_TAIL = /(?:[吗呢]|？|\?)$/u;
-/** 一开头就在问助手：「你…」「能不能…」「可以…」「请问…」「是否能 / 是否可以…」。 */
-const ASKING_HEAD = /^(?:你|能不能|可不可以|可以|请问|是否能|是否可以)/u;
-/** 短句里问的是「你 / 什么 / 为什么 / 怎么」这类。 */
-const ASKING_WORDS = /你|能不能|可不可以|为什么|怎么|什么/u;
+/** 一开头就在问助手：「你…」「能不能…」「请问…」「是否可以 / 是否能…」。
+ *  「可以」后面必须跟使动词（告诉我 / 给我 / 帮 / 说 / 讲）——裸「可以」开头是学生自己在作答：
+ *  「可以用版本号防止覆盖？」是带问尾求确认的作答，不是在向助手要提示。 */
+const ASKING_HEAD = /^(?:你|请问|能不能|可不可以|是否可以|是否能|能告诉我|可以(?:告诉我|给我|帮|说|讲))/u;
+/** 短句里问的形态——主语是助手：「你 / 帮我 / 提示 / 思路 / 切入点 / 怎么答 / 怎么做 / 这题」。 */
+const ASKING_WORDS = /你|帮我|提示|思路|切入点|怎么答|怎么做|这题/u;
+/** 反问形态：以「为什么 / 凭什么 / 何必 / 非得」开头的问句是在向助手发问。「为什么非得每次全量扫描，
+ *  索引不是就能直接查到对应行吗？」不是作答；分界在问的姿势，不在问尾。 */
+const RHETORIC_HEAD = /^(?:为什么|凭什么|何必|非得)/u;
 /** 短句的上限（去空白后的字数）：不超过它、又带着问尾的，多半是在问助手。 */
 const SHORT_ASK_MAX = 15;
 
@@ -122,22 +127,27 @@ export function offTopic(text: string): boolean {
   if (/^(?:哈哈|嘿嘿|呵呵|嘻嘻|lol)[^\n]{0,4}$/iu.test(t)) return true;
   // 问候：早、晚上好、在吗……
   if (/^(?:早上好|早上?安|中午好|下午好|晚上好|晚安|你好|您好|hi|hello|hey|在吗|在不在)[。!！?？~～\s]*$/iu.test(t)) return true;
-  // 反问：问尾之外，还得是「在向助手发问」的形态——一开头就在问助手；或者句子很短、问的是「你 / 为什么 / 怎么 / 什么」。
+  // 反问：问尾之外，还得是「在向助手发问」的形态——一开头就指向助手（你 / 能不能 / 可以+使动词 / 请问 / 是否可以 / 是否能），
+  // 或者「为什么 / 凭什么 / 非得」开头的反问，或者句子很短、主语是助手（你 / 帮我 / 提示 / 思路 / 这题）。
   // 长句即使带问尾也当作答：「…所以要传幂等键，你说对吗？」是完整的作答，不是在要提示。
-  if (QUESTION_TAIL.test(t) && (ASKING_HEAD.test(t) || (t.replace(/\s+/gu, "").length <= SHORT_ASK_MAX && ASKING_WORDS.test(t)))) {
+  // 分界举例：「可以用版本号防止覆盖？」是作答——「可以」后面是名词短语「用版本号」，不是使动词；
+  // 「为什么非得每次全量扫描，索引不是就能直接查到对应行吗？」是反问——它在问助手，不是在答题。
+  const short = t.replace(/\s+/gu, "").length <= SHORT_ASK_MAX;
+  if (QUESTION_TAIL.test(t) && (ASKING_HEAD.test(t) || RHETORIC_HEAD.test(t) || (short && ASKING_WORDS.test(t)))) {
     return true;
   }
   return false;
 }
 
-/** 这条消息「几乎就是一个链接」时返回那个链接，否则 undefined：链接之外只剩几个客套字（看看这个、
+/** 这条消息「几乎就是链接」时返回全部链接，否则空数组：链接之外只剩几个客套字（看看这个、
  *  麻烦帮我看一下、这个链接）。带着说明文字的不算——「用 https://… 实现」是在回答或提问。
+ *  一条消息里可能丢多个链接，一个不落全带上，不许静默丢。
  *  话题在等回答与不在，用的是同一个判定。 */
-export function linkOnly(text: string): string | undefined {
-  const url = URL_RE.exec(text)?.[0];
-  if (url === undefined) return undefined;
-  const rest = text.replace(new RegExp(URL_RE.source, "gu"), "").replace(/\s+/gu, "");
-  return rest.length <= LINK_EXTRA_MAX && LINK_FILLER.test(rest) ? url : undefined;
+export function linkOnly(text: string): readonly string[] {
+  const urls = Array.from(text.matchAll(URL_RE), (m) => m[0]);
+  if (urls.length === 0) return [];
+  const rest = text.replace(URL_RE, "").replace(/\s+/gu, "");
+  return rest.length <= LINK_EXTRA_MAX && LINK_FILLER.test(rest) ? urls : [];
 }
 
 /** 确定性门禁。返回 undefined 表示规则判不了，要交给 Assessor。 */
@@ -150,9 +160,14 @@ export function gate(input: RouterInput): Decision | undefined {
   // 这个话题正在等回答：后续消息按理就是回答，直投给那次检验。但有例外——
   if (input.asked) {
     // 链接为主的：丢链接不等于放弃题，先去摄取，绑定保留、题继续等
-    const url = linkOnly(text);
-    if (url !== undefined) {
-      return { action: "accept", worker: "ingest", intent: { kind: "ingest", url }, reason: "话题在等回答，但这条是链接：先摄取，题继续等" };
+    const urls = linkOnly(text);
+    if (urls.length > 0) {
+      return {
+        action: "accept",
+        worker: "ingest",
+        intent: { kind: "ingest", urls },
+        reason: urls.length > 1 ? `话题在等回答，但这条是 ${urls.length} 个链接：都去摄取，题继续等` : "话题在等回答，但这条是链接：先摄取，题继续等",
+      };
     }
     // 反问 / 闲聊：当回答送去判分只会污染证据链。不 attach，改走问答；绑定同样保留，题继续等
     if (offTopic(text)) {
@@ -161,9 +176,14 @@ export function gate(input: RouterInput): Decision | undefined {
     return { action: "attach", reason: "这个话题正在等回答" };
   }
   if (text === "") return { action: "ignore", reason: "空消息" };
-  const url = linkOnly(text);
-  if (url !== undefined) {
-    return { action: "accept", worker: "ingest", intent: { kind: "ingest", url }, reason: "消息就是一个链接" };
+  const urls = linkOnly(text);
+  if (urls.length > 0) {
+    return {
+      action: "accept",
+      worker: "ingest",
+      intent: { kind: "ingest", urls },
+      reason: urls.length > 1 ? `消息就是 ${urls.length} 个链接` : "消息就是一个链接",
+    };
   }
   return undefined;
 }

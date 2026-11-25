@@ -1000,9 +1000,13 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
         else await tutorTurn(threadKey, active, text);
         break;
       }
-      case "ingest":
-        await say(threadKey, await deps.ingest(intent.url));
+      case "ingest": {
+        // 一条消息可能带多个链接，一个不落全摄取，不静默丢
+        const replies: string[] = [];
+        for (const url of intent.urls) replies.push(await deps.ingest(url));
+        await say(threadKey, replies.join("\n\n"));
         break;
+      }
     }
     return undefined;
   }
