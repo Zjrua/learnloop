@@ -25,6 +25,7 @@ import {
   OutboxDoc,
   RhythmDoc,
   ThreadRouteDoc,
+  TutorDoc,
   Workspace,
   cardAsText,
   type AssessorFailValue,
@@ -33,6 +34,8 @@ import {
   type MasteryValue,
   type OutboundCard,
   type OutboxItem,
+  type TutorSession,
+  type TutorTurn,
   type UnjudgedValue,
 } from "@learnloop/durable";
 import {
@@ -577,6 +580,59 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
   type Tutoring = { atom: Atom; startedAt: number; history: LlmMessage[]; summary: SummaryState };
   const tutoring = new Map<string, Tutoring>();
 
+  // 重启恢复：TutorDoc 里还开着的陪学装回内存（startedAt 用持久化的值；原子已不在库里的不恢复）
+  for (const [threadKey, mem] of Object.entries(await workspace.tutorMemory())) {
+    const s = mem.session;
+    if (s === undefined) continue;
+    const atom = options.graph.atoms.get(s.atomId);
+    if (atom === undefined) continue;
+    tutoring.set(threadKey, {
+      atom,
+      startedAt: Date.parse(s.startedAt),
+      history: [...s.history],
+      summary: { summary: s.summary, summarizedCount: s.summarizedCount },
+    });
+  }
+
+  /** 陪学状态写回 TutorDoc（history + 摘要，一个 commit）：重启后这段陪学还在。题目记忆保留。 */
+  async function saveTutoring(threadKey: string, t: Tutoring): Promise<void> {
+    const prev = (await workspace.tutorMemory())[threadKey];
+    const startedAt = new Date(t.startedAt).toISOString();
+    // 陪学历史只有 user/assistant 两态（开场与追问都是成对的师生轮），收窄存进 TutorDoc
+    const session: TutorSession = {
+      atomId: t.atom.id,
+      startedAt,
+      history: t.history as TutorTurn[],
+      ...(t.summary.summary === undefined ? {} : { summary: t.summary.summary }),
+      summarizedCount: t.summary.summarizedCount,
+    };
+    await harness.commit(async (tx) => {
+      const doc = await tx.doc(TutorDoc);
+      // 话题上从没问过题的（开门就「讲解 X」）、或上一条也是陪学落点：条目记成陪学落点
+      // （sessionOnly）——它不是真的「最近问的题」，不参与「讲讲这一块」的指代
+      doc[threadKey] =
+        prev === undefined || prev.sessionOnly === true
+          ? { atomId: t.atom.id, askedAt: startedAt, sessionOnly: true, session }
+          : { ...prev, session };
+    }, ctx);
+  }
+
+  /** 结束一段陪学：清掉 TutorDoc 里的 session 字段，题目记忆保留。 */
+  async function clearTutoring(threadKey: string): Promise<void> {
+    tutoring.delete(threadKey);
+    await harness.commit(
+      async (tx) => {
+        const doc = await tx.doc(TutorDoc);
+        const prev = doc[threadKey];
+        if (prev !== undefined) {
+          const { session: _ended, ...rest } = prev;
+          doc[threadKey] = rest;
+        }
+      },
+      ctx,
+    );
+  }
+
   /** 这个话题上还在进行的陪学。之后又出过题（比如主动推送）的话，它已经过去了。 */
   async function activeTutoring(threadKey: string): Promise<Tutoring | undefined> {
     const t = tutoring.get(threadKey);
@@ -631,7 +687,8 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
    *  话题认不出来但这个话题上刚有过题，多半是在追问它。都认不出来返回 undefined。 */
   async function resolveStudyAtom(threadKey: string, topic: string | undefined): Promise<Atom | undefined> {
     const asked = (await workspace.tutorMemory())[threadKey];
-    const last = asked === undefined ? undefined : options.graph.atoms.get(asked.atomId);
+    // 陪学落点（sessionOnly）不是「最近问的题」，不参与指代
+    const last = asked === undefined || asked.sessionOnly === true ? undefined : options.graph.atoms.get(asked.atomId);
     if (topic === undefined || THIS.has(topic)) return last;
     return findAtom(topic) ?? last;
   }
@@ -680,6 +737,7 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
       ],
       summary: EMPTY_SUMMARY,
     });
+    await saveTutoring(threadKey, tutoring.get(threadKey)!);
     const putAway = open !== undefined ? "刚才那道题已经收起来了——看过讲解再答就不算数。" : "";
     await sayCard(threadKey, {
       title: `📖 讲解：${atom.title}`,
@@ -704,6 +762,8 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
     }
     const turns: LlmMessage[] = [...t.history, { role: "user", content: asked }, { role: "assistant", content: reply }];
     t.history = turns.length > 24 ? turns.slice(-24) : turns;
+    // 写回 TutorDoc：这段陪学重启后还在（一个 commit）
+    await saveTutoring(threadKey, t);
     return reply;
   }
 
@@ -711,9 +771,9 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
   async function startMicro(threadKey: string): Promise<void> {
     const open = (await workspace.threadRoutes())[threadKey];
     if (open !== undefined) await abortIfPresent(open.taskId);
-    // 先记下来：出了题，这段陪学就结束了
+    // 先记下来：出了题，这段陪学就结束了（之后 commitAsked 落库时 session 字段也随之消失）
     const tutored = (await activeTutoring(threadKey))?.atom;
-    tutoring.delete(threadKey);
+    await clearTutoring(threadKey);
     const mastery = await workspace.mastery();
     const states = deriveStates(options.graph, directOf(mastery));
     const plan = planFragment({ graph: options.graph, states, mastery, minutes: MICRO_MINUTES });
@@ -728,7 +788,7 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
   }
 
   async function stopAsk(threadKey: string): Promise<void> {
-    tutoring.delete(threadKey);
+    await clearTutoring(threadKey);
     const open = (await workspace.threadRoutes())[threadKey];
     if (open === undefined) {
       await say(threadKey, "现在没有在等的题。回「来一题」随时开始。");

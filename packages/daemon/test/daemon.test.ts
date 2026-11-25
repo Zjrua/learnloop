@@ -128,7 +128,8 @@ async function fixture(): Promise<{
   /** 陪学开场每次收到的：讲哪个原子、带着什么上下文 */
   tutorOpenings: readonly { readonly atom: string; readonly opening: TutorOpening }[];
   /** 陪学答疑每一轮收到的 */
-  tutorFollowUps: readonly { readonly atom: string; readonly asked: string }[];
+  /** 陪学答疑每一轮收到的（history / summary 用来验证上下文有没有接上） */
+  tutorFollowUps: readonly { readonly atom: string; readonly asked: string; readonly history: readonly LlmMessage[]; readonly summary?: string }[];
 }> {
   const dir = mkdtempSync(join(tmpdir(), "learnloop-daemon-"));
   dirs.push(dir);
@@ -138,7 +139,7 @@ async function fixture(): Promise<{
   const logs: string[] = [];
   const chatInputs: LlmMessage[][] = [];
   const tutorOpenings: { atom: string; opening: TutorOpening }[] = [];
-  const tutorFollowUps: { atom: string; asked: string }[] = [];
+  const tutorFollowUps: { atom: string; asked: string; history: LlmMessage[]; summary?: string }[] = [];
 
   // 先用普通的 Workspace 铺一个「A 已掌握且到期、B 学过没通过」的库
   const ws = await Workspace.open(createSession(await openNodeSqliteStorage(db)), BACKGROUND_CONTEXT);
@@ -190,8 +191,8 @@ async function fixture(): Promise<{
           tutorOpenings.push({ atom: atom.id, opening });
           return `讲解 ${atom.title}：核心思想是……`;
         },
-        tutorFollowUp: async (atom, _history, asked) => {
-          tutorFollowUps.push({ atom: atom.id, asked });
+        tutorFollowUp: async (atom, history, asked, _masteryLine, summary) => {
+          tutorFollowUps.push({ atom: atom.id, asked, history: [...history], ...(summary === undefined ? {} : { summary }) });
           return `答疑 ${atom.title}：${asked}`;
         },
         ...(voice === "none" ? {} : { transcriber: voice }),
@@ -1166,7 +1167,8 @@ describe("daemon：重启之后", () => {
     expect(channel.texts().at(-1)).toContain("到期复习");
   });
 
-  it("答完题、重启之后说「讲解」：还记得刚才问的是哪道题", async () => {    const { open, channel, clock, tutorOpenings } = await fixture();
+  it("答完题、重启之后说「讲解」：还记得刚才问的是哪道题", async () => {
+    const { open, channel, clock, tutorOpenings } = await fixture();
     const first = await open();
     await first.inbound(msg("q1", "来一题"));
     await first.inbound(msg("a1", "我不太清楚"));
@@ -1179,5 +1181,32 @@ describe("daemon：重启之后", () => {
     await second.inbound(msg("s1", "讲解"));
     expect(tutorOpenings[0]?.opening.last).toEqual({ answer: "我不太清楚", verdict: "fail", feedback: "再想想" });
     expect(channel.sent.at(-1)?.card?.title).toBe("📖 讲解：到期 A");
+  });
+
+  it("陪学进行中重启：追问仍接原话题，收到的 history 带着重启前的对话", async () => {
+    const { open, channel, clock, tutorOpenings, tutorFollowUps } = await fixture();
+    const first = await open();
+    await first.inbound(msg("q1", "来一题"));
+    await first.inbound(msg("a1", "我不太清楚"));
+    await first.inbound(msg("s1", "讲解"));
+    await first.inbound(msg("f1", "那第二步是为什么？"));
+    // 重启前：追问收到的 history 带着开场那两轮
+    expect(tutorFollowUps.at(-1)?.history.some((m) => m.role === "assistant" && m.content.includes("讲解 到期 A"))).toBe(true);
+
+    await first.close();
+    daemons.pop();
+    clock.clear();
+
+    const second = await open();
+    await second.idle();
+    await second.inbound(msg("f2", "再展开说说"));
+    // 重启后：没有重新开讲，还是原原子；history 里带着重启前的对话
+    expect(tutorOpenings).toHaveLength(1);
+    const last = tutorFollowUps.at(-1)!;
+    expect(last.atom).toBe("ka/due-a");
+    expect(last.asked).toBe("再展开说说");
+    expect(last.history.some((m) => m.role === "user" && m.content.includes("那第二步是为什么？"))).toBe(true);
+    expect(last.history.some((m) => m.role === "assistant" && m.content.includes("讲解 到期 A"))).toBe(true);
+    expect(channel.texts().at(-1)).toBe("答疑 到期 A：再展开说说");
   });
 });

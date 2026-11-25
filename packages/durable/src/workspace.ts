@@ -207,6 +207,25 @@ export const OutboxDoc = defineDoc<OutboxValue>({
 
 /** 话题上最近一道题的情况（TutorDoc）：陪学拿它当上下文——学生说「讲讲这一块」时说的是哪块、
  *  他刚才怎么答的、判分给了什么反馈。题目了结之后话题绑定就解开了，所以另存一份。 */
+/** 陪学会话里的一轮师生对话（与 @learnloop/agent 的 LlmMessage 结构相同；durable 不反向依赖
+ *  agent 的类型，就地定义——赋给 LlmMessage[] 是结构兼容的）。 */
+export type TutorTurn = { role: "user" | "assistant"; content: string };
+
+/** 这个话题上正在进行的一段陪学（每个话题至多一段，重启后恢复）。「最近问的题」与「活动陪学」
+ *  同属这个话题的陪学上下文，放在一起；session 自带讲的是哪块，不依赖条目的 atomId。 */
+export type TutorSession = {
+  /** 这段陪学讲的是哪块（可能与条目的 atomId 不同：刚答完别的题又点名学另一块） */
+  atomId: string;
+  /** 这段陪学开始于何时（ISO 时间戳）：之后这个话题上又出过题，它就过期了 */
+  startedAt: string;
+  /** 有界的历史（≤24 条，裁剪规则见 daemon.ts 的 tutorTurn） */
+  history: TutorTurn[];
+  /** 学生画像（较早的对话压成的，见 agent/history.ts） */
+  summary?: string;
+  /** history 里已经压进画像的前缀条数 */
+  summarizedCount: number;
+};
+
 export type TutorMemory = {
   atomId: string;
   askedAt: string; // ISO 时间戳
@@ -216,6 +235,11 @@ export type TutorMemory = {
   feedback?: string;
   /** 了结的时刻 */
   settledAt?: string;
+  /** 这个话题上还开着的陪学会话（出题 / 停 / 改学别的知识点时清掉） */
+  session?: TutorSession;
+  /** 条目只是陪学的落点、不是真的「最近问的题」：话题上还没问过题就开始了陪学。
+   *  「最近问的题」的指代（「讲讲这一块」）不指向它；commitAsked 落库时会整体替换掉。 */
+  sessionOnly?: true;
 };
 
 export type TutorValue = { [threadKey: string]: TutorMemory };
