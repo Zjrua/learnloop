@@ -6,7 +6,7 @@
  *   node --experimental-strip-types eval/run.ts judge --dry-run   # 桩，不调 LLM
  */
 
-import { buildArchiveDoc, buildValidationSet, runJudgeValidation, stubVerdict } from "./judge-validation.ts";
+import { buildArchiveDoc, buildValidationSet, limitations, runJudgeValidation, stubVerdict } from "./judge-validation.ts";
 import { cohensKappa, degenerateBaseline, judgeMetrics, mcnemarExact, wilsonCi } from "./stats.ts";
 import { loadEnvFile, loadLlmConfig } from "@learnloop/agent";
 import { mkdir, writeFile } from "node:fs/promises";
@@ -80,7 +80,7 @@ async function judgeCmd(dryRun: boolean): Promise<void> {
   } else {
     console.log("全部判定正确。");
   }
-  console.log(`\n局限: 人工构造非盲标; S- 为明显缺陷, 结论限"明显缺陷检出"; prevalence 50% 不可外推 PPV。`);
+  console.log(`\n${limitations(samples)}`);
 
   // 归档：--archive <path> 或默认 eval/archives/judge-<日期>.md，逐样本判定留仓内可查的记录
   const archiveIdx = process.argv.indexOf("--archive");

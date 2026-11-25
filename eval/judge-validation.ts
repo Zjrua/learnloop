@@ -5,7 +5,8 @@
  *  - 正类 = fail（有缺陷）。输出混淆矩阵 + Wilson CI + κ + 退化基线对照
  *
  * 局限性（同旧版）：人工构造非盲标；S− 是刻意明显缺陷，结论仅限定
- * 「对明显缺陷的检出能力」；prevalence 50% 不可外推 PPV。
+ * 「对明显缺陷的检出能力」；prevalence 是人为配比（按样本实际算，见 prevalence；默认验证集 60%），
+ * 不可外推 PPV。
  */
 
 import type { LlmConfig } from "@learnloop/agent";
@@ -157,8 +158,18 @@ export function buildArchiveDoc(input: {
       lines.push(`- ${id}（标注 ${s === undefined ? "?" : labelName(s.label)}，无判定与 feedback）`);
     }
   }
-  lines.push("", "局限：人工构造非盲标；S- 为明显缺陷，结论限「明显缺陷检出」；prevalence 50% 不可外推 PPV。", "");
+  lines.push("", limitations(samples), "");
   return lines.join("\n");
+}
+
+/** 正类（fail，有缺陷）在样本里的占比。PPV 依赖它，而验证集的正负比是人为配的，不能外推到真实作答。 */
+export function prevalence(samples: readonly ValSample[]): number {
+  return samples.length === 0 ? 0 : samples.filter((s) => s.label === false).length / samples.length;
+}
+
+/** 局限说明（归档与终端输出共用同一句）：prevalence 按样本实际算，四舍五入成百分数。 */
+export function limitations(samples: readonly ValSample[]): string {
+  return `局限：人工构造非盲标；S- 为明显缺陷，结论限「明显缺陷检出」；prevalence ${Math.round(prevalence(samples) * 100)}% 不可外推 PPV。`;
 }
 
 /** 跑 judge 验证：每样本判 1 次（judge 内部已要求严格 JSON，多次投票留 M5 按需加）。 */

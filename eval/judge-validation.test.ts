@@ -1,5 +1,6 @@
+import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { buildArchiveDoc, buildValidationSet, runJudgeValidation, stubVerdict, type ValSample } from "./judge-validation.ts";
+import { buildArchiveDoc, buildValidationSet, prevalence, runJudgeValidation, stubVerdict, type ValSample } from "./judge-validation.ts";
 import { cohensKappa, degenerateBaseline, judgeMetrics } from "./stats.ts";
 
 const llm = { baseUrl: "http://llm.test/v1", apiKey: "k", model: "m" };
@@ -123,5 +124,36 @@ describe("buildArchiveDoc（judge 回归归档）", () => {
     expect(doc.split("\n").filter((l) => /^\| S\d+ /.test(l))).toHaveLength(3);
     expect(doc).toContain("unavailable 样本");
     expect(doc).toContain("- S3（标注 not_ok，无判定与 feedback）");
+  });
+});
+
+describe("prevalence（正类占比，按样本实际算，不写死）", () => {
+  it("默认验证集 20 个样本里 12 个 not_ok → 0.6", () => {
+    expect(validation).toHaveLength(20);
+    expect(validation.filter((s) => s.label === false)).toHaveLength(12);
+    expect(prevalence(validation)).toBeCloseTo(0.6);
+  });
+
+  it("归档里的局限说明用计算值：默认验证集是 60%；换一组样本就跟着变", async () => {
+    stubJudge(() => json(true, "ok"));
+    const doc = buildArchiveDoc({ date: "2026-11-25", model: "m", result: await runJudgeValidation(llm), samples: validation });
+    expect(doc).toContain("prevalence 60% 不可外推 PPV");
+    expect(doc).not.toContain("prevalence 50%");
+
+    const half: ValSample[] = [
+      { id: "S1", question: "Q1", reference: "r", answer: "a", label: true },
+      { id: "S2", question: "Q2", reference: "r", answer: "a", label: false, defect: "概念错误" },
+      { id: "S3", question: "Q3", reference: "r", answer: "a", label: true },
+      { id: "S4", question: "Q4", reference: "r", answer: "a", label: false, defect: "缺关键要素" },
+    ];
+    expect(buildArchiveDoc({ date: "2026-11-25", model: "m", result: await runJudgeValidation(llm, half), samples: half })).toContain(
+      "prevalence 50% 不可外推 PPV",
+    );
+  });
+
+  it("仓内那份归档写的是实际值：prevalence 60%，并保留「不可外推 PPV」", () => {
+    const text = readFileSync(new URL("./archives/judge-2026-11-25.md", import.meta.url), "utf8");
+    expect(text).toContain("prevalence 60% 不可外推 PPV");
+    expect(text).not.toContain("prevalence 50%");
   });
 });
