@@ -577,7 +577,7 @@ describe("createFeishuChannel（假的传输层）", () => {
     expect(got).toEqual([]);
     const replies = calls.filter((c) => c.url.includes("/im/v1/messages?receive_id_type"));
     expect(replies).toHaveLength(1);
-    expect(replies[0]?.body).toEqual({ receive_id: "oc_1", msg_type: "text", content: JSON.stringify({ text: "这段语音没取下来，请再发一次，或者直接打字。" }) });
+    expect(replies[0]?.body).toEqual({ receive_id: "oc_1", msg_type: "text", content: JSON.stringify({ text: "这段语音没取下来，请再发一次，或者直接打字。" }), uuid: "voice-failed:m5" });
     expect(logs.join("\n")).toContain("语音下载失败：下载语音失败 403（飞书 99991672：no permission to read the message）");
     expect(calls.filter((c) => c.url.includes("/resources/"))).toHaveLength(2);
   });
@@ -701,12 +701,46 @@ describe("createFeishuChannel（假的传输层）", () => {
     expect(got.map((m) => m.id)).toEqual(["t1"]);
     const replies = calls.filter((c) => c.url.includes("/im/v1/messages?receive_id_type"));
     expect(replies).toHaveLength(1);
-    expect(replies[0]?.body).toEqual({ receive_id: "oc_1", msg_type: "text", content: JSON.stringify({ text: "这段语音没取下来，请再发一次，或者直接打字。" }) });
+    expect(replies[0]?.body).toEqual({ receive_id: "oc_1", msg_type: "text", content: JSON.stringify({ text: "这段语音没取下来，请再发一次，或者直接打字。" }), uuid: "voice-failed:a1" });
     expect(logs.some((l) => l.startsWith("语音下载失败：") && l.includes("超时"))).toBe(true);
     // 下载这时候才完成：已经按超时处理过了，不再交给 daemon
     release();
     await turns(20);
     expect(got.map((m) => m.id)).toEqual(["t1"]);
+  });
+
+  it("语音下载失败提示带稳定 uuid：同一语音事件重投两次，发出去的两条一模一样（幂等靠 uuid）", async () => {
+    feishu = createFeishuChannel(CONFIG, {
+      voiceDownloadTimeoutMs: 30,
+      transport: {
+        listen: (_config, h) => {
+          handler = h;
+          return { close() {} };
+        },
+        fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+          const url = String(input);
+          calls.push({ method: init?.method ?? "GET", url, auth: undefined, body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined });
+          if (url.includes("tenant_access_token")) {
+            return new Response(JSON.stringify({ code: 0, tenant_access_token: "t-ok", expire: 7200 }), { status: 200 });
+          }
+          // 语音下载永远悬挂：只能等截止时间
+          if (url.includes("/resources/")) return new Promise<Response>(() => {});
+          return new Response(JSON.stringify({ code: 0, msg: "success", data: { message_id: "om_new" } }), { status: 200 });
+        }) as typeof fetch,
+      },
+    });
+    feishu.channel.onMessage?.(async () => {});
+    feishu.start();
+    handler?.(p2p(audioMsg("om_voice")));
+    await new Promise((r) => setTimeout(r, 80));
+    // 飞书重推同一条语音事件
+    handler?.(p2p(audioMsg("om_voice")));
+    await new Promise((r) => setTimeout(r, 80));
+    const replies = calls.filter((c) => c.url.includes("/im/v1/messages?receive_id_type"));
+    expect(replies).toHaveLength(2);
+    const expected = { receive_id: "oc_1", msg_type: "text", content: JSON.stringify({ text: "这段语音没取下来，请再发一次，或者直接打字。" }), uuid: "voice-failed:om_voice" };
+    expect(replies[0]?.body).toEqual(expected);
+    expect(replies[1]?.body).toEqual(replies[0]?.body);
   });
 
   it("单聊里发来图片这类看不懂的消息：回一句提示；话题里和群里的不回", async () => {
@@ -722,6 +756,6 @@ describe("createFeishuChannel（假的传输层）", () => {
     for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
     const replies = calls.filter((c) => c.url.includes("/im/v1/messages?receive_id_type"));
     expect(replies).toHaveLength(1);
-    expect(replies[0]?.body).toEqual({ receive_id: "oc_1", msg_type: "text", content: JSON.stringify({ text: "这种消息我还看不懂，发文字或语音就好。" }) });
+    expect(replies[0]?.body).toEqual({ receive_id: "oc_1", msg_type: "text", content: JSON.stringify({ text: "这种消息我还看不懂，发文字或语音就好。" }), uuid: "unsupported:i3" });
   });
 });

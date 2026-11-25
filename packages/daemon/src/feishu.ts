@@ -151,13 +151,13 @@ export function parseEvent(event: unknown): ParsedEvent | undefined {
 }
 
 /** 单聊里发来的、我们处理不了的消息类型（图片、文件、表情……）：回一句话，别让学生对着沉默的机器人等。 */
-function unsupportedChat(event: unknown): string | undefined {
+function unsupportedChat(event: unknown): { readonly threadKey: string; readonly messageId: string } | undefined {
   if (!isUserMessage(event)) return undefined;
   const m = event.message;
   const inTopic = typeof m.root_id === "string" && m.root_id !== "";
   if (inTopic || m.chat_type !== "p2p") return undefined;
   if (m.message_type === "text" || m.message_type === "audio") return undefined;
-  return `feishu:chat:${m.chat_id}`;
+  return { threadKey: `feishu:chat:${m.chat_id}`, messageId: m.message_id };
 }
 
 /** 一次卡片按钮点击（card.action.trigger 回调）。 */
@@ -410,11 +410,12 @@ export function createFeishuChannel(
     const sender = senderOpenId(event);
     const who = sender === undefined ? "" : `（${sender}）`;
     if (parsed === undefined) {
-      // 处理不了的消息类型：单聊里回一句，免得学生对着沉默的机器人等
-      const threadKey = unsupportedChat(event);
-      if (threadKey !== undefined && allowedOpenId(sender)) {
+      // 处理不了的消息类型：单聊里回一句，免得学生对着沉默的机器人等。uuid 从事件的 message_id 派生：
+      // 飞书重推同一条事件时，重发的提示带同一个 uuid，不重复落地
+      const unsupported = unsupportedChat(event);
+      if (unsupported !== undefined && allowedOpenId(sender)) {
         void channel
-          .send(threadKey, { text: "这种消息我还看不懂，发文字或语音就好。" })
+          .send(unsupported.threadKey, { text: "这种消息我还看不懂，发文字或语音就好。", id: `unsupported:${unsupported.messageId}` })
           .catch((e: unknown) => log(`回复失败：${describeError(e)}`));
       }
       return;
@@ -441,8 +442,9 @@ export function createFeishuChannel(
           deliver(await fetchVoice(parsed.messageId, parsed.fileKey));
         } catch (e: unknown) {
           log(`语音下载失败：${describeError(e)}`);
+          // 提示带稳定 uuid：飞书重推同一条语音事件（下载还是失败）时，重发的提示不重复落地
           void channel
-            .send(parsed.threadKey, { text: "这段语音没取下来，请再发一次，或者直接打字。" })
+            .send(parsed.threadKey, { text: "这段语音没取下来，请再发一次，或者直接打字。", id: `voice-failed:${parsed.messageId}` })
             .catch(() => {});
         }
       });
