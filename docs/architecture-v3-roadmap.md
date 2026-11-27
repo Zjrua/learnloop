@@ -1,8 +1,16 @@
 # LearnLoop v3 架构演进与改造规划：面向全能 CLI、桌面端与主动碎片化学习的 Super-Harness
 
-> **文档状态**：Architecture & Roadmap Blueprint (2026-11-17)
-> **当前基线**：M1–M5 已交付（77 原子 + `import-done` + `plan` 节奏调度 + `pi-durable@1.5.0` 基座 + Obsidian 投影原型）；近期确定性改进遵循 `AGENTS.md` 四级台阶（M6 判定与状态可信 → M7 行为与运行可信）。
-> **本文档定位**：定义中长期 **v3 Super-Harness** 演进蓝图——如何在不破坏 `pi-durable@1.5.0` 内核与现有 M6/M7 纪律的前提下，融合 DeepSeek 全套应用级 API、借鉴 DeepSeek Harness (`dsh`) 的 CLI/Web/Desktop 同构壳层与 DeepSeek Super-agent (`dsh-superagent`) 的 Router-Worker 主动注意力机制，将 LearnLoop 扩展为个人全能学习与工作 Harness。
+> **文档状态**：Architecture & Roadmap Blueprint **v3.1**（2026-11-28 修订，原稿 2026-11-17）
+> **当前基线**：M1–M6 已全量交付；M7（碎片计划、DeepSeek ASR/TTS/联网问答、URL 候选摄取）与 M8（常驻 `packages/daemon`、飞书卡片 2.0 + Toast + Typing 表情 + 双向/分段语音、学练分离、`observe → auto` 调度与共享库防护）已进入真实飞书运行阶段。
+>
+> **v3.1 对齐说明（与原稿 M5 设想的关键偏差与纠偏）**：
+> 1. **包拓扑精简为 5 包**：未拆独立的 `packages/deepseek` 与 `packages/feishu`，语音/联网内聚在 `packages/agent/src/voice.ts`，飞书与常驻协调内聚在 `packages/daemon/`，零多余跨包胶水。
+> 2. **只读隔离改用 `openSnapshot`**：实测 `pi-durable@1.6` 不支持 `createSession(..., { readOnly: true })`，纯读命令与导出脚本统一走 `node:sqlite` 只读连接 `backup()` 临时快照（`packages/durable/src/snapshot.ts`）。
+> 3. **禁止调用 `Harness.root()`**：`Workspace.open` 约定最小的 ownerless conversation 为根会话承载 `MasteryDoc`，daemon 复用该根会话挂接 `MicroCheck` / `Scheduler` durable tasks，不另调 `harness.root()`。
+> 4. **向真 Superagent（Router → 独立持久化 Worker Session）演进的下一阶段重点**：
+>    - 保留确定性状态机处理高可靠短流程（`MicroCheck` 三态判分、`Scheduler` 遗忘曲线）；
+>    - 将多轮陪学（`TutorDoc`）、长耗时摄取（`ingest`）与定时触发收敛到**按话题分片并发 + 统一 Router 分发 + 独立持久化会话**，并补齐 **`InterestDoc` 盲区回流闭环**；
+>    - **M9（Web 工作台）/ M10（Desktop 桌面端）改为严格按需触发**：等飞书 `auto` 模式稳定跑满两周、出现明确可视化或本地保存自动 `verify` 痛点后再启动。
 
 ---
 
@@ -356,45 +364,48 @@ learnloop desktop                              # 启动 Electron 桌面应用
 
 ---
 
-## 5. 分阶段实施路线图（M6–M10）与验收标准
+## 5. 分阶段实施路线图（v3.1 重排：M6–M11）与验收标准
 
-为严格遵守 `AGENTS.md` 中**「判定可信 → 状态可信 → 行为可信 → 运行可信」**的递进原则，将近期确定性改进（M6/M7）与 Super-Harness 扩建（M8–M10）无缝合流为 5 个阶段：
+严格遵循 `AGENTS.md` 中**「判定可信 → 状态可信 → 行为可信 → 运行可信」**的递进纪律。自 **M9 起不受旧版 v3（Web / Electron）排期约束**，按当前真实演进需求重新编号；Web 工作台、桌面端与 Obsidian 投影统一归入「按需可选视图层」，不占用主线里程碑。
 
-### M6：判定与状态可信 + 12-Factor 陪学加固（近期第一优先级）
-- **实施内容**（对齐 `AGENTS.md` & `docs/plans/2026-10-16-12factor-improvements.md`）：
-  1. **Judge 三态分离（`pass / fail / unavailable`）**：网络异常或 JSON 解析失败标记为 `unavailable`（`judgeError: true`），不写 `MasteryDoc` 证据、不断连胜计数，记入待重判提示。
-  2. **12-Factor 陪学增强**：`study.ts` 注入最近 2 条 fail `note` 弱项反馈；新增 `/hint` 中性求助命令；`tutor.ts` 增加长对话渐进摘要（保留最近 12 条 + 早期薄弱点摘要）。
-  3. **真库只读保护与三问视图**：`status / next / plan / export` 全面走只读保护；`status/plan` 输出按「需要我做什么 → 健康概览 → 单原子 `history <atom>`」重排；为 `agent/arch` 线原子挂载 `dsh` docs 000/001 等 `extraMaterials`。
-  4. **文档一致性门禁**：新增 vitest 校验代码地图、docs 内链与 milestones 格式。
-- **验收标准**：`npm run check` 与 `npx vitest run` 全绿；模拟 LLM 502 时 `/check` 输出判分故障且证据条数不变。
+### M6：判定与状态可信 + 12-Factor 陪学加固（✅ 已交付）
+- **交付内容**：Judge 三态分离（`pass / fail / unavailable` + `UnjudgedDoc`）、12-Factor 陪学增强（fail 反馈注入、`/hint`、渐进摘要）、`openSnapshot` 真库只读快照隔离、`status/plan` 三问排序与 `history <slug>`、文档一致性 vitest 门禁；基座升至 `pi-durable@1.6.0`。
 
-### M7：DeepSeek 全能力 SDK 与多模态 Ingest / 语音检验（能力扩建）
+### M7：多模态语音与碎片摄取（🚧 进行中）
+- **已落地**：碎片计划 `next --minutes`、DeepSeek ASR / TTS / 联网问答（已实测）、URL 候选原子摄取（`atoms/.candidates/`）、飞书双向语音（语音进 → 语音回）与分段语音讲解（`speech.ts` + `ffmpeg` Opus 转码）。
+- **收官项**：确认飞书 `im:resource` 上传权限并完成真实语音回复端到端验证。
+
+### M8：飞书常驻协调与注意力门禁（🚧 进行中）
+- **已落地**：`learnloop daemon`（Router 两阶段准入、学练分离、`MicroCheck` 与 `Scheduler` durable tasks、事务性 `OutboxDoc`、`observe → auto` 影子推演、共享库单实例锁与 id 对齐）、飞书卡片 JSON 2.0（原生代码块 + 按钮即时 Toast 反馈 + 思考中 `Typing` 表情）。
+- **收官标准**：在真实飞书单聊中连续运行 1–2 周，审阅 `learnloop rhythm` 影子日志并平稳切入 `--mode auto`；验证辩证判分反馈与讲解卡片的实际转 `done` 效率。
+
+### M9：Superagent 架构升级——Router 统一分发与多会话隔离（新规划）
+- **目标**：补齐与 `dsh-superagent-prototype` 的核心结构差距，从「单会话状态机 + 内存 Map」升级为「Router 统一调度 + 按任务/话题隔离的持久化 Worker」。
 - **实施内容**：
-  1. 新建 `packages/deepseek`：封装 `deepseek-flash` / `deepseek-v4-pro` 的流式对话、服务端 `deepseek_web_search`（含 Deep Thinking Search）、`deepseek_read_url`、`/files`（`rich_layout_recognition` 文档切图解析），以及 `/v1/tools/{asr,tts,ocr,search,fetch}`。
-  2. 实现 `study/check --voice`（Opus/WAV 语音转 ASR → Judge → TTS 播报）与手写推导图片识别检验。
-  3. 实现 `learnloop ingest <url|pdf|image>` 候选原子生成管道。
-- **验收标准**：用一段真实 Ogg Opus 语音跑通费曼检验；丢入一篇技术链接或 PDF 自动生成通过 `parseAtom` 校验的候选原子。
+  1. **拆瘦 `daemon.ts`**：将发件箱投递、陪学运行时与通道接线拆分为独立模块。
+  2. **按 `threadKey` 分片并发与长任务异步化**：消除全局单一 `chain` 阻塞，将网页/文档摄取改为异步回执任务。
+  3. **统一分发与会话持久化**：定时触发与外部消息统一经由 Router 编排；将进行中的多轮陪学上下文与压缩摘要持久化至 `TutorDoc` / 独立 Conversation，避免进程重启中断会话。
+- **验收标准**：慢摄取任务执行期间其他话题与卡片按钮无阻塞；daemon 重启后多轮陪学上下文无缝续接。
 
-### M8：行为与运行可信——基于 `pi-durable` 的主动调度与飞书通道
+### M10：隐式盲区闭环与写路径收口（新规划）
+- **目标**：打通「日常提问 / 外部开发暴露盲区 → 碎片时间精准复现」的反馈闭环，并收口所有数据库写路径。
 - **实施内容**：
-  1. 在 `packages/durable` 落地 `RhythmDoc`、`InterestDoc` 与 `ThreadRouteDoc`。
-  2. 所有自动写库与主动推送路径遵循 **`observe → auto` 铁律**：默认在 `observe` 模式下运行，记录「本应推送哪些到期复习/盲区」及自动判分干跑结果，经人审确认后再开启 `auto`。
-  3. 用 `pi-durable@1.5` 的 durable sleeps（`runtime.sleep` + `onWake`）与 `Harness` 实现 `learnloop daemon`，挂载 `Root Router` 与 `Learn / Chat / Coding / Work` 四类 Worker Extension。
-  4. 新建 `packages/feishu`：打通飞书单聊/群聊文字、原生 Opus 语音条、文件/链接投喂与话题旁路直投（`ThreadRouteDoc`）。
-- **验收标准**：飞书内发语音/文字即可完成每日 `plan` 中的微复习与日常 DeepSeek 联网问答；daemon 重启后未完成任务与定时唤醒自动恢复。
+  1. **落地 `InterestDoc`**：从日常问答与错题追问中提取 `weaknessSignals` 与标签权重，接入 `planFragment` 与主动推荐排序。
+  2. **外部写路径受控化**：重构 `scripts/record-check.mts`（修复跨平台路径、补齐 `observe/auto` 与 `unavailable` 三态），并为外部 Coding Agent / 定时脚本提供薄桥接写入盲区信号或检验结果。
+  3. **单写者收口预研**：在需要多写入端时，由 `daemon` 提供轻量本地写入口，逐步解除对 `pi-durable` 私有字段的反射依赖。
+- **验收标准**：问答中反复追问的知识概念能自动在后续碎片推荐中置顶；所有外部写入均经过三态与门禁校验。
 
-### M9：本地 Host Server 与浅色莫兰迪 Web 工作台
+### M11：深度多模态摄取与推导批改（新规划）
+- **目标**：扩展碎片学习的输入边界，覆盖论文/讲义与手写推导类原子。
 - **实施内容**：
-  1. 新建 `packages/server`：基于 `pi-durable` 的 `watch` / `watchDoc` / `watchTaskGraph` 暴露 HTTP + SSE 实时流接口。
-  2. 新建 `packages/web`：实现三栏浅色低饱和莫兰迪 Web GUI（左栏四线计划与通道、中栏全双工流式对话+语音/文件 Composer、右栏原子依赖微图+`snapshotAsOf` 历史滑块+教材预览）。
-  3. CLI 新增 `learnloop web` 与终端分栏 `learnloop tui`。
-- **验收标准**：`learnloop web` 一键启动，Web 端与飞书端、CLI 端共享同一份实时状态，Check 通过后右栏掌握度与教材即时刷新。
+  1. **文档切图摄取**：接入 DeepSeek `/files`（`rich_layout_recognition`），支持 PDF/PPT 自动拆解候选原子，并支持将候选 `deps` 挂接至既有原子图。
+  2. **候选策展闭环**：提供 CLI 辅助命令预览、校验并合并 `atoms/.candidates/` 至正式原子库或 `scripts/gen-atoms.ts`。
+  3. **手写推导批改**：接入飞书图片消息与 DeepSeek `/v1/tools/ocr`（或视觉模型），支持移动端拍照完成 `derivation` 类型检验。
+- **验收标准**：丢入一篇论文 PDF 生成关联既有图谱的合格候选原子；飞书发送手写推导照片可完成三态判分与反馈。
 
-### M10：Electron 桌面应用封装与 macOS 原生效率集成
-- **实施内容**：
-  1. 新建 `apps/desktop`：采用 `dsh` 同款 Electron `RunAsNode` 架构包裹 `@learnloop/server` 与 `@learnloop/web`，零重复后端代码。
-  2. 实现 macOS 顶部状态栏微学习托盘（Menu Bar Tray）、全局快捷键 `Cmd+Shift+L` 随手投喂窗，以及 `code-problem` 本地代码文件保存自动 `verify` 监听。
-- **验收标准**：桌面端独立运行，状态栏托盘语音自测、快捷键投喂与本地写代码保存自动触发 Check 全链路跑通。
+### 按需可选视图层（不占主线里程碑）
+- **Obsidian 投影收编（`learnloop export`）**：保持现有触发条件——连续两周在 Vault 中真实复习/查阅图谱后收编。
+- **Web 工作台与桌面端（原 M9 / M10）**：仅当飞书 `auto` 模式稳定运行后，出现高频的「依赖图可视化、历史 `snapshotAsOf` 时间轴回放、或本地 `code-problem` 保存自动 `verify`」刚需时再启动，且桌面端需兼顾 Windows 与 macOS。
 
 ---
 

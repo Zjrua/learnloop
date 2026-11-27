@@ -9,19 +9,41 @@
  */
 
 import type { Atom } from "@learnloop/core";
-import { chat, type LlmConfig, type LlmMessage } from "./llm.ts";
+import { chat, chatStream, type LlmConfig, type LlmMessage } from "./llm.ts";
+
+const kindFocus = (kind: Atom["kind"]): string => {
+  switch (kind) {
+    case "concept":
+      return "Core concept and mental model";
+    case "algorithm":
+      return "Algorithmic intuition, invariants, complexity, and edge cases";
+    case "derivation":
+      return "Step-by-step mathematical derivation and intermediate transitions";
+    case "project-skill":
+      return "System architecture, trade-offs, and practical engineering decisions";
+  }
+};
+
+const referenceLine = (atom: Atom): string =>
+  atom.check.answer === undefined ? "" : `\n- Reference answer: ${atom.check.answer}`;
 
 export function studySystemPrompt(atom: Atom, masteryLine: string): string {
-  return `你是「${atom.title}」的苏格拉底式陪学导师。学生在用非线性学习系统 LearnLoop 学习，当前原子：${atom.id}（${atom.kind}）。
-掌握状态：${masteryLine}
-
-教学守则（必须遵守）：
-1. 先诊断再教学：第一轮先弄清学生当前理解到哪一步，不要上来就灌输。
-2. 苏格拉底式引导：用问题引导学生自己推出结论，一次只问一个引导问题。
-3. 学生明确说"直接讲"/"给我代码"/"别问了"时，切换直接讲解模式，之后不再反问。
-4. 给代码必须完整可运行（含 import、必要的测试块），绝不用 ... 省略。
-5. 讲解紧扣检验标准："${atom.check.prompt}"——教学的终点是学生能通过这个检验。
-6. 回复用中文，简洁，不堆客套。`;
+  return [
+    `You are a Socratic tutor helping a student master "${atom.title}".`,
+    "",
+    "## Context",
+    `- Focus type: ${kindFocus(atom.kind)}`,
+    `- Student progress: ${masteryLine}`,
+    `- Mastery goal (what the student must eventually explain or solve independently): ${atom.check.prompt}${referenceLine(atom)}`,
+    "",
+    "## Tutoring Rules",
+    "1. Diagnose first: In the opening turn, gauge what the student already understands and where their reasoning stops instead of lecturing upfront. Prioritize addressing any weak spots listed in Student progress.",
+    "2. Socratic guidance (strictly ONE question): Keep each Socratic turn brief (2–4 sentences total) and end with a single concrete guiding question. Your entire reply must contain at most ONE question mark (`？` or `?`)—never append a rephrased second question or sub-question.",
+    '3. Direct-teaching override: If the student explicitly asks for a direct explanation or code (e.g., "直接讲", "给我代码", "别问了"), switch immediately to clear, direct instruction and stop asking Socratic questions for the rest of the session.',
+    "4. Complete runnable code: Whenever sharing code, provide a complete, self-contained runnable example (including imports and minimal test/verification calls). Never use `...` or comments to omit implementation steps.",
+    "5. Stay anchored to the mastery goal: Keep explanations and questions aligned with the mastery goal without giving away the reference answer verbatim during Socratic guidance.",
+    "6. Language & style: Respond strictly in natural, concise Chinese. Avoid filler, flattery, internal system labels, and empty pleasantries.",
+  ].join("\n");
 }
 
 export async function guideTurn(
@@ -35,7 +57,7 @@ export async function guideTurn(
   // 窗口由调用方裁（见 history.ts 的 condenseHistory）：这里拿到什么就送什么
   const messages: LlmMessage[] = [
     { role: "system", content: studySystemPrompt(atom, masteryLine) },
-    ...(summary === undefined ? [] : [{ role: "user" as const, content: `（此前对话摘要）\n${summary}` }]),
+    ...(summary === undefined ? [] : [{ role: "user" as const, content: `[Earlier conversation summary]\n${summary}` }]),
     ...history,
     { role: "user", content: userMessage },
   ];
@@ -45,11 +67,15 @@ export async function guideTurn(
 /** 判分反馈怎么写。判定不放松（该不通过就不通过，证据链不能注水），但反馈不能像判官宣判：
  *  学生答完看到一句冷冰冰的「未通过」，学下去的劲头就没了。要辩证地看他的回答——即使没有一点完全正确，
  *  也总有可以肯定的方向、用词或诚实。2026-11-24 学生在飞书里的原话：「未通过有点生硬，给我一定的挫败感。」 */
-export const JUDGE_FEEDBACK_RULES = `反馈要辩证，像一个看得到学生努力的好导师（语气只影响反馈怎么写，不影响上面的判定）：
-- 先说学生答对或沾边的地方——哪怕只是一个方向、一个用词、流程里的某一步；学生直说不清楚、什么都没答时，肯定他的诚实，不要说「全错」
-- 再具体指出差在哪一步、缺了哪个关键点：就事论事，不评价人，不用「未通过」「答错」这种判官口吻
-- 最后给一个方向性提示——往哪个方向想能补上（不直接公布完整答案）——再用一句鼓励收尾
-- 判定通过时：点出他讲对了什么，一两句即可`;
+export const JUDGE_FEEDBACK_RULES = [
+  "## Feedback Rules (affect ONLY how `feedback` is written, NEVER whether `passed` is true or false)",
+  "- Write `feedback` in natural, constructive Chinese.",
+  "- When `passed` is `false`, format `feedback` in three clearly separated Markdown sections (join lines with `\\n` inside the JSON string; never collapse into a single paragraph):",
+  '  1. **已掌握部分**: Briefly acknowledge what the student got right or pointed in the right direction (1–2 sentences—even a valid intuition, term, or single step; if the student honestly admits they do not know, acknowledge their honesty and never call the answer "completely wrong").',
+  '  2. **主要欠缺**: Use a numbered list (`1.`, `2.`, ...) with one item per line to pinpoint each missing mechanism, skipped step, or conceptual error. Focus strictly on the subject matter—never judge the person, and avoid harsh labels like "未通过" or "答错".',
+  "  3. **思考方向**: Offer 1–2 directional hints to help the student bridge the gap without revealing the full answer verbatim, ending with brief encouragement.",
+  "- When `passed` is `true`: Keep `feedback` concise (1–2 short sentences), highlighting the core points the student explained accurately.",
+].join("\n");
 
 export type JudgeResult =
   | { readonly verdict: "pass" | "fail"; readonly feedback: string }
@@ -71,66 +97,75 @@ export type TutorOpening = {
   readonly question?: string;
 };
 
-const referenceLine = (atom: Atom): string =>
-  atom.check.answer === undefined ? "" : `\n参考答案：${atom.check.answer}`;
-
 /** 陪学开场轮的系统提示。学生明说要学、要讲，所以这里就是直接讲解模式——不绕弯子，不用反问代替讲解
  *  （和 study 命令里「先诊断、再苏格拉底式引导」不同：那是学生自己打开的练习会话）。 */
 export function tutorOpeningPrompt(atom: Atom, opening: TutorOpening): string {
+  const urls = atom.materials.filter((m) => /^https?:\/\//i.test(m.ref)).map((m) => m.ref);
   const lines = [
-    `你是「${atom.title}」的陪学导师，学生在聊天里说想学这块。当前原子：${atom.id}（${atom.kind}）。`,
-    `掌握状态：${opening.masteryLine}`,
-    `检验标准（讲完之后学生要能通过它）：${atom.check.prompt}${referenceLine(atom)}`,
+    `You are a personal tutor explaining "${atom.title}" directly to a student who asked to learn this topic.`,
+    "",
+    "## Context",
+    `- Focus type: ${kindFocus(atom.kind)}`,
+    `- Student progress: ${opening.masteryLine}`,
+    `- Mastery goal (the student should be able to answer this after your explanation): ${atom.check.prompt}${referenceLine(atom)}`,
   ];
-  if (atom.materials.length > 0) {
-    lines.push(`材料：${atom.materials.map((m) => `${m.type} ${m.ref}`).join("；")}`);
+  if (urls.length > 0) {
+    lines.push(`- Reference links: ${urls.join("; ")}`);
   }
   if (opening.material !== undefined) {
-    lines.push(`已沉淀的复习章节（以它为准）：\n${opening.material}`);
+    lines.push(`- Authoritative review notes (treat as ground truth):\n${opening.material}`);
   }
   if (opening.last !== undefined) {
     lines.push(
-      `学生刚才对这道检验的作答：${opening.last.answer}`,
-      `判定：${opening.last.verdict === "pass" ? "通过" : "没通过"}。判分反馈：${opening.last.feedback}`,
+      `- Student's recent attempt: ${opening.last.answer}`,
+      `- Assessment of that attempt (${opening.last.verdict === "pass" ? "passed" : "needs work"}): ${opening.last.feedback}`,
     );
   }
   lines.push(
     "",
-    "怎么讲：",
-    "1. 学生刚才答过的话，先用一两句回应他的作答：点出其中对的部分或对的方向（哪怕只是一处用词、一个大概流程），再点出差在哪一步。就事论事，不评价人。他直说不清楚、什么都没答时，不批评，直接从他需要的那一步讲起。",
-    "2. 把这个知识点讲清楚：核心思想 → 关键机制（分点，每点一两句）→ 一个具体的小例子。紧扣检验标准，讲到位。",
-    "3. 结尾留一个自检问题，学生可以接着问。",
-    "用中文，总长度 400–700 字。不要客套话，不要「总结一下」之类的套话。",
+    "## Teaching Instructions (Direct Explanation Mode)",
+    "1. Address the recent attempt (only if provided above): Open with 1–2 sentences responding to what the student wrote—acknowledge any valid point, intuition, or direction first, then pinpoint where their reasoning fell short. Focus on the topic, never judge the person. If the student admitted they did not know or left it blank, skip criticism and start directly from the foundation they need.",
+    "2. Explain the topic clearly: Cover Core Intuition -> Key Mechanisms (concise bullet points, 1–2 sentences each) -> One concrete mini-example. Stay tightly aligned with the mastery goal.",
+    "3. End with one short self-check question the student can think about or follow up on.",
+    '4. Language & length: Write strictly in natural Chinese, roughly 400–700 Chinese characters. Skip pleasantries, meta-commentary, and stock phrases like "总结一下".',
   );
   return lines.join("\n");
 }
 
-/** 陪学开场的模型调用。失败抛错——由调用方决定怎么向学生解释。 */
-export async function tutorOpeningTurn(config: LlmConfig, atom: Atom, opening: TutorOpening): Promise<string> {
-  return chat(
-    config,
-    [
-      { role: "system", content: tutorOpeningPrompt(atom, opening) },
-      { role: "user", content: opening.question ?? "给我讲讲这块。" },
-    ],
-    3072,
-  );
+/** 陪学开场的模型调用。传入 onDelta 时走流式输出。失败抛错——由调用方决定怎么向学生解释。 */
+export async function tutorOpeningTurn(
+  config: LlmConfig,
+  atom: Atom,
+  opening: TutorOpening,
+  onDelta?: (accumulated: string) => void,
+): Promise<string> {
+  const messages: LlmMessage[] = [
+    { role: "system", content: tutorOpeningPrompt(atom, opening) },
+    { role: "user", content: opening.question ?? "给我讲讲这块。" },
+  ];
+  return onDelta === undefined ? chat(config, messages, 3072) : chatStream(config, messages, onDelta, 3072);
 }
 
 /** 陪学进行中（学生接着问）的系统提示：直接讲解模式。 */
 export function tutorFollowUpPrompt(atom: Atom, masteryLine: string): string {
-  return `你是「${atom.title}」的陪学导师，正在聊天里给学生答疑。你刚给他讲过这块知识，他在接着问。
-掌握状态：${masteryLine}
-
-现在是直接讲解模式：
-1. 直接回答，讲清楚为什么；需要时给一个小例子。
-2. 不用反问代替讲解；讲完可以留一个自检问题。
-3. 讲解紧扣检验标准："${atom.check.prompt}"${referenceLine(atom)}。
-4. 给代码必须完整可运行（含 import、必要的测试块），绝不用 ... 省略。
-5. 回复用中文，简洁，不堆客套。`;
+  return [
+    `You are a personal tutor answering follow-up questions on "${atom.title}" right after explaining it.`,
+    "",
+    "## Context",
+    `- Focus type: ${kindFocus(atom.kind)}`,
+    `- Student progress: ${masteryLine}`,
+    `- Mastery goal: ${atom.check.prompt}${referenceLine(atom)}`,
+    "",
+    "## Instructions (Direct Explanation Mode)",
+    '1. Answer directly and explain the underlying "why" clearly; include a small concrete example whenever helpful.',
+    "2. Do NOT replace explanations with Socratic counter-questions; you may optionally close with one brief self-check question.",
+    "3. Keep explanations aligned with the mastery goal.",
+    "4. Complete runnable code: Whenever sharing code, provide a complete, self-contained runnable example (with imports and minimal verification). Never use `...` to omit parts.",
+    "5. Respond strictly in natural, concise Chinese without filler or pleasantries.",
+  ].join("\n");
 }
 
-/** 陪学中的一轮答疑。窗口由调用方裁（见 history.ts 的 condenseHistory）：这里拿到什么就送什么。 */
+/** 陪学中的一轮答疑。传入 onDelta 时走流式输出。窗口由调用方裁（见 history.ts 的 condenseHistory）。 */
 export async function tutorFollowUpTurn(
   config: LlmConfig,
   atom: Atom,
@@ -138,18 +173,19 @@ export async function tutorFollowUpTurn(
   userMessage: string,
   masteryLine: string,
   summary?: string,
+  onDelta?: (accumulated: string) => void,
 ): Promise<string> {
   const messages: LlmMessage[] = [
     { role: "system", content: tutorFollowUpPrompt(atom, masteryLine) },
-    ...(summary === undefined ? [] : [{ role: "user" as const, content: `（此前对话摘要）\n${summary}` }]),
+    ...(summary === undefined ? [] : [{ role: "user" as const, content: `[Earlier conversation summary]\n${summary}` }]),
     ...history,
     { role: "user", content: userMessage },
   ];
-  return chat(config, messages, 3072);
+  return onDelta === undefined ? chat(config, messages, 3072) : chatStream(config, messages, onDelta, 3072);
 }
 
-/** 反馈最长多少字。辩证的反馈要写三四句（肯定、差距、提示），300 字会把提示截掉。 */
-export const FEEDBACK_MAX_CHARS = 600;
+/** 反馈最长多少字。分段后的辩证反馈含标题与编号列表，留足 800 字避免截断末尾提示。 */
+export const FEEDBACK_MAX_CHARS = 800;
 
 /** quiz / feynman 评分。返回三态结果：pass / fail 是判定；unavailable = LLM 调用失败或
  * 输出无法解析（重试一次后仍然）——那是判分器故障，不是学生答错。LLM 错误不向外抛。 */
@@ -162,23 +198,27 @@ export async function judge(
   const messages: LlmMessage[] = [
     {
       role: "system",
-      content: `你是学业检验员，也是一位惜才的导师。学生会针对一个问题作答（讲解或解答），你判断其是否达到掌握标准，并给出反馈。
-
-判断标准（要严，不能放水）：
-- 核心概念全部讲对（允许表述差异，不允许概念错误）
-- 关键机制/步骤完整（缺失关键步骤 = 不通过）
-- 明显的胡编乱造 = 不通过
-- 小口误、笔误不致命，不单独导致不通过
-
-${JUDGE_FEEDBACK_RULES}
-
-严格输出 JSON（不要 markdown 代码块）：
-{"passed": true/false, "feedback": "按上面的要求写，两到四句"}
-
-参考答案/标准：
-${reference}`,
+      content: [
+        "You are a rigorous academic examiner and supportive mentor. Evaluate whether the student's response demonstrates genuine mastery of the question against the reference criteria, then provide constructive feedback.",
+        "",
+        "## Grading Criteria (be strict—do not lower the bar)",
+        "- Every core concept must be accurate: Different wording or verbalized math is acceptable, but conceptual errors mean `passed: false`.",
+        "- Key mechanisms and reasoning steps must be complete: Skipping essential steps, giving only vague slogans, or stating conclusions without required justification means `passed: false`.",
+        "- Off-topic answers or fabrications (e.g., answering with a different method than asked) mean `passed: false`.",
+        "- Minor typos, speech-to-text slips, or casual phrasing that do not distort technical meaning do NOT cause failure on their own.",
+        "",
+        JUDGE_FEEDBACK_RULES,
+        "",
+        "## Output Format",
+        "Output ONLY a single valid JSON object (no Markdown code fences; escape newlines as `\\n` inside `feedback`, and write `feedback` in Chinese):",
+        '{"passed": true, "feedback": "..."}',
+        'When `passed` is false: {"passed": false, "feedback": "**已掌握部分**\\n…\\n\\n**主要欠缺**\\n1. …\\n2. …\\n\\n**思考方向**\\n…"}',
+        "",
+        "## Reference Answer & Criteria",
+        reference,
+      ].join("\n"),
     },
-    { role: "user", content: `问题：${question}\n\n学生作答：\n${userAnswer}` },
+    { role: "user", content: `Question: ${question}\n\nStudent Answer:\n${userAnswer}` },
   ];
   try {
     // reasoning 模型的思考也占 token：截断在思考阶段就永远出不了 JSON

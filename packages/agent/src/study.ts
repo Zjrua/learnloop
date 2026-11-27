@@ -52,14 +52,15 @@ export class Input {
 /** mastery 状态行：fail 反馈是「该补什么」的最佳信号，随 prompt 进 tutor。 */
 export function buildMasteryLine(record: AtomMastery | undefined): string {
   if (record === undefined) return "未开始（首次学习）";
-  const last = record.evidence.at(-1)?.passed === true ? "通过" : "未通过";
-  let line = `${record.state}，已有 ${record.evidence.length} 条证据，最近: ${last}`;
+  const stage = record.state === "done" ? "已掌握" : "学习中";
+  const last = record.evidence.at(-1)?.passed === true ? "答对" : "待巩固";
+  let line = `${stage}（已练习 ${record.evidence.length} 次，最近一次：${last}）`;
   const failNotes = record.evidence
     .filter((e) => !e.passed && e.note !== undefined && e.note !== "")
     .slice(-2)
     .map((e) => e.note);
   if (failNotes.length > 0) {
-    line += `\n此前未通过的反馈（教学时优先补这些弱项）：\n${failNotes.map((n) => `- ${n}`).join("\n")}`;
+    line += `\n近期暴露的弱项：\n${failNotes.map((n) => `- ${n}`).join("\n")}`;
   }
   return line;
 }
@@ -140,7 +141,10 @@ export async function studyCommand(
     // /hint 是中性求助：只给方向，不落任何证据，按普通对话记录
     const reply =
       line === "/hint"
-        ? await converse("/hint", "（学生卡住了，请求一条提示。只给方向性提示或一个引导问题。）")
+        ? await converse(
+            "/hint",
+            "[Hint Request] The student is stuck. Give only one brief directional hint or a single guiding question in Chinese. Do not reveal the full answer.",
+          )
         : await converse(line, line);
     console.log(`\n导师> ${reply}\n`);
   }

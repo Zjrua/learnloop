@@ -151,12 +151,14 @@ export type CardAction = {
   readonly primary?: boolean;
 };
 
-/** 卡片：标题 + 正文 + 按钮。通道按自己的能力渲染——飞书发交互卡片，终端打字、把按钮变成「回 xx」的提示。 */
+/** 卡片：标题 + 副标题 + 正文 + 按钮。通道按自己的能力渲染——飞书发交互卡片 2.0，终端打字、把按钮变成「回 xx」的提示。 */
 export type OutboundCard = {
   readonly title: string;
-  /** pass 绿 / fail 橙 / warn 灰 / neutral 蓝 */
-  readonly tone: "pass" | "fail" | "warn" | "neutral";
-  /** 正文（markdown：粗体、斜体、链接、换行；列表不保证渲染成列表） */
+  /** 副标题（可选）：展示题型、学习线、掌握进度或状态说明 */
+  readonly subtitle?: string;
+  /** pass 绿 / fail 橙 / warn 灰 / neutral 蓝 / ask 靛蓝 */
+  readonly tone: "pass" | "fail" | "warn" | "neutral" | "ask";
+  /** 正文（markdown：支持围栏代码块、行内代码、加粗、列表、链接） */
   readonly body: string;
   /** 脚注 */
   readonly note?: string;
@@ -183,6 +185,8 @@ export type OutboxItem = {
   text: string;
   /** 有卡片时文字是它的纯文字形态（cardAsText）：通道支持卡片就发卡片，不支持就发文字 */
   card?: OutboundCard;
+  /** 同时附带语音回复（学生发了语音或显式要求语音讲解时） */
+  voice?: boolean;
   createdAt: string; // ISO 时间戳
   /** kind = ask：这是一道题。它有自己的寿命——过期或落进免打扰时段就不再送。 */
   kind?: "ask";

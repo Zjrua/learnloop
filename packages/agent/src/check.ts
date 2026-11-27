@@ -68,7 +68,7 @@ async function runJudged(
   }
   let reference = spec.answer ?? spec.prompt;
   if (kind === "derivation") {
-    reference = `【推导类检验】要求逐步骤推导而非只给结论；关键中间步（如 ∂p_j/∂z_k 的 Jacobian 矩阵）缺失 = 不通过。\n${reference}`;
+    reference = `[Derivation Requirement] The student must present a step-by-step derivation rather than stating only the final formula; omitting key intermediate steps (e.g., Jacobian terms or algebraic transitions) must result in passed: false.\n${reference}`;
   }
   let result: JudgeResult;
   try {

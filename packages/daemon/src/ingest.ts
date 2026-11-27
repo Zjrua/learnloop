@@ -24,16 +24,20 @@ export type IngestDeps = {
   readonly complete: (messages: readonly LlmMessage[]) => Promise<string>;
 };
 
-const PROMPT = `你是 LearnLoop 的知识策展人。把下面这份材料拆成知识原子（knowledge atom）：每个原子是一个最小可检验的学习单元，检验必须是口头或几句话能答完的 quiz 或 feynman。
-
-只输出一个 JSON 数组，不要解释，不要 markdown 代码块。每个元素：
-{"id": "ka/<小写短横线 slug>", "title": "标题", "kind": "concept" | "algorithm" | "derivation", "deps": ["ka/<本批内或材料里更基础的原子 id>"], "tags": ["<一条线或主题>"], "estimateMin": 30, "check": {"type": "feynman", "prompt": "不看笔记讲清……"}}
-
-要求：
-- 3 到 8 个原子，按依赖从浅到深排列；deps 只能引用本批里的原子
-- quiz 类型的 check 里要有 "answer" 字段（标准答案），feynman 不要
-- check.prompt 写成一句能直接问出口的检验标准
-- 忠于材料，不补充材料里没有的内容`;
+const PROMPT = [
+  "You are a curriculum designer decomposing source material into self-contained, testable learning units.",
+  "Each unit represents a single core concept, algorithm, or mathematical derivation that can be checked with a short oral/written explanation (`feynman`) or a factual question (`quiz`).",
+  "",
+  "## Output Format",
+  "Output ONLY a valid JSON array with no surrounding prose or Markdown code fences. Each element must follow this schema:",
+  '{"id": "ka/<lowercase-kebab-slug>", "title": "<Chinese title>", "kind": "concept" | "algorithm" | "derivation", "deps": ["ka/<prerequisite-slug-in-this-batch>"], "tags": ["<topic-tag>"], "estimateMin": 30, "check": {"type": "feynman" | "quiz", "prompt": "<Chinese check question>", "answer": "<Chinese reference answer, required ONLY when type is quiz>"}}',
+  "",
+  "## Rules",
+  "1. Produce 3 to 8 units ordered from foundational to advanced; `deps` may ONLY reference `id` values present in this same JSON array.",
+  '2. Include `"answer"` inside `check` ONLY when `check.type` is `"quiz"`; omit `"answer"` when `check.type` is `"feynman"`.',
+  "3. Write `title`, `check.prompt` (and `check.answer` if applicable) in concise, natural Chinese. Make `check.prompt` a direct, standalone question.",
+  "4. Stay strictly faithful to the provided material—do not invent facts or topics absent from the source.",
+].join("\n");
 
 /** 从模型输出里取出最外层的那个 JSON 数组（容忍前后多余的说明文字）。 */
 export function extractJsonArray(raw: string): unknown {
@@ -87,7 +91,7 @@ export async function ingestUrl(deps: IngestDeps, url: string, candidatesDir: st
 
   const raw = await deps.complete([
     { role: "system", content: PROMPT },
-    { role: "user", content: `材料来源：${url}\n\n${text.slice(0, 12_000)}` },
+    { role: "user", content: `Source URL: ${url}\n\n${text.slice(0, 12_000)}` },
   ]);
   const { atoms, rejected } = validateCandidates(extractJsonArray(raw));
   if (atoms.length === 0) return { accepted: 0, rejected };

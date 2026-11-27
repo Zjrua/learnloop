@@ -5,6 +5,7 @@ import {
   FEEDBACK_MAX_CHARS,
   judge,
   parseJudgeJson,
+  studySystemPrompt,
   tutorFollowUpPrompt,
   tutorFollowUpTurn,
   tutorOpeningPrompt,
@@ -83,48 +84,72 @@ describe("judge（LLM 调用）", () => {
     expect(s.calls()).toBe(2);
   });
 
-  it("判定标准要严，反馈要辩证：两样都写进了提示词，而且说清语气不影响判定", async () => {
+  it("判定标准要严，反馈要辩证：英文指令与中文分段标题都写进提示词，且说清语气不影响判定", async () => {
     let system = "";
+    let user = "";
     vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
       const body = JSON.parse(String(init?.body)) as { messages: { role: string; content: string }[] };
       system = body.messages.find((m) => m.role === "system")?.content ?? "";
+      user = body.messages.find((m) => m.role === "user")?.content ?? "";
       return new Response(JSON.stringify({ choices: [{ message: { content: '{"passed": false, "feedback": "ok"}' } }] }), { status: 200 });
     });
     await judge(llm, "q", "ref", "我不太清楚");
-    expect(system).toContain("要严，不能放水");
-    expect(system).toContain("先说学生答对或沾边的地方");
-    expect(system).toContain("不评价人");
-    expect(system).toContain("方向性提示");
-    expect(system).toContain("语气只影响反馈怎么写");
-    // 学生直说不清楚时也不能说「全错」
-    expect(system).toContain("肯定他的诚实");
+    expect(system).toContain("do not lower the bar");
+    expect(system).toContain("affect ONLY how");
+    expect(system).toContain("never judge the person");
+    expect(system).toContain("directional hints");
+    expect(system).toContain("acknowledge their honesty");
+    expect(system).toContain("**已掌握部分**");
+    expect(system).toContain("**主要欠缺**");
+    expect(system).toContain("**思考方向**");
+    expect(user).toBe("Question: q\n\nStudent Answer:\n我不太清楚");
   });
 });
 
-describe("陪学（聊天里的「学」）", () => {
+describe("陪学（study 与聊天里的「学」）", () => {
   const atom = parseAtom({
     id: "ka/t-tutor",
     title: "函数调用",
     kind: "concept",
     check: { type: "quiz", prompt: "讲清一次工具调用的往返", answer: "模型返回 tool_calls，本地执行后回填" },
-    materials: [{ type: "url", ref: "https://example.com/tool" }],
+    materials: [
+      { type: "notebook", ref: "../Interview_prep/study/agent/01_function_calling.ipynb" },
+      { type: "url", ref: "https://example.com/tool" },
+    ],
   });
 
-  it("开场：直接讲解模式，带着检验标准、参考答案、材料，以及学生刚才的作答", async () => {
+  it("CLI 苏格拉底陪学：英文规范提示词、严格单问号约束、要求中文回复，不泄露内部 ID 与系统名", () => {
+    const prompt = studySystemPrompt(atom, "学习中（已练习 1 次，最近一次：待巩固）");
+    expect(prompt).toContain("Socratic tutor");
+    expect(prompt).toContain("at most ONE question mark");
+    expect(prompt).toContain("函数调用");
+    expect(prompt).toContain("讲清一次工具调用的往返");
+    expect(prompt).toContain("Chinese");
+    expect(prompt).not.toContain("LearnLoop");
+    expect(prompt).not.toContain("ka/t-tutor");
+    expect(prompt).not.toContain("原子");
+  });
+
+  it("开场：直接讲解模式，带检验标准、参考答案、公开链接与最近作答，不泄露本地路径与内部术语", async () => {
     const prompt = tutorOpeningPrompt(atom, {
-      masteryLine: "learning，已有 1 条证据",
+      masteryLine: "学习中（已练习 1 次，最近一次：待巩固）",
       last: { answer: "模型发出 ToolCall", verdict: "fail", feedback: "方向对，少了回填那一步" },
-      material: "# 函数调用\n已沉淀的章节",
+      material: "# 函数调用\n复习讲义正文",
       question: "回填那一步是怎么回事？",
     });
     expect(prompt).toContain("讲清一次工具调用的往返");
-    expect(prompt).toContain("参考答案：模型返回 tool_calls，本地执行后回填");
+    expect(prompt).toContain("Reference answer: 模型返回 tool_calls，本地执行后回填");
     expect(prompt).toContain("https://example.com/tool");
-    expect(prompt).toContain("已沉淀的章节");
-    expect(prompt).toContain("学生刚才对这道检验的作答：模型发出 ToolCall");
-    expect(prompt).toContain("判分反馈：方向对，少了回填那一步");
-    expect(prompt).toContain("点出其中对的部分或对的方向");
-    expect(prompt).toContain("他直说不清楚、什么都没答时，不批评");
+    expect(prompt).not.toContain("../Interview_prep");
+    expect(prompt).toContain("复习讲义正文");
+    expect(prompt).toContain("Student's recent attempt: 模型发出 ToolCall");
+    expect(prompt).toContain("方向对，少了回填那一步");
+    expect(prompt).toContain("acknowledge any valid point");
+    expect(prompt).toContain("skip criticism");
+    expect(prompt).toContain("Chinese");
+    expect(prompt).not.toContain("LearnLoop");
+    expect(prompt).not.toContain("ka/t-tutor");
+    expect(prompt).not.toContain("已沉淀");
 
     let sent: { role: string; content: string }[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
@@ -137,10 +162,10 @@ describe("陪学（聊天里的「学」）", () => {
     expect(sent[0]?.role).toBe("system");
   });
 
-  it("没答过、没沉淀章节：这些上下文就不出现在提示词里；没特别想问的就替他说一句", async () => {
+  it("没答过、没复习讲义：这些上下文不出现在提示词里；没特别想问的就替他说一句", async () => {
     const prompt = tutorOpeningPrompt(atom, { masteryLine: "未开始" });
-    expect(prompt).not.toContain("学生刚才对这道检验的作答");
-    expect(prompt).not.toContain("已沉淀的章节");
+    expect(prompt).not.toContain("Student's recent attempt");
+    expect(prompt).not.toContain("Authoritative review notes");
     const sent: string[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
       for (const m of (JSON.parse(String(init?.body)) as { messages: { content: string }[] }).messages) sent.push(m.content);
@@ -150,11 +175,14 @@ describe("陪学（聊天里的「学」）", () => {
     expect(sent.at(-1)).toBe("给我讲讲这块。");
   });
 
-  it("进行中的答疑：直接讲解模式，带着这段对话的历史", async () => {
-    const prompt = tutorFollowUpPrompt(atom, "learning");
-    expect(prompt).toContain("直接回答，讲清楚为什么");
-    expect(prompt).toContain("不用反问代替讲解");
+  it("进行中的答疑：英文直接讲解模式指令，带着对话历史，不泄露内部 ID", async () => {
+    const prompt = tutorFollowUpPrompt(atom, "学习中");
+    expect(prompt).toContain("Answer directly");
+    expect(prompt).toContain("Do NOT replace explanations with Socratic counter-questions");
     expect(prompt).toContain("讲清一次工具调用的往返");
+    expect(prompt).toContain("Chinese");
+    expect(prompt).not.toContain("ka/t-tutor");
+    expect(prompt).not.toContain("LearnLoop");
 
     const sent: { role: string; content: string }[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
@@ -165,7 +193,7 @@ describe("陪学（聊天里的「学」）", () => {
       { role: "user" as const, content: "给我讲讲这块。" },
       { role: "assistant" as const, content: "讲解……" },
     ];
-    const reply = await tutorFollowUpTurn(llm, atom, history, "为什么要回填？", "learning");
+    const reply = await tutorFollowUpTurn(llm, atom, history, "为什么要回填？", "学习中");
     expect(reply).toBe("因为……");
     expect(sent.map((m) => m.role)).toEqual(["system", "user", "assistant", "user"]);
     expect(sent.at(-1)?.content).toBe("为什么要回填？");
@@ -190,9 +218,9 @@ describe("runCheck code-problem", () => {
       id: "ka/t-fail",
       title: "t",
       kind: "algorithm",
-      check: { type: "code-problem", prompt: "p", verify: "sh -c 'echo boom >&2; exit 3'" },
+      check: { type: "code-problem", prompt: "p", verify: 'node -e "console.error(\'boom\'); process.exit(3)"' },
     });
-    const r = await runCheck(atom, { cwd: "/tmp" });
+    const r = await runCheck(atom, { cwd: tmpdir() });
     expect(r.verdict).toBe("fail");
     expect(r.detail).toContain("exit 3");
     expect(r.detail).toContain("boom");
@@ -282,5 +310,25 @@ describe("runJudged（quiz / feynman / derivation 的三态）", () => {
       judge: async () => ({ verdict: "unavailable", reason: "model_error", detail: "judge 输出无法解析：…" }),
     });
     expect(r).toEqual({ verdict: "unavailable", reason: "model_error", detail: "judge 输出无法解析：…" });
+  });
+
+  it("derivation 检验在 reference 前注入英文逐步推导要求", async () => {
+    const deriv = parseAtom({
+      id: "ka/t-deriv",
+      title: "链式法则",
+      kind: "derivation",
+      check: { type: "derivation", prompt: "推导 Jacobian" },
+    });
+    let seenRef = "";
+    await runCheck(deriv, {
+      cwd: "/tmp",
+      answer: "逐步推导",
+      judge: async (_q, ref) => {
+        seenRef = ref;
+        return { verdict: "pass", feedback: "ok" };
+      },
+    });
+    expect(seenRef).toContain("[Derivation Requirement]");
+    expect(seenRef).toContain("step-by-step derivation");
   });
 });

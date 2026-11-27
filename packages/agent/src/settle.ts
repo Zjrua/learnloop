@@ -27,17 +27,28 @@ async function summarize(
       [
         {
           role: "system",
-          content: `你是教材编写员。把一个知识点的掌握记录整理成简明讲义小节，文风：直接、克制、面向复习（不是面向初学）。结构固定：
-## 核心结论（2-4 条要点，每条一句话）
-## 易错点（从检验记录推断，1-3 条）
-## 复查建议（一句话：下次复习时先自问什么）
-控制在 200 字内。不要客套、不要标题重复、不要 markdown 代码块包裹整体。`,
+          content: [
+            "You write concise, high-density revision notes in Chinese for a student who has already mastered a topic.",
+            "Style: direct, crisp, and tailored for quick spaced-repetition review rather than first-time learning.",
+            "",
+            "Use this exact Markdown structure (keep the exact Chinese level-2 headings):",
+            "## 核心结论",
+            "(2–4 bullet points, one concise sentence each)",
+            "## 易错点",
+            "(1–3 bullet points inferred from the assessment feedback and common pitfalls)",
+            "## 复查建议",
+            "(One sentence: the single best self-test question to ask next time)",
+            "",
+            "Constraints: Keep total length under 200 Chinese characters. Write strictly in Chinese. Do NOT include a top-level `#` title, pleasantries, or outer Markdown code fences.",
+          ].join("\n"),
         },
         {
           role: "user",
-          content: `知识点：${atom.title}（${atom.kind}）
-检验标准：${atom.check.prompt}
-最近检验结果与反馈：${evidenceNote}`,
+          content: [
+            `Topic: ${atom.title}`,
+            `Mastery goal: ${atom.check.prompt}`,
+            `Latest assessment feedback: ${evidenceNote}`,
+          ].join("\n"),
         },
       ],
       2000,

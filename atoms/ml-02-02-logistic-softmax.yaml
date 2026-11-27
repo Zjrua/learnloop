@@ -13,4 +13,4 @@ materials:
 check:
   type: feynman
   prompt: 讲清从 sigmoid 二分类到 softmax 多分类的推广、为什么用交叉熵而不是 MSE（数值稳定性与梯度形式两个角度）、训练时 label 怎么组织；口述 one-hot
-    下损失对 logit 的梯度形状（完整推导见 softmax-derivation 原子）。
+    下损失对 logit 的梯度形状（此处只需给出结论与直觉，不要求逐步推导）。

@@ -69,6 +69,96 @@ export async function chat(config: LlmConfig, messages: readonly LlmMessage[], m
   throw new Error("LLM 没有给出正文（思考占满了输出额度）");
 }
 
+/** 流式补全（SSE）：逐段回调正文累积文本（绝不输出 reasoning_content 或 <think> 草稿）。
+ *  若网关未返回 SSE 或未产生正文，自动回退到非流式 chat()。 */
+export async function chatStream(
+  config: LlmConfig,
+  messages: readonly LlmMessage[],
+  onDelta: (accumulated: string) => void,
+  maxTokens = 2048,
+): Promise<string> {
+  const res = await fetch(`${config.baseUrl}/chat/completions`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${config.apiKey}`,
+    },
+    body: JSON.stringify({
+      model: config.model,
+      messages,
+      max_tokens: maxTokens,
+      temperature: 0.7,
+      stream: true,
+    }),
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    throw new Error(`LLM ${res.status}: ${body.slice(0, 200)}`);
+  }
+  const contentType = res.headers.get("content-type") ?? "";
+  if (!contentType.includes("text/event-stream") || res.body === null) {
+    const text = await chat(config, messages, maxTokens);
+    onDelta(text);
+    return text;
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let sseBuf = "";
+  let raw = "";
+  let lastEmitted = "";
+
+  const emitVisible = (): void => {
+    // 去掉已闭合的 <think>...</think>；未闭合的 <think> 之后的内容暂不对外展示
+    const withoutClosed = raw.replace(/<think>[\s\S]*?<\/think>/gi, "");
+    const openIdx = withoutClosed.search(/<think>/i);
+    const visible = (openIdx === -1 ? withoutClosed : withoutClosed.slice(0, openIdx)).trimStart();
+    if (visible !== "" && visible !== lastEmitted) {
+      lastEmitted = visible;
+      onDelta(visible);
+    }
+  };
+
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    sseBuf += decoder.decode(value, { stream: true });
+    let nl = sseBuf.indexOf("\n");
+    while (nl !== -1) {
+      const line = sseBuf.slice(0, nl).trim();
+      sseBuf = sseBuf.slice(nl + 1);
+      if (line.startsWith("data:")) {
+        const payload = line.slice(5).trim();
+        if (payload !== "" && payload !== "[DONE]") {
+          try {
+            const parsed = JSON.parse(payload) as {
+              choices?: { delta?: { content?: string | null } }[];
+            };
+            const piece = parsed.choices?.[0]?.delta?.content;
+            if (typeof piece === "string" && piece !== "") {
+              raw += piece;
+              emitVisible();
+            }
+          } catch {
+            // 忽略残片或心跳
+          }
+        }
+      }
+      nl = sseBuf.indexOf("\n");
+    }
+  }
+
+  const final = stripThinking(raw);
+  if (final !== "") {
+    if (final !== lastEmitted) onDelta(final);
+    return final;
+  }
+  // 思考占满输出额度时回退非流式重试（加倍预算）
+  const fallback = await chat(config, messages, maxTokens * 2);
+  onDelta(fallback);
+  return fallback;
+}
+
 /** 从 .env / .env.omlx 加载配置到 process.env（不覆盖已有）。 */
 export async function loadEnvFile(path: string): Promise<void> {
   const { readFile } = await import("node:fs/promises");

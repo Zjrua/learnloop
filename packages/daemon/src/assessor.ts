@@ -4,24 +4,34 @@
 import { chat, type LlmConfig } from "@learnloop/agent";
 import type { Assessment, Assessor } from "./router.ts";
 
-const prompt = (text: string): string => `你是学习助手 LearnLoop 的意图评估器。学生从聊天通道发来一条消息，判断它想要什么。只输出一行 JSON：
-{"intent": "learn" | "practice" | "chat" | "ignore", "reason": "一句话"}
-
-- learn：想学、想弄懂一块知识——求讲解、问「为什么 / 怎么理解」、说自己不懂、没答上来想搞明白（重点是想弄懂，不是想被考）
-- practice：想做题、被考、自测（重点是想检验自己）
-- chat：普通提问、讨论问题、闲聊
-- ignore：空话、表情、与学习无关的群消息、明显不是对助手说的
-
-拿不准 learn 和 practice 的时候：出现「讲、解释、为什么、不懂、不明白」之类的词选 learn，出现「考、测、做题、来一题」选 practice。
-
-学生消息：
-${text.slice(0, 500)}`;
+export const ASSESSOR_SYSTEM_PROMPT = [
+  "You classify a student's chat message to a personal study assistant into one of four intents.",
+  "Output ONLY a single-line JSON object with no extra text or code fences:",
+  '{"intent": "learn" | "practice" | "chat" | "ignore"}',
+  "",
+  "## Intent Definitions",
+  '- "learn": The student wants a curriculum concept, algorithm, or mathematical step taught or explained—e.g., asking why a formula/mechanism works, saying they are confused about a study topic, or asking to clarify a step from a recent question. (Goal: conceptual comprehension, NOT being quizzed.)',
+  '- "practice": The student wants to be quizzed, tested, or given a practice question to check their mastery (e.g., having spare minutes to practice or wanting to test whether they truly understood a topic).',
+  '- "chat": Casual conversation, venting or study reflections (e.g., sharing how they explained a topic to a peer), industry news, or general OS/environment/tooling troubleshooting not requesting a concept lesson or quiz.',
+  '- "ignore": Short acknowledgements ("收到", "好的", "👌"), standalone laughter/emojis/stickers ("哈哈哈", "[动画表情]"), or group-chat announcements (@全体成员 ...) clearly not addressed to the assistant.',
+  "",
+  '## Tie-Breaker (when deciding between "learn" and "practice")',
+  '- Cues like "讲 / 解释 / 为什么 / 怎么理解 / 没转过弯 / 困惑 / 不懂" -> choose "learn".',
+  '- Cues like "考 / 测 / 练练手 / 做题 / 检验一下 / 试试看" -> choose "practice".',
+].join("\n");
 
 export function llmAssessor(llm: LlmConfig): Assessor {
   return async (text) => {
     try {
       // 额度是上限不是目标：给思考型模型留够余量，免得正文被思考挤空、白白退回普通问答
-      const raw = await chat(llm, [{ role: "user", content: prompt(text) }], 800);
+      const raw = await chat(
+        llm,
+        [
+          { role: "system", content: ASSESSOR_SYSTEM_PROMPT },
+          { role: "user", content: `Student message:\n${text.slice(0, 500)}` },
+        ],
+        800,
+      );
       const m = /"intent"\s*:\s*"(learn|practice|chat|ignore)"/.exec(raw);
       const intent = m?.[1];
       if (intent === "learn" || intent === "practice" || intent === "ignore") return { intent, reason: "模型评估" };

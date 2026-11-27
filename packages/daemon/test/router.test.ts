@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ASSESSOR_SYSTEM_PROMPT, llmAssessor } from "../src/assessor.ts";
 import { cleanTopic, gate, route, type Assessment, type RouterInput } from "../src/router.ts";
 
 const text = (t: string): RouterInput => ({ text: t, hasAudio: false, asked: false });
@@ -34,6 +35,22 @@ describe("gate（零 token 的确定性门禁）", () => {
     expect(cleanTopic("哈希表扩容是什么呀")).toBe("哈希表扩容");
     expect(cleanTopic("这玩意是什么意思呢")).toBe("这玩意");
     expect(cleanTopic("  矩阵乘法 ")).toBe("矩阵乘法");
+  });
+
+  it("学：不会/卡住时请求讲解，以及显式要求语音讲解", () => {
+    expect(gate({ text: "不会，给我讲讲", hasAudio: false, asked: true })).toMatchObject({
+      action: "accept",
+      worker: "learn",
+      intent: { kind: "study" },
+    });
+    expect(gate(text("不懂，解释一下注意力机制"))).toMatchObject({ intent: study("注意力机制") });
+    expect(gate(text("语音讲解"))).toMatchObject({ intent: { kind: "study", voice: true } });
+    expect(gate(text("用语音给我讲讲函数调用"))).toMatchObject({
+      intent: { kind: "study", topic: "函数调用", voice: true },
+    });
+    expect(gate({ text: "不会，发语音讲讲", hasAudio: false, asked: true })).toMatchObject({
+      intent: { kind: "study", voice: true },
+    });
   });
 
   it("不像请求的不硬认：否定句、陈述句、聊自己的想法都交给评估器", () => {
@@ -82,5 +99,25 @@ describe("route（判不了的交给 Assessor）", () => {
       );
       expect(called, command).toBe(0);
     }
+  });
+});
+
+describe("llmAssessor（英文意图分类提示词）", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("用英文 system 提示词区分 learn / practice / chat / ignore，且不泄露内部名词", async () => {
+    let sent: { role: string; content: string }[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      sent = (JSON.parse(String(init?.body)) as { messages: { role: string; content: string }[] }).messages;
+      return new Response(JSON.stringify({ choices: [{ message: { content: '{"intent": "learn"}' } }] }), { status: 200 });
+    });
+    const assess = llmAssessor({ baseUrl: "http://llm.test/v1", apiKey: "k", model: "m" });
+    expect(await assess("哈希表扩容为什么要 rehash")).toMatchObject({ intent: "learn" });
+    expect(ASSESSOR_SYSTEM_PROMPT).toContain('"learn"');
+    expect(ASSESSOR_SYSTEM_PROMPT).toContain('"practice"');
+    expect(ASSESSOR_SYSTEM_PROMPT).not.toContain("LearnLoop");
+    expect(ASSESSOR_SYSTEM_PROMPT).not.toContain("聊天通道");
+    expect(sent[0]).toEqual({ role: "system", content: ASSESSOR_SYSTEM_PROMPT });
+    expect(sent[1]?.content).toContain("哈希表扩容为什么要 rehash");
   });
 });

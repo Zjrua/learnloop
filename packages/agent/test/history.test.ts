@@ -1,9 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   condenseHistory,
   EMPTY_SUMMARY,
   mergeSummary,
   splitWindow,
+  SUMMARY_SYSTEM_PROMPT,
+  summarizeOverflow,
 } from "../src/history.ts";
 import type { LlmConfig, LlmMessage } from "../src/llm.ts";
 
@@ -93,5 +95,27 @@ describe("condenseHistory", () => {
     expect(state.summary).toBe("q1\na1");
     expect(state.summarizedCount).toBe(2);
     expect(recent).toHaveLength(12);
+  });
+});
+
+describe("summarizeOverflow", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("使用英文指令并要求中文输出学生画像", async () => {
+    let sent: { role: string; content: string }[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      sent = (JSON.parse(String(init?.body)) as { messages: { role: string; content: string }[] }).messages;
+      return new Response(JSON.stringify({ choices: [{ message: { content: "画像摘要" } }] }), { status: 200 });
+    });
+    const out = await summarizeOverflow(
+      { baseUrl: "http://llm.test/v1", apiKey: "k", model: "m" },
+      [{ role: "user", content: "什么是闭包？" }],
+      "偏好代码示例",
+    );
+    expect(out).toBe("画像摘要");
+    expect(SUMMARY_SYSTEM_PROMPT).toContain("Chinese");
+    expect(sent[0]?.content).toBe(SUMMARY_SYSTEM_PROMPT);
+    expect(sent[1]?.content).toContain("Existing profile:\n偏好代码示例");
+    expect(sent[1]?.content).toContain("Newly archived turns:\nuser: 什么是闭包？");
   });
 });

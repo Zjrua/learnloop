@@ -15,7 +15,11 @@ describe("buildMasteryLine（fail 反馈注入）", () => {
         { at: "2026-10-13", check: "feynman", passed: false, note: "间隔序列第3档之后记不清" },
       ],
     };
-    expect(buildMasteryLine(record)).toContain("间隔序列第3档之后记不清");
+    const line = buildMasteryLine(record);
+    expect(line).toContain("间隔序列第3档之后记不清");
+    expect(line).not.toContain("learning");
+    expect(line).not.toContain("done");
+    expect(line).not.toContain("证据");
   });
 
   it("note 缺失的 fail → 正常返回，不含空反馈段", () => {

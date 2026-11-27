@@ -35,8 +35,14 @@ export function mergeSummary(oldSummary: string | undefined, newPart: string): s
   return oldSummary === undefined ? newPart : `${oldSummary}\n${newPart}`;
 }
 
-export const SUMMARY_SYSTEM_PROMPT =
-  "你是学习会话记录员。把较早的师生对话压缩成「学生画像」：已展示的理解、暴露的薄弱点、约定的学习偏好。150 字内，不客套。";
+export const SUMMARY_SYSTEM_PROMPT = [
+  "You maintain a concise running learner profile across a tutoring session.",
+  "Merge the existing profile with the newly archived dialogue turns into an updated profile covering:",
+  "1. Concepts the student has already demonstrated understanding of;",
+  "2. Misconceptions or weak spots exposed so far;",
+  "3. Stated learning preferences (e.g., prefers direct explanations or code examples).",
+  "Write strictly in concise Chinese under 150 Chinese characters. Output only the updated profile without headings or pleasantries.",
+].join("\n");
 
 /** 把一段溢出对话压进学生画像（既有画像作为上下文一起送，输出的是吸收后的新画像）。 */
 export async function summarizeOverflow(
@@ -47,7 +53,7 @@ export async function summarizeOverflow(
   const transcript = overflow.map((m) => `${m.role}: ${m.content}`).join("\n");
   return chat(llm, [
     { role: "system", content: SUMMARY_SYSTEM_PROMPT },
-    { role: "user", content: `既有画像：\n${oldSummary ?? "（无）"}\n\n新溢出对话：\n${transcript}` },
+    { role: "user", content: `Existing profile:\n${oldSummary ?? "(none)"}\n\nNewly archived turns:\n${transcript}` },
   ], 800);
 }
 

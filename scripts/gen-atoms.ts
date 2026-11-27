@@ -89,7 +89,7 @@ const ROWS: Row[] = [
     slug: "ml-02-02-logistic-softmax", title: "softmax 回归与交叉熵",
     kind: "concept", line: "ml", tags: ["fundamentals"], deps: ["ml-02-01-linear-regression"], estimateMin: 120,
     checkType: "feynman",
-    prompt: "讲清从 sigmoid 二分类到 softmax 多分类的推广、为什么用交叉熵而不是 MSE（数值稳定性与梯度形式两个角度）、训练时 label 怎么组织；口述 one-hot 下损失对 logit 的梯度形状（完整推导见 softmax-derivation 原子）。",
+    prompt: "讲清从 sigmoid 二分类到 softmax 多分类的推广、为什么用交叉熵而不是 MSE（数值稳定性与梯度形式两个角度）、训练时 label 怎么组织；口述 one-hot 下损失对 logit 的梯度形状（此处只需给出结论与直觉，不要求逐步推导）。",
     material: "../Interview_prep/study/ml/02_ml_basics/02_logistic_softmax.ipynb",
   },
   {
@@ -425,7 +425,7 @@ const ROWS: Row[] = [
     slug: "quant-01-market-data", title: "市场数据（价格/复权/收益）",
     kind: "concept", line: "quant", tags: [], deps: [], estimateMin: 90,
     checkType: "feynman",
-    prompt: "讲清不复权/后复权价格在除息日的差异（用本仓实测例子：-5.74% vs +0.98%）、对数收益 vs 简单收益、波动率的年化口径。",
+    prompt: "讲清不复权/后复权价格在除息日的差异（结合具体数值例子，如除息日不复权跌 -5.74% 而后复权涨 +0.98%）、对数收益 vs 简单收益、波动率的年化口径。",
     material: "../Interview_prep/study/quant/01_market_data/01_price_and_returns.ipynb",
   },
   {
@@ -439,7 +439,7 @@ const ROWS: Row[] = [
     slug: "quant-03-backtest", title: "事件驱动回测引擎",
     kind: "concept", line: "quant", tags: [], deps: ["quant-02-factors"], estimateMin: 120,
     checkType: "feynman",
-    prompt: "讲清事件驱动与向量化回测的差异（本仓引擎自检 2e-16 的口径）、摩擦阶梯的拆解（成本/滑点/执行时点各蒸发多少）、前视偏差的两档实例与防法。",
+    prompt: "讲清事件驱动与向量化回测的差异（以及两者在无摩擦条件下对齐到机器精度如 2e-16 的自检口径）、摩擦阶梯的拆解（成本/滑点/执行时点各蒸发多少）、前视偏差的两档实例与防法。",
     material: "../Interview_prep/study/quant/03_backtest/03_event_backtest.ipynb",
   },
   {

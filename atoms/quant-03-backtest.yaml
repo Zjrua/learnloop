@@ -11,4 +11,4 @@ materials:
     ref: ../Interview_prep/study/quant/03_backtest/03_event_backtest.ipynb
 check:
   type: feynman
-  prompt: 讲清事件驱动与向量化回测的差异（本仓引擎自检 2e-16 的口径）、摩擦阶梯的拆解（成本/滑点/执行时点各蒸发多少）、前视偏差的两档实例与防法。
+  prompt: 讲清事件驱动与向量化回测的差异（以及两者在无摩擦条件下对齐到机器精度如 2e-16 的自检口径）、摩擦阶梯的拆解（成本/滑点/执行时点各蒸发多少）、前视偏差的两档实例与防法。

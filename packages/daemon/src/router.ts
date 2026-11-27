@@ -12,7 +12,7 @@ export type WorkerKind = "learn" | "chat" | "ingest";
 
 export type Intent =
   | { readonly kind: "micro" }
-  | { readonly kind: "study"; readonly topic?: string }
+  | { readonly kind: "study"; readonly topic?: string; readonly voice?: true }
   | { readonly kind: "plan" }
   | { readonly kind: "status" }
   | { readonly kind: "stop" }
@@ -50,8 +50,12 @@ export function cleanTopic(raw: string): string {
   return topic.trim();
 }
 
-/** 请求的前缀，可以叠着用：「那你能给我」「能不能简单」。「别」「不」这类否定词不在里面——「你别讲了」不会被当成请求。 */
-const ASK = String.raw`(?:[\s,，]*(?:那|那么|所以|能|能不能|可不可以|可以|请|请你|你|你能|你给我|给我|帮我|麻烦|我想|我要|就|也|再|还|详细|稍微|简单))*`;
+/** 卡住/不会时的前置表达：「不会，给我讲讲」「忘了，讲一下这一块」。注意不要放单独的「不」「别」——「你别讲了」不是请求。 */
+const STUCK = String.raw`(?:(?:我)?(?:不会|不懂|不明白|没懂|没听懂|忘了|想不起来|答不上来|卡住了)[\s,，。！!]*)*`;
+/** 请求的前缀，可以叠着用：「那你能给我」「能不能简单」「用语音给我」。「别」「不」这类否定词不在里面——「你别讲了」不会被当成请求。 */
+const ASK = String.raw`${STUCK}(?<prefix>(?:[\s,，]*(?:(?:用|发)?语音|那|那么|所以|能|能不能|可不可以|可以|请|请你|你|你能|你给我|给我|帮我|麻烦|我想|我要|就|也|再|还|详细|稍微|简单))*)`;
+/** 显式要求语音讲解的修饰词。 */
+const VOICE_MOD = String.raw`(?<voice>(?:用|发)?语音)?`;
 /** 「讲」的各种说法。 */
 const TEACH = String.raw`(?:讲解|讲讲|讲一下|讲解一下|说说|说一说|解释|解释一下|科普一下|教教我|教教|教我|我想学|我要学|想学)`;
 
@@ -62,18 +66,23 @@ const COMMANDS: readonly (readonly [RegExp, (m: RegExpExecArray) => Intent])[] =
   [/^(?:计划|今日计划|今天学什么)[。！!？?]?$/u, () => ({ kind: "plan" })],
   [/^(?:状态|进度)[。！!？?]?$/u, () => ({ kind: "status" })],
   [/^(?:停|停止|别打扰|不学了|放弃)[。！!]?$/u, () => ({ kind: "stop" })],
-  // 学：讲这个话题上最近问的那道题
-  [new RegExp(String.raw`^(?:${TEACH}|学习)[。！!？?]?$`, "u"), () => ({ kind: "study" })],
+  // 学：讲这个话题上最近问的那道题（可选带「语音」）
+  [
+    new RegExp(String.raw`^${VOICE_MOD}(?:${TEACH}|学习)[。！!？?]?$`, "u"),
+    (m) => (m.groups?.voice ? { kind: "study", voice: true } : { kind: "study" }),
+  ],
   [
     /^(?:这一块|这块|这个|这道题|这题|刚才那道题|它)(?:是)?(?:什么意思|怎么理解|是怎么回事|为什么(?:这样|要这样)?)[。！!？?]?$/u,
     () => ({ kind: "study" }),
   ],
-  // 学：讲某个话题
+  // 学：讲某个话题（支持「不会，给我讲讲」「用语音给我讲讲 X」「给我用语音讲讲 X」）
   [
-    new RegExp(String.raw`^${ASK}${TEACH}(?:一下)?\s*(?<topic>.*?)[。！!？?]*$`, "u"),
+    new RegExp(String.raw`^${ASK}\s*${TEACH}(?:一下)?\s*(?<topic>.*?)[。！!？?]*$`, "u"),
     (m) => {
       const topic = cleanTopic(m.groups?.topic ?? "");
-      return topic === "" ? { kind: "study" } : { kind: "study", topic };
+      const hasVoice = /语音/u.test(m.groups?.prefix ?? "");
+      const voice = hasVoice ? ({ voice: true } as const) : {};
+      return topic === "" ? { kind: "study", ...voice } : { kind: "study", topic, ...voice };
     },
   ],
 ];

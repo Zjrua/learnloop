@@ -39,12 +39,15 @@ describe("ingestUrl", () => {
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
   it("读链接 → 让模型拆 → 校验 → 写候选文件（带来源）", async () => {
-    const seen: string[] = [];
+    const seen: { system: string; user: string }[] = [];
     const report = await ingestUrl(
       {
         readUrl: async (url) => `正文 of ${url}`,
         complete: async (messages) => {
-          seen.push(messages.at(-1)?.content ?? "");
+          seen.push({
+            system: messages.find((m) => m.role === "system")?.content ?? "",
+            user: messages.at(-1)?.content ?? "",
+          });
           return JSON.stringify([good("a"), good("b", ["ka/a"]), { id: "nope", title: "坏" }]);
         },
       },
@@ -53,7 +56,10 @@ describe("ingestUrl", () => {
       new Date("2026-11-23T00:00:00Z"),
     );
     expect(report).toMatchObject({ accepted: 2, rejected: 1 });
-    expect(seen[0]).toContain("正文 of https://example.com/posts/hash");
+    expect(seen[0]?.system).toContain("Chinese");
+    expect(seen[0]?.system).not.toContain("LearnLoop");
+    expect(seen[0]?.user).toContain("Source URL: https://example.com/posts/hash");
+    expect(seen[0]?.user).toContain("正文 of https://example.com/posts/hash");
     const file = readdirSync(dir)[0]!;
     expect(file).toBe("2026-11-23-example.com.yaml");
     const doc = parse(readFileSync(join(dir, file), "utf8")) as { source: string; atoms: { id: string }[] };

@@ -245,7 +245,7 @@ describe("daemon：学生主动来（不受门禁约束）", () => {
     expect(await daemon.workspace.threadRoutes()).toMatchObject({ [THREAD]: { atomId: "ka/due-a" } });
 
     await daemon.inbound(msg("m2", "这是对的回答"));
-    expect(channel.texts()[1]).toContain("✅ 答对了");
+    expect(channel.texts()[1]).toContain("回答正确");
     const record = (await daemon.workspace.mastery())["ka/due-a"];
     expect(record?.evidence).toHaveLength(2);
     expect(await daemon.workspace.threadRoutes()).toEqual({});
@@ -267,7 +267,7 @@ describe("daemon：学生主动来（不受门禁约束）", () => {
     const daemon = await open();
     await daemon.inbound(msg("m1", "来一题"));
     await daemon.inbound(msg("m2", "", { audio: VOICE }));
-    expect(channel.texts().slice(1)).toEqual(["🎙️ 听到：对的回答", expect.stringContaining("✅ 答对了")]);
+    expect(channel.texts().slice(1)).toEqual(["🎙️ 听到：对的回答", expect.stringContaining("回答正确")]);
   });
 
   it.each(VOICE_FAILURES)("语音没转出文字（%s）：题目不因此了结，之后打字照样判分", async (_name, voice, notice) => {
@@ -281,7 +281,7 @@ describe("daemon：学生主动来（不受门禁约束）", () => {
     expect(await daemon.workspace.threadRoutes()).toMatchObject({ [THREAD]: { atomId: "ka/due-a" } });
 
     await daemon.inbound(msg("a1", "这是对的"));
-    expect(channel.texts().at(-1)).toContain("✅ 答对了");
+    expect(channel.texts().at(-1)).toContain("回答正确");
     expect((await daemon.workspace.mastery())["ka/due-a"]?.evidence).toHaveLength(2);
     expect(await daemon.workspace.unjudged()).toEqual({});
   });
@@ -299,14 +299,17 @@ describe("daemon：学生主动来（不受门禁约束）", () => {
     const daemon = await open();
     await daemon.inbound(msg("v1", "", { audio: VOICE }));
     await daemon.inbound(msg("t1", "你能收到我的语音吗"));
-    expect(channel.texts().slice(0, 2)).toEqual(["🎙️ 听到：对的回答", "答：对的回答"]);
+    expect(channel.texts().slice(0, 2)).toEqual(["🎙️ 听到：对的回答", expect.stringContaining("答：对的回答")]);
 
     expect(chatInputs).toHaveLength(2);
     const notes = (messages: readonly LlmMessage[]): string[] =>
       messages.filter((m) => m.role === "system").map((m) => m.content);
-    expect(notes(chatInputs[0]!).some((c) => c.includes("语音"))).toBe(true);
-    // 打字发来的不带这条说明
-    expect(notes(chatInputs[1]!).some((c) => c.includes("语音"))).toBe(false);
+    expect(notes(chatInputs[0]!).some((c) => /voice/i.test(c))).toBe(true);
+    // 打字发来的不带这条说明，且系统提示词不泄露内部品牌或通道名词
+    expect(notes(chatInputs[1]!).some((c) => /voice/i.test(c))).toBe(false);
+    expect(notes(chatInputs[1]!).join("\n")).toContain("Chinese");
+    expect(notes(chatInputs[1]!).join("\n")).not.toContain("LearnLoop");
+    expect(notes(chatInputs[1]!).join("\n")).not.toContain("聊天通道");
   });
 
   it("「停」放弃这道题；重复的消息 id 只处理一次", async () => {
@@ -332,7 +335,7 @@ describe("daemon：学生主动来（不受门禁约束）", () => {
     await bindStale();
     await daemon.inbound(msg("m1", "这是我的回答"));
     // 那道题早就不在了：回答投不进去，绑定清掉，这句话当作一条新消息（交给问答）
-    expect(channel.texts()).toEqual(["答：这是我的回答"]);
+    expect(channel.texts()).toEqual([expect.stringContaining("答：这是我的回答")]);
     expect(await daemon.workspace.threadRoutes()).toEqual({});
 
     await bindStale();
@@ -359,16 +362,24 @@ describe("daemon：学（陪学）与卡片按钮", () => {
 
     // 判分结果是张卡片：标题不写成判官宣判，按钮让学生不用打字就能看讲解
     const grade = channel.sent.at(-1)?.card;
-    expect(grade).toMatchObject({ tone: "fail", atomId: "ka/due-a", actions: [{ id: "study", primary: true }, { id: "again" }] });
+    expect(grade).toMatchObject({
+      tone: "fail",
+      atomId: "ka/due-a",
+      actions: [{ id: "study", primary: true }, { id: "study_voice" }, { id: "again" }],
+    });
     expect(grade?.title).not.toContain("未通过");
-    expect(channel.texts().at(-1)).toContain("回「看讲解」或「再试一次」也行");
+    expect(channel.texts().at(-1)).toContain("回「看讲解」或「语音讲解」或「重新作答」也行");
 
     await daemon.inbound(msg("s1", "那你能给我讲讲这一块吗？"));
     expect(tutorOpenings).toHaveLength(1);
     expect(tutorOpenings[0]?.atom).toBe("ka/due-a");
     expect(tutorOpenings[0]?.opening.last).toEqual({ answer: "我不太清楚", verdict: "fail", feedback: "再想想" });
     // 是一张讲解卡片，不是又一道题
-    expect(channel.sent.at(-1)?.card).toMatchObject({ title: "📖 讲解：到期 A", tone: "neutral", actions: [{ id: "again", primary: true }] });
+    expect(channel.sent.at(-1)?.card).toMatchObject({
+      title: "到期 A",
+      tone: "neutral",
+      actions: [{ id: "again", primary: true }, { id: "study_voice" }],
+    });
     expect(channel.texts().at(-1)).toContain("讲解 到期 A：核心思想是……");
     expect(await daemon.workspace.threadRoutes()).toEqual({});
   });
@@ -379,7 +390,7 @@ describe("daemon：学（陪学）与卡片按钮", () => {
     await daemon.inbound(msg("q1", "来一题"));
     await daemon.inbound(msg("a1", "这是对的"));
     expect(channel.sent.at(-1)?.card).toMatchObject({
-      title: "✅ 答对了",
+      title: "回答正确",
       tone: "pass",
       actions: [{ id: "again", primary: true }, { id: "study" }],
     });
@@ -397,7 +408,7 @@ describe("daemon：学（陪学）与卡片按钮", () => {
     await daemon.inbound(msg("f1", "那第二步是为什么？"));
     expect(tutorFollowUps).toHaveLength(1);
     expect(tutorFollowUps[0]).toMatchObject({ atom: "ka/due-a", asked: "那第二步是为什么？" });
-    expect(channel.texts().at(-1)).toBe("答疑 到期 A：那第二步是为什么？");
+    expect(channel.texts().at(-1)).toContain("答疑 到期 A：那第二步是为什么？");
 
     // 评估器判成「想学」、又没点名别的知识点：还是这段陪学里的追问，不重新讲一遍
     await daemon.inbound(msg("f2", "我想学得更深一点"));
@@ -409,7 +420,7 @@ describe("daemon：学（陪学）与卡片按钮", () => {
     // 出了题，这段陪学就结束了：之后的话按普通消息走
     await daemon.inbound(msg("a2", "停"));
     await daemon.inbound(msg("c1", "随便聊聊"));
-    expect(channel.texts().at(-1)).toBe("答：随便聊聊");
+    expect(channel.texts().at(-1)).toContain("答：随便聊聊");
     expect(chatInputs.some((m) => m.at(-1)?.content === "随便聊聊")).toBe(true);
   });
 
@@ -423,7 +434,7 @@ describe("daemon：学（陪学）与卡片按钮", () => {
     expect(await daemon.workspace.threadRoutes()).toEqual({});
     expect((await daemon.workspace.mastery())["ka/due-a"]?.evidence).toHaveLength(1);
     expect(tutorOpenings[0]?.opening.last).toBeUndefined();
-    expect(channel.sent.at(-1)?.card?.note).toContain("刚才那道题已经收起来了");
+    expect(channel.sent.at(-1)?.card?.note).toContain("原题目已收起");
   });
 
   it("陪学过了很久之后的「讲解」不再提当年那次作答", async () => {
@@ -456,11 +467,11 @@ describe("daemon：学（陪学）与卡片按钮", () => {
     await daemon.inbound(msg("s1", "给我讲讲学习 B"));
     await daemon.inbound(msg("s2", "讲讲到期 A"));
     expect(tutorOpenings.map((t) => t.atom)).toEqual(["ka/learn-b", "ka/due-a"]);
-    expect(channel.sent.at(-1)?.card?.title).toBe("📖 讲解：到期 A");
+    expect(channel.sent.at(-1)?.card?.title).toBe("到期 A");
     // 换了话题之后，追问就归新的那块
     await daemon.inbound(msg("f1", "再展开说说"));
     expect(tutorFollowUps.at(-1)?.atom).toBe("ka/due-a");
-    expect(channel.texts().at(-1)).toBe("答疑 到期 A：再展开说说");
+    expect(channel.texts().at(-1)).toContain("答疑 到期 A：再展开说说");
   });
 
   it("卡片按钮：点「看讲解」讲卡片上说的那块；点「再来一题」出题；同一次点击只算一次", async () => {
@@ -698,7 +709,7 @@ describe("daemon：主动找人（先 observe 后 auto）", () => {
     await daemon.idle();
     await daemon.flush();
     await daemon.inbound(msg("a1", "对的"));
-    expect(channel.texts().at(-1)).toContain("✅ 答对了");
+    expect(channel.texts().at(-1)).toContain("回答正确");
     expect((await daemon.workspace.rhythm()).pushes).toMatchObject([{ atomId: "ka/due-a", outcome: "answered" }]);
     expect((await daemon.workspace.mastery())["ka/due-a"]?.evidence).toHaveLength(2);
   });
@@ -843,7 +854,7 @@ describe("daemon 与终端里的命令共用一个库", () => {
     await daemon.inbound(msg("q1", "来一题"));
     expect(channel.texts().at(-1)).toContain("到期 A");
     await daemon.inbound(msg("a1", "这是对的"));
-    expect(channel.texts().at(-1)).toContain("✅ 答对了");
+    expect(channel.texts().at(-1)).toContain("回答正确");
 
     const after = await Workspace.open(createSession(await openNodeSqliteStorage(db)), BACKGROUND_CONTEXT);
     expect((await after.mastery())[A.id]?.evidence.map((e) => e.note)).toEqual(["first", "终端里通过", "很好"]);
@@ -937,7 +948,7 @@ describe("daemon：重启之后", () => {
     // 重启不会把同一道题再推一遍
     expect(channel.texts()).toHaveLength(1);
     await second.inbound(msg("a1", "对的"));
-    expect(channel.texts().at(-1)).toContain("✅ 答对了");
+    expect(channel.texts().at(-1)).toContain("回答正确");
     expect((await second.workspace.mastery())["ka/due-a"]?.evidence).toHaveLength(2);
     expect((await second.workspace.rhythm()).pushes).toMatchObject([{ atomId: "ka/due-a", outcome: "answered" }]);
   });
@@ -979,6 +990,6 @@ describe("daemon：重启之后", () => {
     await second.idle();
     await second.inbound(msg("s1", "讲解"));
     expect(tutorOpenings[0]?.opening.last).toEqual({ answer: "我不太清楚", verdict: "fail", feedback: "再想想" });
-    expect(channel.sent.at(-1)?.card?.title).toBe("📖 讲解：到期 A");
+    expect(channel.sent.at(-1)?.card?.title).toBe("到期 A");
   });
 });

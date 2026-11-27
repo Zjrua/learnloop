@@ -38,35 +38,53 @@ const cardClick = (value: Record<string, unknown>, openId = "ou_me", messageId =
 });
 const turn = (): Promise<void> => new Promise((r) => setImmediate(r));
 
-describe("cardJson（learnloop 的卡片 → 飞书卡片）", () => {
-  it("标题按结果配色；正文是 lark_md；按钮的 value 里带着分派要用的三样东西：哪个按钮、回到哪个话题、说的是哪个知识点", () => {
-    const json = cardJson(CARD, "feishu:chat:oc_1") as { header: unknown; elements: Record<string, unknown>[] };
+describe("cardJson（learnloop 的卡片 → 飞书卡片 JSON 2.0）", () => {
+  it("schema 2.0：标题按结果配色；正文用 markdown；按钮用 behaviors[callback] 横排；脚注灰色展示", () => {
+    const json = cardJson(CARD, "feishu:chat:oc_1") as {
+      schema: string;
+      header: unknown;
+      body: { elements: Record<string, unknown>[] };
+    };
+    expect(json.schema).toBe("2.0");
     expect(json.header).toEqual({ title: { tag: "plain_text", content: CARD.title }, template: "orange" });
-    expect(json.elements[0]).toEqual({ tag: "div", text: { tag: "lark_md", content: CARD.body } });
-    expect(json.elements[1]).toEqual({
-      tag: "action",
-      actions: [
-        { tag: "button", text: { tag: "plain_text", content: "📖 看讲解" }, type: "primary", value: { act: "study", thread: "feishu:chat:oc_1", atom: "ka/due-a" } },
-        { tag: "button", text: { tag: "plain_text", content: "🔁 再试一次" }, type: "default", value: { act: "again", thread: "feishu:chat:oc_1", atom: "ka/due-a" } },
-      ],
+    expect(json.body.elements[0]).toEqual({ tag: "markdown", element_id: "body_md", content: CARD.body });
+    expect(json.body.elements[1]).toEqual({ tag: "hr" });
+    expect(json.body.elements[2]).toEqual({
+      tag: "button",
+      text: { tag: "plain_text", content: "📖 看讲解" },
+      type: "primary",
+      width: "fill",
+      behaviors: [{ type: "callback", value: { act: "study", thread: "feishu:chat:oc_1", atom: "ka/due-a" } }],
     });
-    expect(json.elements[2]).toEqual({ tag: "note", elements: [{ tag: "plain_text", content: CARD.note }] });
+    expect(json.body.elements[3]).toEqual({
+      tag: "button",
+      text: { tag: "plain_text", content: "🔁 再试一次" },
+      type: "default",
+      width: "fill",
+      behaviors: [{ type: "callback", value: { act: "again", thread: "feishu:chat:oc_1", atom: "ka/due-a" } }],
+    });
+    expect(json.body.elements[4]).toEqual({ tag: "markdown", content: `<font color='grey'>${CARD.note}</font>` });
   });
 
   it("通过是绿的；没按钮、没脚注就只有正文；标题太长自己先截", () => {
-    const pass = cardJson({ title: "✅ 答对了", tone: "pass", body: "很好" }, "feishu:topic:root_9") as { header: { template: string }; elements: unknown[] };
+    const pass = cardJson({ title: "✅ 答对了", tone: "pass", body: "很好" }, "feishu:topic:root_9") as {
+      header: { template: string };
+      body: { elements: unknown[] };
+    };
     expect(pass.header.template).toBe("green");
-    expect(pass.elements).toHaveLength(1);
-    const long = cardJson({ title: "长".repeat(60), tone: "neutral", body: "b" }, "feishu:chat:oc_1") as { header: { title: { content: string } } };
+    expect(pass.body.elements).toHaveLength(1);
+    const long = cardJson({ title: "长".repeat(60), tone: "neutral", body: "b" }, "feishu:chat:oc_1") as {
+      header: { title: { content: string } };
+    };
     expect(long.header.title.content).toBe(`${"长".repeat(40)}…`);
   });
 
-  it("讲解里的代码围栏和标题：lark_md 不认，围栏去掉、标题加粗，代码和列表项原样留着", () => {
-    const body = "## 核心思想\n\n一次往返。\n\n```text\n[assistant] tool_calls: [...]\n```\n\n1. **第一步**\n2. 第二步";
-    const json = cardJson({ title: "📖 函数调用", tone: "neutral", body }, "feishu:chat:oc_1") as { elements: { text: { content: string } }[] };
-    expect(json.elements[0]?.text.content).toBe(
-      "**核心思想**\n\n一次往返。\n\n[assistant] tool_calls: [...]\n\n1. **第一步**\n2. 第二步",
-    );
+  it("讲解里的代码围栏、行内代码与标题在卡片 2.0 markdown 里原样保留", () => {
+    const body = "## 核心思想\n\n一次 `tool_calls` 往返。\n\n```json\n{\"name\": \"search\"}\n```\n\n1. **第一步**\n2. 第二步";
+    const json = cardJson({ title: "📖 函数调用", tone: "neutral", body }, "feishu:chat:oc_1") as {
+      body: { elements: { content: string }[] };
+    };
+    expect(json.body.elements[0]?.content).toBe(body);
   });
 });
 
@@ -157,7 +175,7 @@ describe("parseEvent（哪些消息处理、归到哪个话题）", () => {
 describe("createFeishuChannel（假的传输层）", () => {
   const calls: { method: string; url: string; auth: string | undefined; body: unknown }[] = [];
   let handler: ((event: unknown) => void) | undefined;
-  let actionHandler: ((event: unknown) => void) | undefined;
+  let actionHandler: ((event: unknown) => unknown) | undefined;
   let closed = 0;
   let feishu: FeishuChannel | undefined;
   afterEach(() => {
@@ -182,7 +200,13 @@ describe("createFeishuChannel（假的传输层）", () => {
       ? { code: 0, tenant_access_token: "t-ok", expire: 7200 }
       : call.url.includes("/resources/")
         ? new Uint8Array([1, 2, 3, 4])
-        : { code: 0, msg: "success", data: { message_id: "om_new" } };
+        : call.url.includes("/im/v1/files")
+          ? { code: 0, msg: "success", data: { file_key: "file_opus_1" } }
+          : call.url.includes("/reactions")
+            ? { code: 0, msg: "success", data: { reaction_id: "react_1" } }
+            : call.url.includes("/cardkit/v1/cards")
+              ? { code: 0, msg: "success", data: { card_id: "card_stream_1" } }
+              : { code: 0, msg: "success", data: { message_id: "om_new" } };
 
   function open(): FeishuChannel {
     calls.length = 0;
@@ -191,6 +215,7 @@ describe("createFeishuChannel（假的传输层）", () => {
     closed = 0;
     feishu = createFeishuChannel(CONFIG, {
       domain: "https://feishu.test/",
+      transcode: async () => ({ bytes: new Uint8Array([9, 8, 7]), durationMs: 3200 }),
       transport: {
         listen: (_config, h, onAction) => {
           handler = h;
@@ -251,7 +276,7 @@ describe("createFeishuChannel（假的传输层）", () => {
     await ch.channel.send("feishu:chat:oc_chat", { text: "📖 来一题" });
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
       TOKEN_URL,
-      "POST https://feishu.test/open-apis/im/v2/messages/root_9/reply",
+      "POST https://feishu.test/open-apis/im/v1/messages/root_9/reply",
       "POST https://feishu.test/open-apis/im/v1/messages?receive_id_type=chat_id",
     ]);
     expect(calls[1]?.body).toEqual({ msg_type: "text", content: JSON.stringify({ text: "✅ 通过" }), reply_in_thread: true });
@@ -301,7 +326,7 @@ describe("createFeishuChannel（假的传输层）", () => {
     expect(JSON.parse(body.content)).toEqual(cardJson(CARD, "feishu:chat:oc_chat"));
   });
 
-  it("点卡片上的按钮：转成一条入站消息交给 daemon（带着按钮的参数、回到发卡片的话题），并把这张卡片的按钮收掉", async () => {
+  it("点卡片上的按钮：转成一条入站消息交给 daemon，并同步返回 toast 与收起按钮后的卡片", async () => {
     const ch = open();
     const got: InboundMessage[] = [];
     ch.channel.onMessage?.(async (m) => {
@@ -310,9 +335,14 @@ describe("createFeishuChannel（假的传输层）", () => {
     ch.start();
     await ch.channel.send("feishu:chat:oc_1", { text: "…", card: CARD }); // 假接口回的消息 id 是 om_new
 
-    actionHandler?.(cardClick({ act: "study", thread: "feishu:chat:oc_1", atom: "ka/due-a" }, "ou_me", "om_new"));
-    // 飞书会重推同一次点击：只算一次
-    actionHandler?.(cardClick({ act: "study", thread: "feishu:chat:oc_1", atom: "ka/due-a" }, "ou_me", "om_new"));
+    const resp = actionHandler?.(cardClick({ act: "study", thread: "feishu:chat:oc_1", atom: "ka/due-a" }, "ou_me", "om_new")) as {
+      toast: { type: string; content: string };
+      card: { type: string; data: { header: { title: { content: string } }; body: { elements: { tag: string; content: string }[] } } };
+    };
+    // 飞书会重推同一次点击：只算一次，仍返回轻量提示
+    const dup = actionHandler?.(cardClick({ act: "study", thread: "feishu:chat:oc_1", atom: "ka/due-a" }, "ou_me", "om_new")) as {
+      toast: { content: string };
+    };
     await turn();
     expect(got).toEqual([
       {
@@ -324,24 +354,22 @@ describe("createFeishuChannel（假的传输层）", () => {
       },
     ]);
 
-    // 这张卡片的按钮收掉了：PATCH 一次，脚注写上选了什么
-    const patch = calls.find((c) => c.method === "PATCH");
-    expect(patch?.url).toBe("https://feishu.test/open-apis/im/v1/messages/om_new");
-    const updated = JSON.parse((patch?.body as { content: string }).content) as { header: { title: { content: string } }; elements: { tag: string; elements?: { content: string }[] }[] };
-    expect(updated.header.title.content).toBe(CARD.title);
-    expect(updated.elements.map((e) => e.tag)).toEqual(["div", "note"]);
-    expect(updated.elements[1]?.elements?.[0]?.content).toBe(`已选：看讲解\n${CARD.note}`);
+    expect(resp.toast).toEqual({ type: "info", content: "正在为你准备讲解…" });
+    expect(dup.toast.content).toContain("处理");
+    expect(resp.card.type).toBe("raw");
+    expect(resp.card.data.header.title.content).toBe(CARD.title);
+    expect(resp.card.data.body.elements.map((e) => e.tag)).toEqual(["markdown", "hr", "markdown"]);
+    expect(resp.card.data.body.elements[2]?.content).toBe(`<font color='grey'>已选：看讲解\n${CARD.note}</font>`);
   });
 
-  it("按钮点过之后卡片上的按钮已经收掉：再点别的按钮照样转交，只是没有卡片可更新", async () => {
+  it("按钮点过之后进程没发过这张卡片：照样转交并返回 toast，不带 card 覆盖", async () => {
     const ch = open();
     const got: InboundMessage[] = [];
     ch.channel.onMessage?.(async (m) => {
       got.push(m);
     });
     ch.start();
-    // 这个进程没发过这张卡片（比如重启之后）：没有它的内容，更新不了
-    actionHandler?.(cardClick({ act: "again" }));
+    const resp = actionHandler?.(cardClick({ act: "again" })) as { toast: { content: string }; card?: unknown };
     await turn();
     expect(got).toEqual([
       {
@@ -352,7 +380,48 @@ describe("createFeishuChannel（假的传输层）", () => {
         home: true,
       },
     ]);
-    expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+    expect(resp.toast.content).toBe("正在出题…");
+    expect(resp.card).toBeUndefined();
+  });
+
+  it("群聊顶层 @机器人 自动按消息 id 开新话题；单聊支持引用回复；CardKit 流式卡片正常创建、增量更新并收尾", async () => {
+    expect(
+      parseEvent(event({ message_id: "om_grp_1", chat_id: "oc_g", chat_type: "group", message_type: "text", content: JSON.stringify({ text: "@_user_1 来一题" }) })),
+    ).toEqual({ kind: "text", threadKey: "feishu:topic:om_grp_1", messageId: "om_grp_1", text: "来一题", home: false });
+
+    const ch = open();
+    await ch.channel.send("feishu:chat:oc_1", { text: "引用回复", replyTo: "om_u1" });
+    const stream = await ch.channel.startStream?.("feishu:chat:oc_1", { title: "📖 标题", tone: "neutral", body: "思考中…" }, "om_u2");
+    expect(stream).toBeDefined();
+    await stream?.update("第一段正文");
+    await stream?.finish({ title: "📖 标题", tone: "neutral", body: "最终正文", actions: [{ id: "again", label: "🔁 我来试试", primary: true }] });
+    expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      TOKEN_URL,
+      "POST https://feishu.test/open-apis/im/v1/messages/om_u1/reply",
+      "POST https://feishu.test/open-apis/cardkit/v1/cards",
+      "POST https://feishu.test/open-apis/im/v1/messages/om_u2/reply",
+      "PUT https://feishu.test/open-apis/cardkit/v1/cards/card_stream_1/elements/body_md/content",
+      "PUT https://feishu.test/open-apis/cardkit/v1/cards/card_stream_1",
+    ]);
+  });
+
+  it("typing 贴 Typing 表情、清理时删除；sendAudio 转 Opus 上传后发 audio 消息", async () => {
+    const ch = open();
+    const cleanup = await ch.channel.typing?.("om_msg_1");
+    await cleanup?.();
+    await ch.channel.sendAudio?.("feishu:chat:oc_1", { bytes: new Uint8Array([1, 2]), mime: "audio/wav" });
+    expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      TOKEN_URL,
+      "POST https://feishu.test/open-apis/im/v1/messages/om_msg_1/reactions",
+      "DELETE https://feishu.test/open-apis/im/v1/messages/om_msg_1/reactions/react_1",
+      "POST https://feishu.test/open-apis/im/v1/files",
+      "POST https://feishu.test/open-apis/im/v1/messages?receive_id_type=chat_id",
+    ]);
+    expect(calls[4]?.body).toEqual({
+      receive_id: "oc_1",
+      msg_type: "audio",
+      content: JSON.stringify({ file_key: "file_opus_1" }),
+    });
   });
 
   it("发在群里话题里的卡片：点按钮回到那个话题，不当成主场会话", async () => {

@@ -10,7 +10,7 @@ import type { Context } from "@earendil-works/chord/context";
 import { defineExtension, defineSignal, defineTask } from "@earendil-works/pi-durable";
 import { obj, str } from "@earendil-works/pi-schema";
 import type { Atom, Graph, Verdict } from "@learnloop/core";
-import { runCheck, verdictTitle, type CheckContext, type CheckOutcome } from "@learnloop/agent";
+import { runCheck, type CheckContext, type CheckOutcome } from "@learnloop/agent";
 import {
   OutboxDoc,
   RhythmDoc,
@@ -55,6 +55,8 @@ export type Host = {
   log(line: string): void;
   /** 一次通过让原子变成 done 之后的事（沉淀教材）。判定与证据此时已经落库，这里失败不影响它们 */
   settle?(atom: Atom): Promise<void>;
+  /** 这个话题最近一条回答是不是语音（或要求语音回复）：是的话判分卡片顺带发语音点评 */
+  wantsVoice?(threadKey: string): boolean;
 };
 
 let host: Host | undefined;
@@ -90,42 +92,63 @@ function trim<T>(log: T[]): T[] {
   return log.length > RHYTHM_LOG_LIMIT ? log.slice(log.length - RHYTHM_LOG_LIMIT) : log;
 }
 
-export function microQuestion(atom: Atom): string {
-  return `📖 ${atom.title}\n\n${atom.check.prompt}\n\n（回文字或发语音作答；回「停」放弃这道题）`;
+/** 出题卡片：纯文字标题与固定纵向按钮，避免移动端截断。 */
+export function questionCard(atom: Atom): OutboundCard {
+  const line = atom.tags[0] ?? "基础";
+  return {
+    title: atom.title,
+    subtitle: `检验 · ${line} · ${atom.check.type} · 约 ${atom.estimateMin} 分钟`,
+    tone: "ask",
+    body: atom.check.prompt,
+    atomId: atom.id,
+    actions: [
+      { id: "study", label: "看讲解" },
+      { id: "study_voice", label: "语音讲解" },
+      { id: "stop", label: "暂不作答" },
+    ],
+    note: "直接回复文字或语音作答；需要帮助可点击上方按钮。",
+  };
 }
 
-/** 判分结果的卡片。标题的措辞见 verdictTitle：通过就是通过，没通过也不写成判官宣判。
- *  按钮让学生不用打字就能接着走——没过先看讲解，过了再来一题。按钮点回来时按 id 分派（见 daemon.ts）。 */
-export function gradeCard(outcome: CheckOutcome, atomId: string): OutboundCard {
+export function microQuestion(atom: Atom): string {
+  return cardAsText(questionCard(atom));
+}
+
+/** 判分结果的卡片。固定按钮文案，去冗余表情。 */
+export function gradeCard(outcome: CheckOutcome, atomId: string, atomTitle?: string): OutboundCard {
   if (outcome.verdict === "unavailable") {
     return {
-      title: verdictTitle("unavailable"),
+      title: "判分故障（未记录证据）",
+      ...(atomTitle === undefined ? {} : { subtitle: atomTitle }),
       tone: "warn",
-      body: `${outcome.detail}\n稍后再答一次就好。`,
+      body: `${outcome.detail}\n\n稍后重新作答即可，本次不记录证据。`,
       atomId,
-      actions: [{ id: "again", label: "🔁 再答一次", primary: true }],
+      actions: [{ id: "again", label: "重新检验", primary: true }],
     };
   }
-  const body = outcome.detail === "" ? "（这次没有额外反馈）" : outcome.detail;
+  const body = outcome.detail === "" ? "（本次无额外反馈）" : outcome.detail;
   return outcome.verdict === "pass"
     ? {
-        title: verdictTitle("pass"),
+        title: "回答正确",
+        ...(atomTitle === undefined ? {} : { subtitle: `${atomTitle} · 已记入掌握证据` }),
         tone: "pass",
         body,
         atomId,
         actions: [
-          { id: "again", label: "🔁 再来一题", primary: true },
-          { id: "study", label: "📖 再讲讲" },
+          { id: "again", label: "下一题", primary: true },
+          { id: "study", label: "查看讲解" },
         ],
       }
     : {
-        title: verdictTitle("fail"),
+        title: "回答尚有欠缺，看看差在哪",
+        ...(atomTitle === undefined ? {} : { subtitle: `${atomTitle} · 建议先看讲解再复测` }),
         tone: "fail",
         body,
         atomId,
         actions: [
-          { id: "study", label: "📖 看讲解", primary: true },
-          { id: "again", label: "🔁 再试一次" },
+          { id: "study", label: "看讲解", primary: true },
+          { id: "study_voice", label: "语音讲解" },
+          { id: "again", label: "重新作答" },
         ],
       };
 }
@@ -193,10 +216,12 @@ export const MicroCheck = defineTask<MicroCheckInput, MicroState, MicroResult>({
 
       await runtime.commit(
         async (tx) => {
+          const card = questionCard(atom);
           await commitOutbox(tx, {
             id: askId(task.id),
             threadKey,
-            text: microQuestion(atom),
+            text: cardAsText(card),
+            card,
             createdAt: new Date(now).toISOString(),
             kind: "ask",
             taskId: task.id,
@@ -286,8 +311,16 @@ export const MicroCheck = defineTask<MicroCheckInput, MicroState, MicroResult>({
               at,
             );
           }
-          const card = gradeCard(outcome, atom.id);
-          await commitOutbox(tx, { id: `grade:${task.id}`, threadKey, text: cardAsText(card), card, createdAt });
+          const card = gradeCard(outcome, atom.id, atom.title);
+          const voice = host.wantsVoice?.(threadKey) === true;
+          await commitOutbox(tx, {
+            id: `grade:${task.id}`,
+            threadKey,
+            text: cardAsText(card),
+            card,
+            ...(voice ? { voice: true } : {}),
+            createdAt,
+          });
           return { status: "terminal", outcome: { status: "completed", result: { verdict: outcome.verdict } } };
         },
         context,
