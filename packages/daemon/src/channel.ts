@@ -3,6 +3,18 @@
 import type { Audio } from "@learnloop/agent";
 import type { OutboundCard } from "@learnloop/durable";
 
+export type InboundImage = {
+  readonly bytes: Uint8Array;
+  readonly mimeType: string;
+  readonly filename?: string;
+};
+
+export type InboundFile = {
+  readonly bytes: Uint8Array;
+  readonly filename: string;
+  readonly mimeType?: string;
+};
+
 export type InboundMessage = {
   /** 通道内的消息 id：通道可能重发，daemon 用它去重 */
   readonly id: string;
@@ -10,6 +22,11 @@ export type InboundMessage = {
   readonly threadKey: string;
   readonly text: string;
   readonly audio?: Audio;
+  readonly audioError?: string;
+  readonly image?: InboundImage;
+  readonly imageError?: string;
+  readonly file?: InboundFile;
+  readonly fileError?: string;
   /** 这是学生与助手的「主场」会话（终端的默认话题、飞书的单聊）：主动触达可以发到这里 */
   readonly home?: boolean;
   /** 学生点的是卡片上的按钮，不是发来一条消息（text 为空）：id 是按钮的标识，value 是按钮随身带的参数 */

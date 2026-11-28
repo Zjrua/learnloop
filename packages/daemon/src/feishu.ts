@@ -24,6 +24,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { EventDispatcher, WSClient } from "@larksuiteoapi/node-sdk";
+import { inferMimeType } from "@learnloop/agent";
 import type { OutboundCard } from "@learnloop/durable";
 import { describeError } from "./errors.ts";
 
@@ -103,7 +104,16 @@ type FeishuMessage = {
 
 export type ParsedEvent =
   | { readonly kind: "text"; readonly threadKey: string; readonly messageId: string; readonly text: string; readonly home: boolean }
-  | { readonly kind: "audio"; readonly threadKey: string; readonly messageId: string; readonly fileKey: string; readonly home: boolean };
+  | { readonly kind: "audio"; readonly threadKey: string; readonly messageId: string; readonly fileKey: string; readonly home: boolean }
+  | { readonly kind: "image"; readonly threadKey: string; readonly messageId: string; readonly imageKey: string; readonly home: boolean }
+  | {
+      readonly kind: "file";
+      readonly threadKey: string;
+      readonly messageId: string;
+      readonly fileKey: string;
+      readonly filename: string;
+      readonly home: boolean;
+    };
 
 type FeishuUserMessage = {
   readonly message: FeishuMessage;
@@ -121,7 +131,7 @@ export function senderOpenId(event: unknown): string | undefined {
   return isUserMessage(event) ? event.sender?.sender_id?.open_id : undefined;
 }
 
-/** 把一条 im.message.receive_v1 事件判成「文字」「语音」或「不处理」。纯函数。
+/** 把一条 im.message.receive_v1 事件判成「文字」「语音」「图片」「文件」或「不处理」。纯函数。
  *  - 单聊（p2p）：threadKey 为 feishu:chat:<chat_id>，标为主场会话 home = true。
  *  - 群话题内（带 root_id）：threadKey 为 feishu:topic:<root_id>。
  *  - 群顶层消息：仅当 @机器人 时响应，并以该消息 id 作为新话题根（feishu:topic:<message_id>），
@@ -150,9 +160,20 @@ export function parseEvent(event: unknown): ParsedEvent | undefined {
   const home = m.chat_type === "p2p";
 
   if (m.message_type === "audio") {
-    return typeof body.file_key === "string"
+    return typeof body.file_key === "string" && body.file_key !== ""
       ? { kind: "audio", threadKey, messageId: m.message_id, fileKey: body.file_key, home }
       : undefined;
+  }
+  if (m.message_type === "image") {
+    return typeof body.image_key === "string" && body.image_key !== ""
+      ? { kind: "image", threadKey, messageId: m.message_id, imageKey: body.image_key, home }
+      : undefined;
+  }
+  if (m.message_type === "file") {
+    if (typeof body.file_key !== "string" || body.file_key === "") return undefined;
+    const rawName = typeof body.file_name === "string" ? body.file_name.trim() : "";
+    const filename = rawName === "" ? `${m.message_id}.bin` : rawName;
+    return { kind: "file", threadKey, messageId: m.message_id, fileKey: body.file_key, filename, home };
   }
   if (rawText === undefined) return undefined;
   // @某人 在 content 里是 @_user_N 占位符，对助手没有意义
@@ -160,13 +181,20 @@ export function parseEvent(event: unknown): ParsedEvent | undefined {
   return text === "" ? undefined : { kind: "text", threadKey, messageId: m.message_id, text, home };
 }
 
-/** 单聊里发来的、我们处理不了的消息类型（图片、文件、表情……）：回一句话，别让学生对着沉默的机器人等。 */
+/** 单聊里发来的、我们处理不了的消息类型（表情、卡片转发、位置……）：回一句话，别让学生对着沉默的机器人等。 */
 function unsupportedChat(event: unknown): string | undefined {
   if (!isUserMessage(event)) return undefined;
   const m = event.message;
   const inTopic = typeof m.root_id === "string" && m.root_id !== "";
   if (inTopic || m.chat_type !== "p2p") return undefined;
-  if (m.message_type === "text" || m.message_type === "audio") return undefined;
+  if (
+    m.message_type === "text" ||
+    m.message_type === "audio" ||
+    m.message_type === "image" ||
+    m.message_type === "file"
+  ) {
+    return undefined;
+  }
   return `feishu:chat:${m.chat_id}`;
 }
 
@@ -432,22 +460,62 @@ export function createFeishuChannel(
     throw new Error(`上传语音失败（飞书 ${data.code ?? res.status}：${data.msg ?? ""}）`);
   }
 
-  /** 下载消息里的语音。文件名只是给转写服务一个像样的扩展名；服务端按内容判断格式。 */
-  async function download(messageId: string, fileKey: string, freshToken = false): Promise<{ bytes: Uint8Array; filename: string }> {
+  /** 下载消息附件（语音/文件 type=file，图片 type=image），复用 im:message:readonly 授权与 token 自动刷新。 */
+  async function downloadResource(
+    messageId: string,
+    key: string,
+    resourceType: "file" | "image",
+    label: string,
+    freshToken = false,
+  ): Promise<{ bytes: Uint8Array; contentType?: string }> {
     if (freshToken) cached = undefined;
     const res = await fetchOrThrow(
-      `${base}/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/resources/${encodeURIComponent(fileKey)}?type=file`,
+      `${base}/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/resources/${encodeURIComponent(key)}?type=${resourceType}`,
       { headers: { Authorization: `Bearer ${await tenantToken()}` } },
     );
     if (!res.ok) {
       const data = (await res.json().catch(() => undefined)) as FeishuResponse | undefined;
       // 401 / 403，或 token 相关的错误码：多半是 token 的事，换一个新的再试一次；别的原因原样报错
       if (!freshToken && (res.status === 401 || res.status === 403 || TOKEN_ERRORS.has(data?.code ?? -1))) {
-        return download(messageId, fileKey, true);
+        return downloadResource(messageId, key, resourceType, label, true);
       }
-      throw new Error(`下载语音失败 ${res.status}${data?.code === undefined ? "" : `（飞书 ${data.code}：${data.msg ?? ""}）`}`);
+      throw new Error(`下载${label}失败 ${res.status}${data?.code === undefined ? "" : `（飞书 ${data.code}：${data.msg ?? ""}）`}`);
     }
-    return { bytes: new Uint8Array(await res.arrayBuffer()), filename: `${messageId}.ogg` };
+    const rawCt = res.headers.get("content-type")?.split(";")[0]?.trim();
+    return {
+      bytes: new Uint8Array(await res.arrayBuffer()),
+      ...(rawCt === undefined || rawCt === "" ? {} : { contentType: rawCt }),
+    };
+  }
+
+  function detectImageMime(bytes: Uint8Array, contentType?: string): { mimeType: string; ext: string } {
+    if (contentType !== undefined && contentType.startsWith("image/")) {
+      const ext = contentType === "image/jpeg" ? "jpg" : contentType.slice("image/".length) || "png";
+      return { mimeType: contentType, ext };
+    }
+    if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+      return { mimeType: "image/png", ext: "png" };
+    }
+    if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+      return { mimeType: "image/jpeg", ext: "jpg" };
+    }
+    if (bytes.length >= 4 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
+      return { mimeType: "image/gif", ext: "gif" };
+    }
+    if (
+      bytes.length >= 12 &&
+      bytes[0] === 0x52 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x46 &&
+      bytes[8] === 0x57 &&
+      bytes[9] === 0x45 &&
+      bytes[10] === 0x42 &&
+      bytes[11] === 0x50
+    ) {
+      return { mimeType: "image/webp", ext: "webp" };
+    }
+    return { mimeType: "image/png", ext: "png" };
   }
 
   function handleEvent(event: unknown): void {
@@ -459,7 +527,7 @@ export function createFeishuChannel(
       const threadKey = unsupportedChat(event);
       if (threadKey !== undefined && allowedOpenId(sender)) {
         void channel
-          .send(threadKey, { text: "这种消息我还看不懂，发文字或语音就好。" })
+          .send(threadKey, { text: "这种消息我还看不懂，发文字、语音、图片或文件就好。" })
           .catch((e: unknown) => log(`回复失败：${describeError(e)}`));
       }
       return;
@@ -469,25 +537,77 @@ export function createFeishuChannel(
       return;
     }
     if (inbound === undefined) return;
-    const deliver = (audio?: { bytes: Uint8Array; filename: string }): void => {
-      log(`← [${parsed.threadKey}]${who} ${parsed.kind === "audio" ? "语音" : parsed.text.slice(0, 40)}`);
+    const deliver = (
+      extra: Partial<Pick<import("./channel.ts").InboundMessage, "audio" | "image" | "file">> = {},
+      summary?: string,
+    ): void => {
+      const shown =
+        summary ??
+        (parsed.kind === "text"
+          ? parsed.text.slice(0, 40)
+          : parsed.kind === "audio"
+            ? "语音"
+            : parsed.kind === "image"
+              ? "图片"
+              : `文件（${parsed.filename}）`);
+      log(`← [${parsed.threadKey}]${who} ${shown}`);
       void inbound!({
         id: parsed.messageId,
         threadKey: parsed.threadKey,
         text: parsed.kind === "text" ? parsed.text : "",
-        ...(audio === undefined ? {} : { audio }),
+        ...extra,
         ...(parsed.home ? { home: true } : {}),
       }).catch((e: unknown) => log(`处理飞书消息出错：${describeError(e)}`));
     };
     if (parsed.kind === "audio") {
-      void download(parsed.messageId, parsed.fileKey)
-        .then((audio) => deliver(audio))
+      void downloadResource(parsed.messageId, parsed.fileKey, "file", "语音")
+        .then(({ bytes }) => deliver({ audio: { bytes, filename: `${parsed.messageId}.ogg` } }))
         .catch((e: unknown) => {
           // 语音没取下来：直接告诉学生，别把一条「没有文字的消息」交给 daemon
           log(`语音下载失败：${describeError(e)}`);
           void channel
             .send(parsed.threadKey, { text: "这段语音没取下来，请再发一次，或者直接打字。" })
-            .catch(() => {});
+            .catch((err: unknown) => log(`发送下载失败提示出错：${describeError(err)}`));
+        });
+      return;
+    }
+    if (parsed.kind === "image") {
+      void downloadResource(parsed.messageId, parsed.imageKey, "image", "图片")
+        .then(({ bytes, contentType }) => {
+          const { mimeType, ext } = detectImageMime(bytes, contentType);
+          deliver({ image: { bytes, mimeType, filename: `${parsed.messageId}.${ext}` } });
+        })
+        .catch((e: unknown) => {
+          log(`图片下载失败：${describeError(e)}`);
+          void channel
+            .send(parsed.threadKey, { text: "这张图片没取下来，请再发一次。" })
+            .catch((err: unknown) => log(`发送下载失败提示出错：${describeError(err)}`));
+        });
+      return;
+    }
+    if (parsed.kind === "file") {
+      void downloadResource(parsed.messageId, parsed.fileKey, "file", "文件")
+        .then(({ bytes, contentType }) => {
+          const guessed = inferMimeType(parsed.filename, "");
+          const mimeType =
+            contentType !== undefined && contentType !== "application/octet-stream"
+              ? contentType
+              : guessed !== ""
+                ? guessed
+                : undefined;
+          deliver({
+            file: {
+              bytes,
+              filename: parsed.filename,
+              ...(mimeType === undefined ? {} : { mimeType }),
+            },
+          });
+        })
+        .catch((e: unknown) => {
+          log(`文件下载失败：${describeError(e)}`);
+          void channel
+            .send(parsed.threadKey, { text: "这个文件没取下来，请再发一次。" })
+            .catch((err: unknown) => log(`发送下载失败提示出错：${describeError(err)}`));
         });
       return;
     }

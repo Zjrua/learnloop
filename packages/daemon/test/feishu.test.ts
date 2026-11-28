@@ -14,7 +14,14 @@ const event = (message: Record<string, unknown>, senderType = "user", openId?: s
 /** 单聊里、某个用户（openId）发来的一条消息 */
 const p2p = (message: Record<string, unknown>, openId?: string) => event({ chat_id: "oc_1", chat_type: "p2p", ...message }, "user", openId);
 const textMsg = (message_id: string, text = "来一题") => ({ message_id, message_type: "text", content: JSON.stringify({ text }) });
-const imageMsg = (message_id: string, extra: Record<string, unknown> = {}) => ({ message_id, message_type: "image", content: JSON.stringify({ image_key: "img" }), ...extra });
+const imageMsg = (message_id: string, extra: Record<string, unknown> = {}) => ({ message_id, message_type: "image", content: JSON.stringify({ image_key: "img_v3_1" }), ...extra });
+const fileMsg = (message_id: string, file_name = "paper.pdf", extra: Record<string, unknown> = {}) => ({
+  message_id,
+  message_type: "file",
+  content: JSON.stringify({ file_key: "file_v3_1", file_name }),
+  ...extra,
+});
+const stickerMsg = (message_id: string, extra: Record<string, unknown> = {}) => ({ message_id, message_type: "sticker", content: JSON.stringify({ file_key: "stk" }), ...extra });
 const audioMsg = (message_id: string) => ({ message_id, message_type: "audio", content: JSON.stringify({ file_key: "file_vo" }) });
 const SEND = "POST https://feishu.test/open-apis/im/v1/messages?receive_id_type=chat_id";
 /** 一张判分结果卡片（没答上来那种） */
@@ -158,7 +165,7 @@ describe("parseEvent（哪些消息处理、归到哪个话题）", () => {
     ).toBeUndefined();
   });
 
-  it("语音 → 取 file_key；不认识的消息类型与坏 JSON 不处理", () => {
+  it("语音/图片/文件分别解析出 key；不认识的消息类型与坏 JSON 不处理", () => {
     expect(parseEvent(event({ message_id: "m5", chat_id: "oc_1", chat_type: "p2p", message_type: "audio", content: JSON.stringify({ file_key: "file_vo" }) }))).toEqual({
       kind: "audio",
       threadKey: "feishu:chat:oc_1",
@@ -166,7 +173,24 @@ describe("parseEvent（哪些消息处理、归到哪个话题）", () => {
       fileKey: "file_vo",
       home: true,
     });
-    expect(parseEvent(event({ message_id: "m6", chat_id: "oc_1", chat_type: "p2p", message_type: "image", content: JSON.stringify({ image_key: "img" }) }))).toBeUndefined();
+    expect(parseEvent(event({ message_id: "m6", chat_id: "oc_1", chat_type: "p2p", message_type: "image", content: JSON.stringify({ image_key: "img_v3_1" }) }))).toEqual({
+      kind: "image",
+      threadKey: "feishu:chat:oc_1",
+      messageId: "m6",
+      imageKey: "img_v3_1",
+      home: true,
+    });
+    expect(
+      parseEvent(event({ message_id: "m6b", chat_id: "oc_1", chat_type: "p2p", message_type: "file", content: JSON.stringify({ file_key: "file_v3_1", file_name: "attention.pdf" }) })),
+    ).toEqual({
+      kind: "file",
+      threadKey: "feishu:chat:oc_1",
+      messageId: "m6b",
+      fileKey: "file_v3_1",
+      filename: "attention.pdf",
+      home: true,
+    });
+    expect(parseEvent(event({ message_id: "m6c", chat_id: "oc_1", chat_type: "p2p", message_type: "sticker", content: JSON.stringify({ file_key: "stk" }) }))).toBeUndefined();
     expect(parseEvent(event({ message_id: "m7", chat_id: "oc_1", chat_type: "p2p", message_type: "text", content: "not json" }))).toBeUndefined();
     expect(parseEvent(null)).toBeUndefined();
   });
@@ -571,8 +595,9 @@ describe("createFeishuChannel（假的传输层）", () => {
     });
     feishu.start();
     handler?.(p2p(textMsg("m1", "状态"), "ou_other"));
-    // 别人发来图片这类看不懂的消息，也不回
-    handler?.(p2p(imageMsg("m2"), "ou_other"));
+    // 别人发来表情或图片消息，也不理也不回
+    handler?.(p2p(stickerMsg("m2"), "ou_other"));
+    handler?.(p2p(imageMsg("m2b"), "ou_other"));
     handler?.(p2p(textMsg("m3"), "ou_me"));
     for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
     expect(got).toEqual([{ id: "m3", threadKey: "feishu:chat:oc_1", text: "来一题", home: true }]);
@@ -583,19 +608,124 @@ describe("createFeishuChannel（假的传输层）", () => {
     expect(logs).toContain("← [feishu:chat:oc_1]（ou_me） 来一题");
   });
 
-  it("单聊里发来图片这类看不懂的消息：回一句提示；话题里和群里的不回", async () => {
+  it("单聊里发来表情这类看不懂的消息：回一句提示；话题里和群里的不回", async () => {
     const ch = open();
     ch.channel.onMessage?.(async () => {});
     ch.start();
-    handler?.(p2p(imageMsg("i1", { root_id: "root_1" })));
-    handler?.(p2p(imageMsg("i2", { chat_type: "group" })));
+    handler?.(p2p(stickerMsg("s1", { root_id: "root_1" })));
+    handler?.(p2p(stickerMsg("s2", { chat_type: "group" })));
     for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
     expect(calls.filter((c) => c.url.includes("/im/v1/messages?receive_id_type"))).toEqual([]);
 
-    handler?.(p2p(imageMsg("i3")));
+    handler?.(p2p(stickerMsg("s3")));
     for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
     const replies = calls.filter((c) => c.url.includes("/im/v1/messages?receive_id_type"));
     expect(replies).toHaveLength(1);
-    expect(replies[0]?.body).toEqual({ receive_id: "oc_1", msg_type: "text", content: JSON.stringify({ text: "这种消息我还看不懂，发文字或语音就好。" }) });
+    expect(replies[0]?.body).toEqual({
+      receive_id: "oc_1",
+      msg_type: "text",
+      content: JSON.stringify({ text: "这种消息我还看不懂，发文字、语音、图片或文件就好。" }),
+    });
+  });
+
+  it("图片消息：带 token 下载（?type=image），嗅探 PNG/JPEG 后作为 image 入站", async () => {
+    const got: InboundMessage[] = [];
+    feishu = createFeishuChannel(CONFIG, {
+      domain: "https://feishu.test",
+      transport: {
+        listen: (_config, h) => {
+          handler = h;
+          return { close() {} };
+        },
+        fetch: fakeFetch((c) => {
+          if (c.url.includes("tenant_access_token")) return ok(c);
+          if (c.url.includes("/resources/")) {
+            return new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xe0]), { status: 200 });
+          }
+          return ok(c);
+        }),
+      },
+    });
+    feishu.channel.onMessage?.(async (m) => {
+      got.push(m);
+    });
+    feishu.start();
+    handler?.(p2p(imageMsg("om_img_1")));
+    for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+    expect(got).toHaveLength(1);
+    expect(got[0]).toMatchObject({
+      id: "om_img_1",
+      threadKey: "feishu:chat:oc_1",
+      text: "",
+      image: { mimeType: "image/jpeg", filename: "om_img_1.jpg" },
+      home: true,
+    });
+    expect([...(got[0]?.image?.bytes ?? [])]).toEqual([0xff, 0xd8, 0xff, 0xe0]);
+    expect(calls.map((c) => `${c.method} ${c.url} ${c.auth ?? "-"}`)).toEqual([
+      `${TOKEN_URL} -`,
+      "GET https://feishu.test/open-apis/im/v1/messages/om_img_1/resources/img_v3_1?type=image Bearer t-ok",
+    ]);
+  });
+
+  it("文件消息：带 token 下载（?type=file），保留原文件名与推断 MIME 后作为 file 入站", async () => {
+    const ch = open();
+    const got: InboundMessage[] = [];
+    ch.channel.onMessage?.(async (m) => {
+      got.push(m);
+    });
+    ch.start();
+    handler?.(p2p(fileMsg("om_file_1", "transformer.pdf")));
+    for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+    expect(got).toHaveLength(1);
+    expect(got[0]).toMatchObject({
+      id: "om_file_1",
+      threadKey: "feishu:chat:oc_1",
+      text: "",
+      file: { filename: "transformer.pdf", mimeType: "application/pdf" },
+      home: true,
+    });
+    expect(calls.map((c) => `${c.method} ${c.url} ${c.auth ?? "-"}`)).toEqual([
+      `${TOKEN_URL} -`,
+      "GET https://feishu.test/open-apis/im/v1/messages/om_file_1/resources/file_v3_1?type=file Bearer t-ok",
+    ]);
+  });
+
+  it("图片与文件下载失败：403 会刷新 token 重试一次，最终失败则直接提示学生且不向 daemon 投递空消息", async () => {
+    const logs: string[] = [];
+    const got: InboundMessage[] = [];
+    feishu = createFeishuChannel(CONFIG, {
+      domain: "https://feishu.test",
+      onLog: (line) => logs.push(line),
+      transport: {
+        listen: (_config, h) => {
+          handler = h;
+          return { close() {} };
+        },
+        fetch: fakeFetch((c) => {
+          if (c.url.includes("tenant_access_token")) return ok(c);
+          if (c.url.includes("/resources/")) {
+            return new Response(JSON.stringify({ code: 99991672, msg: "no permission" }), { status: 403 });
+          }
+          return ok(c);
+        }),
+      },
+    });
+    feishu.channel.onMessage?.(async (m) => {
+      got.push(m);
+    });
+    feishu.start();
+    handler?.(p2p(imageMsg("om_img_fail")));
+    handler?.(p2p(fileMsg("om_file_fail", "doc.pdf")));
+    for (let i = 0; i < 15; i++) await new Promise((r) => setImmediate(r));
+    expect(got).toEqual([]);
+    const replies = calls.filter((c) => c.url.includes("/im/v1/messages?receive_id_type"));
+    expect(replies).toHaveLength(2);
+    const texts = replies.map((r) => JSON.parse((r.body as { content: string }).content).text as string);
+    expect(texts).toContain("这张图片没取下来，请再发一次。");
+    expect(texts).toContain("这个文件没取下来，请再发一次。");
+    expect(logs.join("\n")).toContain("图片下载失败：下载图片失败 403");
+    expect(logs.join("\n")).toContain("文件下载失败：下载文件失败 403");
+    // 两个资源各重试 1 次（共 4 次 /resources/ 请求）
+    expect(calls.filter((c) => c.url.includes("/resources/"))).toHaveLength(4);
   });
 });
