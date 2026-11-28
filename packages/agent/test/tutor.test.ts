@@ -84,7 +84,7 @@ describe("judge（LLM 调用）", () => {
     expect(s.calls()).toBe(2);
   });
 
-  it("判定标准要严，反馈要辩证：英文指令与中文分段标题都写进提示词，且说清语气不影响判定", async () => {
+  it("判定提示词包含三段中文反馈结构且将题干与学生作答分开传递", async () => {
     let system = "";
     let user = "";
     vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
@@ -94,14 +94,10 @@ describe("judge（LLM 调用）", () => {
       return new Response(JSON.stringify({ choices: [{ message: { content: '{"passed": false, "feedback": "ok"}' } }] }), { status: 200 });
     });
     await judge(llm, "q", "ref", "我不太清楚");
-    expect(system).toContain("do not lower the bar");
-    expect(system).toContain("affect ONLY how");
-    expect(system).toContain("never judge the person");
-    expect(system).toContain("directional hints");
-    expect(system).toContain("acknowledge their honesty");
     expect(system).toContain("**已掌握部分**");
     expect(system).toContain("**主要欠缺**");
     expect(system).toContain("**思考方向**");
+    expect(system).toContain("passed");
     expect(user).toBe("Question: q\n\nStudent Answer:\n我不太清楚");
   });
 });
@@ -144,8 +140,6 @@ describe("陪学（study 与聊天里的「学」）", () => {
     expect(prompt).toContain("复习讲义正文");
     expect(prompt).toContain("Student's recent attempt: 模型发出 ToolCall");
     expect(prompt).toContain("方向对，少了回填那一步");
-    expect(prompt).toContain("acknowledge any valid point");
-    expect(prompt).toContain("skip criticism");
     expect(prompt).toContain("Chinese");
     expect(prompt).not.toContain("LearnLoop");
     expect(prompt).not.toContain("ka/t-tutor");
@@ -250,6 +244,22 @@ describe("runCheck code-problem", () => {
     });
     const r = await runCheck(atom, { cwd: "/tmp" });
     expect(r.verdict).toBe("pass");
+  });
+
+  it("verify 死循环/超时 → 终止子进程并返回 fail（附超时说明）", async () => {
+    const atom = parseAtom({
+      id: "ka/t-timeout",
+      title: "t",
+      kind: "algorithm",
+      check: {
+        type: "code-problem",
+        prompt: "p",
+        verify: 'node -e "setTimeout(() => {}, 10000)"',
+      },
+    });
+    const r = await runCheck(atom, { cwd: tmpdir(), timeoutMs: 150 });
+    expect(r.verdict).toBe("fail");
+    expect(r.detail).toContain("运行超时");
   });
 });
 

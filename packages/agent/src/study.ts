@@ -82,12 +82,20 @@ export async function askTutor(
   }
 }
 
+/** study / check 所需的最小输入接口（测试可注入桩，避免操作 stdin）。 */
+export type StudyInput = {
+  ask(prompt: string): Promise<string>;
+  readAnswerMultiline(): Promise<string>;
+  close(): void;
+};
+
 /** study：多轮陪学对话。/hint 要提示，/check 退出并进入检验，/quit 直接退出。 */
 export async function studyCommand(
   atom: Atom,
   workspace: Workspace,
   llm: LlmConfig,
   atomsDir: string,
+  injectedInput?: StudyInput,
 ): Promise<void> {
   const mastery = await workspace.mastery();
   const record = mastery[atom.id];
@@ -120,7 +128,7 @@ export async function studyCommand(
     ]);
     return reply;
   };
-  const input = new Input();
+  const input: StudyInput = injectedInput ?? new Input();
   for (;;) {
     const line = await input.ask("你> ");
     if (line === "/quit") {
@@ -128,7 +136,7 @@ export async function studyCommand(
       break;
     }
     if (line === "") {
-      if (process.stdin.readableEnded) {
+      if (injectedInput !== undefined || process.stdin.readableEnded) {
         console.log("（输入结束，退出学习会话）");
         break;
       }
@@ -154,27 +162,28 @@ export async function studyCommand(
 /** 拿到判定结果之后要做的事（落库 + 向用户报告）。
  *
  * unavailable = 判分器故障（LLM 挂了 / 输出解析不了 / 没作答…），不是学生答错：
- * 只登记为未判定项，证据链与「连续 2 次通过」计数原样不动。
+ * 只登记为未判定项，证据链与「跨天连续 2 次通过」计数原样不动。
  * pass / fail 是真实判定：追加证据；推进到 done 时调 settle 收尾（沉淀教材）。 */
 export async function applyOutcome(
   atom: Atom,
   workspace: Workspace,
   outcome: CheckOutcome,
   settle?: () => Promise<void>,
+  at?: string,
 ): Promise<Verdict> {
   if (outcome.verdict === "unavailable") {
     console.log(`⚠️ 判分故障（未记证据，不影响连续通过计数）· 原因: ${outcome.reason}\n${outcome.detail}\n`);
-    await workspace.recordUnjudged(atom.id, atom.check.type, outcome.reason, outcome.detail);
+    await workspace.recordUnjudged(atom.id, atom.check.type, outcome.reason, outcome.detail, at);
     return "unavailable";
   }
 
   console.log(`${verdictTitle(outcome.verdict)}\n${outcome.detail}\n`);
 
-  await workspace.recordEvidence(atom.id, atom.check.type, outcome.verdict === "pass", outcome.detail.slice(0, 200));
+  await workspace.recordEvidence(atom.id, atom.check.type, outcome.verdict === "pass", outcome.detail.slice(0, 200), at);
   const mastery = await workspace.mastery();
   const state = mastery[atom.id]?.state ?? "?";
   const ev = mastery[atom.id]?.evidence.length ?? 0;
-  console.log(`→ 证据已记录（第 ${ev} 条），当前状态: ${state}${state === "done" ? " 🎉 已掌握" : "（连续 2 次同类型通过 → done）"}\n`);
+  console.log(`→ 证据已记录（第 ${ev} 条），当前状态: ${state}${state === "done" ? " 🎉 已掌握" : "（跨天连续 2 次同类型通过 → done）"}\n`);
 
   // done → 自动沉淀教材章节（LLM 不可用时静默降级）
   if (state === "done") await settle?.();
@@ -188,7 +197,7 @@ export async function runCheckFlow(
   workspace: Workspace,
   llm: LlmConfig,
   atomsDir: string,
-  input: Input,
+  input: StudyInput,
 ): Promise<Verdict> {
   console.log(`\n🎯 检验 [${atom.check.type}]: ${atom.check.prompt}`);
   let answer: string | undefined;

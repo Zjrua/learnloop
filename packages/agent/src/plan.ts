@@ -10,8 +10,7 @@
  * leetcode（lc 线）与项目仓不在四线内，只提示到期复习。
  */
 
-import type { Atom, Graph, MasteryState } from "@learnloop/core";
-import { readyAtoms } from "@learnloop/core";
+import { localDate, readyAtoms, type Atom, type Graph, type MasteryState } from "@learnloop/core";
 import type { MasteryValue } from "@learnloop/durable";
 import { scheduleOf, type ReviewSchedule } from "./review.ts";
 
@@ -71,7 +70,7 @@ function lastActiveByLine(mastery: MasteryValue, graph: Graph): Map<string, stri
 }
 
 export function planDay(input: PlanInput): DailyPlan {
-  const today = input.today ?? new Date().toISOString().slice(0, 10);
+  const today = input.today ?? localDate();
   const reasons: string[] = [];
 
   // 到期复习按线分组
@@ -175,7 +174,7 @@ export type FragmentPlan = {
  *  复习和已开始的学习里挑，不打乱四线节奏。 */
 export function planFragment(input: PlanInput & { readonly minutes: number }): FragmentPlan {
   const cap = Math.max(1, Math.floor(input.minutes / MINUTES_PER_ITEM));
-  const now = new Date(input.today ?? new Date().toISOString().slice(0, 10));
+  const now = new Date(input.today ?? localDate());
   const due: Extract<FragmentItem, { why: "due" }>[] = [];
   const learning: Extract<FragmentItem, { why: "learning" }>[] = [];
   const ready: Extract<FragmentItem, { why: "ready" }>[] = [];

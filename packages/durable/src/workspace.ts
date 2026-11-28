@@ -12,7 +12,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { ConversationId, EntryId, Session, Tx } from "@earendil-works/pi-durable";
 import { defineDoc } from "@earendil-works/pi-durable";
-import type { CheckType, UnavailableReason } from "@learnloop/core";
+import { localDate, type CheckType, type UnavailableReason } from "@learnloop/core";
 
 /** 单个原子的掌握记录（存在 MasteryDoc 中，键 = atom id）。可变 JSON 形态（defineDoc 约束）。 */
 export type EvidenceEntry = {
@@ -275,7 +275,7 @@ export async function commitEvidence(
   note?: string,
   at?: string,
 ): Promise<void> {
-  const today = at ?? new Date().toISOString().slice(0, 10);
+  const today = at ?? localDate();
   const m = await tx.doc(MasteryDoc, rootId);
   const prev = m[atomId];
   const prevEvidence = prev?.evidence ?? [];
@@ -288,9 +288,10 @@ export async function commitEvidence(
   let state: "learning" | "done" = prev?.state ?? "learning";
   let lastPassedAt = prev?.lastPassedAt;
   if (passed) {
-    // 规则：上一条证据是同类型通过 + 本次通过 → done（连续 2 次）
+    // 规则：上一条证据是同类型通过 + 本次通过 + 跨天（last.at !== today）→ done（防同日复述注水）
+    // 已是 done 时复习失败保持 done（靠 review 持续提醒，不重锁下游）
     const last = prevEvidence.at(-1);
-    if (last !== undefined && last.passed && last.check === check) {
+    if (last !== undefined && last.passed && last.check === check && last.at !== today) {
       state = "done";
     }
     lastPassedAt = today;
@@ -317,7 +318,7 @@ export async function commitUnjudged(
   detail: string,
   at?: string,
 ): Promise<void> {
-  const today = at ?? new Date().toISOString().slice(0, 10);
+  const today = at ?? localDate();
   const u = await tx.doc(UnjudgedDoc);
   u[atomId] = [...(withoutCheck(u[atomId], check) ?? []), { at: today, check, reason, detail }];
 }

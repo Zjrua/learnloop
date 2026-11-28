@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { MemoryStorage, createSession } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { localDate } from "@learnloop/core";
 import { ALL_DOCS, MasteryDoc, OutboxDoc, RhythmDoc, ThreadRouteDoc, TutorDoc, UnjudgedDoc, Workspace } from "../src/workspace.ts";
 
 const ctx = BACKGROUND_CONTEXT;
@@ -23,36 +24,53 @@ describe("Workspace", () => {
     await w2.close();
   });
 
-  it("recordEvidence：连续两次同类型通过 → done", async () => {
+  it("recordEvidence：跨天连续两次同类型通过 → done，同日连过两次仍为 learning（防复述注水）", async () => {
     const w = await openWorkspace();
-    await w.recordEvidence("ka/a", "code-problem", true, "tests 12/12");
+    await w.recordEvidence("ka/a", "code-problem", true, "tests 12/12", "2026-11-20");
     let m = await w.mastery();
     expect(m["ka/a"]?.state).toBe("learning");
 
-    await w.recordEvidence("ka/a", "code-problem", true);
+    // 同日再过一次不推进到 done
+    await w.recordEvidence("ka/a", "code-problem", true, "same day", "2026-11-20");
+    m = await w.mastery();
+    expect(m["ka/a"]?.state).toBe("learning");
+    expect(m["ka/a"]?.evidence).toHaveLength(2);
+
+    // 次日再过一次 → done
+    await w.recordEvidence("ka/a", "code-problem", true, "next day", "2026-11-21");
     m = await w.mastery();
     expect(m["ka/a"]?.state).toBe("done");
-    expect(m["ka/a"]?.lastPassedAt).toBeTruthy();
-    expect(m["ka/a"]?.evidence).toHaveLength(2);
+    expect(m["ka/a"]?.lastPassedAt).toBe("2026-11-21");
+    expect(m["ka/a"]?.evidence).toHaveLength(3);
     await w.close();
   });
 
-  it("失败证据不推进状态，且中断连过计数", async () => {
+  it("失败证据不推进状态，且中断连过计数；但已是 done 时复习失败保持 done 且 lastPassedAt 不变", async () => {
     const w = await openWorkspace();
-    await w.recordEvidence("ka/a", "quiz", true);
-    await w.recordEvidence("ka/a", "quiz", false, "答错了");
-    await w.recordEvidence("ka/a", "quiz", true);
-    const m = await w.mastery();
-    // 通过-失败-通过：第二次 true 时最近两条是 [false, true]，不满足连续 2 次
+    await w.recordEvidence("ka/a", "quiz", true, undefined, "2026-11-20");
+    await w.recordEvidence("ka/a", "quiz", false, "答错了", "2026-11-21");
+    await w.recordEvidence("ka/a", "quiz", true, undefined, "2026-11-22");
+    let m = await w.mastery();
+    // 通过-失败-通过：最近两条是 [false, true]，不满足连续 2 次
     expect(m["ka/a"]?.state).toBe("learning");
     expect(m["ka/a"]?.evidence).toHaveLength(3);
+
+    // 跨天再过一次 → done
+    await w.recordEvidence("ka/a", "quiz", true, undefined, "2026-11-23");
+    expect((await w.mastery())["ka/a"]?.state).toBe("done");
+
+    // done 之后复习失败：保持 done（不重锁下游），lastPassedAt 仍为上次通过日（继续到期提醒）
+    await w.recordEvidence("ka/a", "quiz", false, "复习忘了", "2026-11-26");
+    m = await w.mastery();
+    expect(m["ka/a"]?.state).toBe("done");
+    expect(m["ka/a"]?.lastPassedAt).toBe("2026-11-23");
     await w.close();
   });
 
   it("setState 显式回退 done→learning", async () => {
     const w = await openWorkspace();
-    await w.recordEvidence("ka/a", "feynman", true);
-    await w.recordEvidence("ka/a", "feynman", true);
+    await w.recordEvidence("ka/a", "feynman", true, undefined, "2026-11-20");
+    await w.recordEvidence("ka/a", "feynman", true, undefined, "2026-11-21");
     expect((await w.mastery())["ka/a"]?.state).toBe("done");
     await w.setState("ka/a", "learning");
     expect((await w.mastery())["ka/a"]?.state).toBe("learning");
@@ -64,9 +82,9 @@ describe("Workspace", () => {
   it("masteryAsOf 回读历史时点", async () => {
     const w = await openWorkspace();
     const e1 = await w.appendEntry(w.rootConversationId, "user", [{ role: "user", content: "hi" }]);
-    await w.recordEvidence("ka/a", "code-problem", true);
+    await w.recordEvidence("ka/a", "code-problem", true, undefined, "2026-11-20");
     const e2 = await w.appendEntry(w.rootConversationId, "assistant", [{ role: "assistant", content: "ok" }]);
-    await w.recordEvidence("ka/a", "code-problem", true);
+    await w.recordEvidence("ka/a", "code-problem", true, undefined, "2026-11-21");
 
     const asOf1 = await w.masteryAsOf(e1);
     expect(asOf1["ka/a"]).toBeUndefined(); // 证据在 e1 之后
@@ -74,6 +92,12 @@ describe("Workspace", () => {
     expect(asOf2["ka/a"]?.state).toBe("learning");
     expect((await w.mastery())["ka/a"]?.state).toBe("done");
     await w.close();
+  });
+
+  it("localDate 在东八区凌晨 01:00（UTC 前一日 17:00）返回本地次日而非 UTC 前一日", () => {
+    // vitest.config.ts 固定 TZ=Asia/Shanghai
+    expect(localDate(new Date("2026-11-28T17:00:00.000Z"))).toBe("2026-11-29");
+    expect(localDate(new Date("2026-11-28T15:59:59.000Z"))).toBe("2026-11-28");
   });
 
   it("recordEvidence 指定历史日期 at：证据与 lastPassedAt 用传入日期", async () => {
@@ -98,7 +122,7 @@ describe("Workspace", () => {
 });
 
 describe("Workspace 未判定项（判分故障 ≠ 证据）", () => {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = localDate();
 
   it("recordUnjudged 后 unjudged() 可见，且不进证据链", async () => {
     const w = await openWorkspace();

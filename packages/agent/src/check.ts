@@ -15,6 +15,9 @@ export type CheckOutcome =
   | { readonly verdict: "pass" | "fail"; readonly detail: string }
   | { readonly verdict: "unavailable"; readonly reason: UnavailableReason; readonly detail: string };
 
+/** code-problem 检验默认超时（防死循环挂死进程）。 */
+export const DEFAULT_CODE_TIMEOUT_MS = 30_000;
+
 export type CheckContext = {
   /** code-problem：verify 命令的工作目录（由调用方定为 atoms 目录所在仓的根，
    * 相对路径形如 `../Interview_prep/...` 指向兄弟仓）。 */
@@ -23,10 +26,12 @@ export type CheckContext = {
   readonly judge?: (question: string, reference: string, userAnswer: string) => Promise<JudgeResult>;
   /** 交互式输入（study 会话里已有答案时直接传值，非交互场景用 readline）。 */
   readonly answer?: string;
+  /** code-problem 执行超时（毫秒），默认 30s。 */
+  readonly timeoutMs?: number;
 };
 
-/** 执行 code-problem：verify 命令 exit 0 → pass。 */
-async function runCodeProblem(spec: CheckSpec, cwd: string): Promise<CheckOutcome> {
+/** 执行 code-problem：verify 命令 exit 0 → pass；超时按 fail 处理并终止子进程树。 */
+async function runCodeProblem(spec: CheckSpec, cwd: string, timeoutMs = DEFAULT_CODE_TIMEOUT_MS): Promise<CheckOutcome> {
   const cmd = spec.verify;
   if (cmd === undefined) return { verdict: "unavailable", reason: "faulted", detail: "原子缺少 verify 命令" };
   const { spawn } = await import("node:child_process");
@@ -39,15 +44,40 @@ async function runCodeProblem(spec: CheckSpec, cwd: string): Promise<CheckOutcom
       env: { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
     });
     let out = "";
+    let settled = false;
+    const finish = (outcome: CheckOutcome): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(outcome);
+    };
+    const killTree = (): void => {
+      if (process.platform === "win32" && child.pid !== undefined) {
+        // Windows shell:true 下 child.kill() 只杀 cmd.exe，留孤儿进程；用 taskkill /T /F 清理整棵进程树
+        spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" }).unref();
+      }
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // 子进程已退出
+      }
+    };
+    const timer = setTimeout(() => {
+      killTree();
+      const tail = out.trim().split("\n").slice(-5).join("\n").slice(0, 200);
+      finish({ verdict: "fail", detail: tail === "" ? `运行超时（>${timeoutMs}ms）` : `运行超时（>${timeoutMs}ms）\n${tail}` });
+    }, timeoutMs);
+    timer.unref();
+
     child.stdout.on("data", (d) => (out += d.toString()));
     child.stderr.on("data", (d) => (out += d.toString()));
     // 命令根本没跑起来（cwd 不存在等）= 判分器故障；先到先得，后面的 close 不再算数
-    child.on("error", (e) => resolve({ verdict: "unavailable", reason: "faulted", detail: `无法执行: ${e.message}` }));
+    child.on("error", (e) => finish({ verdict: "unavailable", reason: "faulted", detail: `无法执行: ${e.message}` }));
     child.on("close", (code) => {
       const tail = out.trim().split("\n").slice(-5).join("\n").slice(0, 300);
       // verify 真跑过才算数：exit ≠ 0 是测试没过，真实的 fail
-      if (code === 0) resolve({ verdict: "pass", detail: tail || "exit 0" });
-      else resolve({ verdict: "fail", detail: `exit ${code}\n${tail}` });
+      if (code === 0) finish({ verdict: "pass", detail: tail || "exit 0" });
+      else finish({ verdict: "fail", detail: `exit ${code}\n${tail}` });
     });
   });
 }
@@ -90,7 +120,7 @@ export function verdictTitle(verdict: Verdict): string {
 export async function runCheck(atom: Atom, ctx: CheckContext): Promise<CheckOutcome> {
   switch (atom.check.type) {
     case "code-problem":
-      return runCodeProblem(atom.check, ctx.cwd);
+      return runCodeProblem(atom.check, ctx.cwd, ctx.timeoutMs);
     case "quiz":
     case "feynman":
     case "derivation":

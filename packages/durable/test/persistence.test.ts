@@ -29,14 +29,18 @@ describe("Workspace 持久化（SQLite）", () => {
     rmSync(db, { force: true });
     const { openNodeSqliteStorage } = await import("@earendil-works/pi-durable/storage/sqlite/node");
 
-    // 第一段：写入两条证据 → done
+    // 第一段：跨天写入两条通过证据 → done
     const storage1 = await openNodeSqliteStorage(db);
     const w1 = await Workspace.open(createSession(storage1), ctx);
-    const rootId = w1.rootConversationId;
-    await w1.recordEvidence("ka/lc0053", "code-problem", true, "12/12");
-    await w1.recordEvidence("ka/lc0053", "code-problem", true);
-    expect((await w1.mastery())["ka/lc0053"]?.state).toBe("done");
-    await w1.close();
+    let rootId: typeof w1.rootConversationId;
+    try {
+      rootId = w1.rootConversationId;
+      await w1.recordEvidence("ka/lc0053", "code-problem", true, "12/12", "2026-11-20");
+      await w1.recordEvidence("ka/lc0053", "code-problem", true, undefined, "2026-11-21");
+      expect((await w1.mastery())["ka/lc0053"]?.state).toBe("done");
+    } finally {
+      await w1.close();
+    }
 
     // 第二段：新进程式重开，全部状态在
     const storage2 = await openNodeSqliteStorage(db);
@@ -72,8 +76,8 @@ describe("Workspace 持久化（SQLite）", () => {
 
   it("MemoryStorage 同 session 行为一致（对照）", async () => {
     const w = await Workspace.open(createSession(new MemoryStorage()), ctx);
-    await w.recordEvidence("ka/x", "quiz", true);
-    await w.recordEvidence("ka/x", "quiz", true);
+    await w.recordEvidence("ka/x", "quiz", true, undefined, "2026-11-20");
+    await w.recordEvidence("ka/x", "quiz", true, undefined, "2026-11-21");
     expect((await w.mastery())["ka/x"]?.state).toBe("done");
     await w.close();
   });
