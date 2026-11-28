@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.jpg" alt="LearnLoop" width="240" />
+</p>
+
 # LearnLoop
 
 非线性学习闭环 Agent：知识原子化 + 依赖图调度 + 证据驱动的掌握度 + durable 状态。
