@@ -1,0 +1,14 @@
+{
+  "name": "learnloop-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Cross-platform Electron RunAsNode desktop wrapper for the LearnLoop Local Web Workbench (Windows & macOS)",
+  "main": "main.mjs",
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "^35.0.0"
+  }
+}
