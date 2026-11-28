@@ -1,135 +1,107 @@
-# 日常使用 — 与 Interview_prep 的结合
+# 日常学习工作流与内容策展指南
 
-怎么装、怎么跑命令见 [README](../README.md) 快速开始与 `learnloop help`；本文讲学习节奏——五线原子库怎么推进、历史进度怎么导入、碎片时间怎么用、复习为什么集中出现。
+安装与快速开始见 [README](../README.md)，全部命令参数与环境变量见 [cli-reference.md](./cli-reference.md)。本文聚焦日常学习节奏：如何推进五线原子库、利用碎片时间多模态作答、把外部文章或文档策展入库，以及常见预期行为与排障。
 
-## 每日循环
+---
 
-`status` 看今天该做什么 → `plan` 出今日计划 → `study <slug>` 陪学（卡住用 `/hint` 要提示，对话内 `/check` 检验）→ `review` 到期复检；done 原子随时 `settle` 沉淀成教材，`history <slug>` 回看单个原子的证据链。
+## 1. 每日深度学习闭环
 
-- **原子库即学习线**：`atoms/` 覆盖五线——ml（D2L 主路径）/ agent / eval / llm-arch（线 tag 为 arch）/ quant，外加 leetcode（lc 题 + 前置概念）。生成脚本是策展层：`scripts/gen-atoms.ts`（标题/deps/check prompt 逐条审定，幂等重跑）。
-- **节奏规则**编码在 `plan` 命令：每天最多 2 线、延续活跃线（同线连续推进）、补线优先级
-  ml > agent > eval > arch（ml 铺够之前 arch 只小步跟进）；plan 末尾输出可粘贴进
-  `Interview_prep/docs/progress.md` 四线记录表的一行。
-- **历史进度**：`imports.yaml`（日期全部可考据）→ `import-done` 写成 done 证据，
-  遗忘曲线从真实完成日起算。
-- **掌握状态**在 `~/.learnloop/learnloop.sqlite`（rewindable 证据链）；
-  done 后 settle 自动把原子沉淀成 `content/` 下的复习章节。
-- **`status` 只列要你管的事**：默认是「需要我做什么」（今日计划的线、到期复习、未判定项）加健康概览
-  （有异常才展开：连续未通过、learning 停滞）；`status --all` 追加全部原子清单。
-- **`/hint` 是中性求助**：只给方向和引导问题，不记任何证据——卡住时先要提示，想好了再 `/check`。
+日常在电脑前按这条路径推进：
 
-## 碎片化学习（几分钟也能推进）
-
-- **`learnloop next --minutes 5`**：碎片时间里能做哪几道。只挑几分钟能答完的检验（口头或几句话的 quiz / feynman），
-  到期复习排最前（最逾期的先），其次是学过但还没通过的。code-problem 要在电脑前，不进碎片。
-- **`learnloop check <slug> --voice <音频文件>`**：用一段语音作答。先把语音转成文字（DeepSeek 的语音识别，
-  需要 `DEEPSEEK_API_KEY`；支持 16 位 PCM WAV 或 Ogg Opus，最长 120 秒），再走和打字一样的检验与落库。
-- **`learnloop check <slug> --image <图片>` / `--answer-file <文件>`**：手写推导拍照 OCR 批改或从文本文件读入答案；OCR 失败或识别为空文本一律落三态 `unavailable`，不写假证据。
-- **`learnloop ingest <URL|文件>` & `learnloop candidates <list|show|check|promote>`**：把网页链接或本地文档（PDF/PPT/Word/MD/TXT）拆成带既有图谱 `deps` 关联的候选原子写入 `atoms/.candidates/`，再用 `candidates` 预览、校验（含环检测）并提升入库（保护 `scripts/gen-atoms.ts` 的 `ROWS` 原子，加 `--to-rows` 生成代码片段）。
-- **`learnloop daemon`**：常驻的助手，在聊天通道里做题、陪学讲解、问答、丢链接/文档/手写推导图。终端通道下直接打字：
-
-  | 你发的 | 它做的 |
-  |---|---|
-  | `来一题` / `考考我` / `复习` | **练**：按碎片时间出一道题；直接回文字、语音或手写推导图就是作答，判完把结果和反馈发回来 |
-  | `讲解` / `讲讲这一块` / `讲讲 <知识点>` | **学**：进入这块知识的陪学——结合你刚才的作答把它讲清楚，之后接着追问就行（重启后自动续接上下文） |
-  | `:audio <文件>` | 发一段语音作答（终端通道的模拟写法；飞书里直接发语音条） |
-  | 一个链接或文档（飞书发文件） | 立即回执，后台异步读页面/文档并拆成候选原子写入 `atoms/.candidates/`（不阻塞其他话题与按钮） |
-  | 手写推导照片（飞书发图片） | OCR 识别文字/公式并送入当前检验（尤其是 `derivation`）三态判分；识别失败不关题 |
-  | `计划` / `状态` | 今日计划 / 进度概览（含盲区薄弱点优先排序） |
-  | `停` | 放弃当前这道题 |
-  | 其它 | 陪学进行中就是向导师追问；否则是普通问答（有 `DEEPSEEK_API_KEY` 时带联网搜索） |
-
-  `/quit` 退出。daemon 是常驻进程，睡着的题、到期提醒都存在库里，关掉再开接着来。
-
-**学和练是两件事。**「想弄懂一块知识」进来的是陪学：导师先把这块讲清楚（你刚答过题的话，会先回应你的作答——哪里对了、差在哪），
-你在这个话题上接着问，都在这块知识的上下文里答。「想被考」才出题；陪学之后回「来一题」，出的就是刚讲的那块。
-题目还开着的时候说「讲解」，那道题会先收起来——看过讲解再答就不算数了。
-
-**判分反馈是辩证的。**判定标准不放水（核心概念讲对、关键步骤完整才算通过），但反馈不会只甩一句「未通过」：先说你答对或沾边的地方，
-再说差在哪一步，最后给一个方向性的提示。没答上来也不批评——诚实说不知道，比乱答好。飞书里判分结果是一张卡片，带「看讲解」「再来一题」按钮。
-
-daemon 开着的时候，终端里的命令照常可用：`study`、`check`、`rhythm` 等写操作会自动经 daemon 的本机写代理转发进唯一会话（零双写竞争、立刻同步）；纯读命令（含 `settle`）继续走只读快照。
-同一个库同一时刻只能开一个 daemon，第二个会直接告诉你谁占着。daemon 万一坏了（极罕见），它会写明原因并以非零状态码退出，
-重新启动即可——睡着的题、没送出去的回复都在库里。
-
-### 它什么时候主动找你
-
-到期复习由 daemon 的调度器负责：算出下一个到期时刻，睡到那时再推一道题。**默认是 observe 模式——不真推。**它拿 auto 的同一套规则在「影子记录」上推演，
-每一步（本会推送哪道 / 为什么先不推）都记下来；影子题同样占着等回答的时限、每日上限、冷却与退避，所以看到的频率就是切到 auto 之后的频率。
-
-```bash
-learnloop rhythm                 # 看设置、运行指标（推送响应率/按时率/转 done 天数）、影子决策与触达记录
-learnloop rhythm --mode auto     # 确认影子决策合理后，才让它真推
-learnloop rhythm --quiet 23-8    # 免打扰时段（可跨午夜）
-learnloop rhythm --cap 3         # 每天最多主动找你几次
+```text
+status（看要管的事）→ plan（定今日两线）→ study <slug>（陪学 + /hint + /check）→ review（到期复检）→ settle（沉淀讲义）
 ```
 
-学生自己发来的消息永远照办，不受这些限制。主动找人的规则：有一道题还在等回答就不追加（你自己要的题也算——它还在等，主动推送就让位）；
-免打扰时段不推；每天有上限；上一道没人理会，至少隔一小时再找；连续两次没理会，退避 24 小时。一道题 30 分钟没答就算「没理会」。
-题目没送到你手里（通道出错）不算「没理会」、不累计退避，但同样缓一小时再试。
+随时可以用 `learnloop history <slug>` 回看单个原子的完整证据链与 SM-2 复习排期。
 
-刚建的库里没有学习记录时，「来一题」会回复「眼下没有适合碎片时间做的检验」：碎片里只做到期复习、学过没通过的、以及几分钟就能学完的新原子，
-其余要先在电脑前 `study`。
+- **原子库即学习线**：`atoms/` 覆盖五条学习线——`ml`（D2L 主路径）、`agent`、`eval`、`llm-arch`（原子线 tag 为 `arch`）、`quant`，外加 `leetcode`（`lc*` 算法题与基础概念原子）。
+- **四线节奏规则**：编码在 `learnloop plan` 中，纯本地确定性计算：
+  - **每天最多 2 条线**，优先延续昨日或今日已有新证据的活跃线（同线连续推进，学完当前段再换）；
+  - 无近期活跃线或不足 2 条时，按 **`ml > agent > eval > arch`** 顺序补足（`ml` 铺够之前 `arch` 只小步跟进）；
+  - 当天未排入的线不补课、不追赶，`plan` 末尾会生成一行可直接粘贴进 `Interview_prep/docs/progress.md` 四线记录表的表格行（未排入的线记 `—`）；
+  - 若 `InterestDoc` 中存在未消解的盲区信号或高权重标签，`plan` 与 `next --minutes` 会优先把对应原子排在前面。
+- **`status` 只列要人管的事**：默认分为「需要我做什么」（今日计划线、到期复习、判分故障留下的未判定项）与「健康概览」（总计数，仅在出现连续 2 次未通过或 `learning` 停滞超过 14 天时展开告警，并附高频薄弱标签与盲区）；`learnloop status --all` 追加全部原子拓扑清单。
+- **`study <slug>` 中的 `/hint` 与 `/check`**：
+  - `/hint` 是中性求助：导师只给方向或一个引导问题，不透露完整答案，**不记任何掌握证据**；卡住时先要提示，想清楚后再检验；
+  - `/check` 直接在当前会话末尾进入该原子的检验；掌握状态存在 `~/.learnloop/learnloop.sqlite`（rewindable 证据链），晋升为 `done` 后自动沉淀为 `content/` 下的精简复习讲义，也可随时运行 `learnloop settle [slug]` 手动重生成。
+- **历史进度导入**：把可考据完成日期的历史记录写入 `imports.yaml`（每项含 `slug`、`at` 与可选 `note`），运行 `learnloop import-done` 批量写成 `done` 证据。遗忘曲线从真实完成日 `at` 起算；已有证据的原子会自动跳过，重复执行幂等安全。
 
-### 需要的环境变量
+---
 
-都在 `.env.omlx` / `.env` / `.env.local` 里，按需配置：
+## 2. 碎片时间与多模态作答
 
-| 变量 | 开启什么 |
-|---|---|
-| `LEARNLOOP_BASE_URL` / `_API_KEY` / `_MODEL` | 模型（判分、问答、拆链接），原有配置 |
-| `DEEPSEEK_API_KEY`（可选 `DEEPSEEK_BASE_URL`） | 语音作答、带联网搜索的问答；不配就不开，回答里会提示 |
-| `LEARNLOOP_FEISHU_APP_ID` / `_APP_SECRET`（`_CHAT_ID`、`_OPEN_ID` 可选） | 飞书通道（见下） |
+没有整块时间坐在电脑前时，用碎片检验维持记忆与推进：
 
-Node 的 fetch 不走系统代理：丢 GitHub 这类链接抓取超时的话，设 `NODE_USE_ENV_PROXY=1` 再启动 daemon。
+- **挑几分钟能答完的题**：运行 `learnloop next --minutes 5`（或任意正数分钟），只筛口头或几句话可答的 `quiz` / `feynman` 原子（按每题约 3 分钟估算条数，排除需写代码的 `code-problem` 与需演算的 `derivation`）。顺序固定为：到期复习（逾期最久优先）→ 学过但未通过的 `learning` → 短耗时 `ready` 新原子。
+- **非交互多模态交卷（`learnloop check`）**：三者互斥，一次选一种输入方式：
+  - `learnloop check <slug> --voice <音频>`：用 16 位 PCM WAV 或 Ogg Opus 语音条作答（≤ 120 秒、≤ 8 MiB），经 DeepSeek ASR 转写后判分（需 `DEEPSEEK_API_KEY`）；
+  - `learnloop check <slug> --image <图片>`：拍下手写推导或草稿照片，经 DeepSeek OCR（或配置的 `LEARNLOOP_VISION_MODEL` 视觉回退）提取正文与 LaTeX 后判分；
+  - `learnloop check <slug> --answer-file <文件>`：把在编辑器或 Obsidian 中写好的 Markdown / 文本作答直接送给 Judge，省去终端多行粘贴。
+- **常驻守护进程与飞书机器人**：运行 `learnloop daemon`（本地终端 `--channel cli` 或手机飞书 `--channel feishu`）即可在聊天中随时发「来一题」「讲解」「计划」「状态」、发语音条、拍手写推导图或丢文章链接/PDF，并由调度器按节奏门禁在到期时主动提醒。完整配置、学练分离交互模型与 `observe → auto` 门禁见 [daemon-and-feishu.md](./daemon-and-feishu.md)。
+- **图形界面与笔记视图**：
+  - 本地莫兰迪三栏 Web 工作台（依赖图筛选、历史时间轴回放、代码题保存即验 SSE）与 Windows / macOS 桌面端见 [views.md](./views.md)；
+  - Obsidian 单向只读投影（`learnloop export --vault <dir>`）见 [obsidian.md](./obsidian.md)。
 
-### 飞书通道
+---
 
-手机上跟机器人对话就是碎片学习的主路径。验证到哪一步（2026-11-25）：**文字收发、收语音条并转写、答完题看判分**都已用真实应用走通；
-判分卡片、讲解卡片和按钮的真实点按也已走通。配置步骤：
+## 3. 知识原子维护、摄取与候选策展
 
-1. 在飞书开放平台建一个「企业自建应用」，拿到 App ID 与 App Secret。
-2. 应用能力里开启**机器人**。开通三项权限（应用身份 / tenant）：
-   `im:message.p2p_msg:readonly`（接收单聊消息事件）、`im:message:send_as_bot`（发消息、发卡片、回复）、
-   `im:message:readonly`（下载消息里的语音）。
-3. 事件订阅选**长连接**方式（不需要公网回调地址），添加事件「接收消息 `im.message.receive_v1`」。
-   两步都要做：只切了长连接、没加这个事件时，daemon 一样显示连上了，却收不到任何消息。
-4. **卡片按钮要有反应**，把**回调配置**也设成长连接（同一页的「回调配置」里）。没生效的话卡片照常显示，只是按钮点了没动静。
-5. 发布应用（版本管理里创建版本并发布，可用范围包含你自己）。
-6. 在 `.env` 里配好 `LEARNLOOP_FEISHU_APP_ID` 与 `LEARNLOOP_FEISHU_APP_SECRET`，然后：
+仓内知识原子分两类来源，维护路径不同：
+
+| 原子类型 | 覆盖范围 | 正确改法 |
+|---|---|---|
+| **生成原子** | 四线/五线原子（`ml-*` / `agent-*` / `eval-*` / `arch-*` / `quant-*`） | 编辑 `scripts/gen-atoms.ts` 中的 `ROWS` 策展表，再运行 `node --experimental-strip-types scripts/gen-atoms.ts` 幂等覆盖。**不要直接改这些 YAML**，下次重跑脚本会静默覆盖手工修改。 |
+| **手写原子** | 算法题与基础前置概念（`lc*` 及无前缀原子） | 直接编辑 `atoms/<slug>.yaml`。 |
+
+### 外部内容摄取与候选策展闭环
+
+看到好文章、论文、PPT 或本地笔记时，统一先落入候选隔离区 `atoms/.candidates/`（正式原子加载器忽略该目录），校验通过后再提升入库：
 
 ```bash
-learnloop daemon --channel feishu
+# 1. 摄取网页链接或本地文档（.md/.txt 零网络直读；PDF/PPT/Word 走 DeepSeek /v1/files）
+#    （在 daemon / 飞书里直接发链接或文件也会后台异步写入同一目录）
+learnloop ingest https://example.com/article
+learnloop ingest ./notes/attention.pdf
+
+# 2. 查看候选批次列表与单个批次里的原子详情
+learnloop candidates list
+learnloop candidates show <候选文件名>
+
+# 3. 校验 schema、与现有图谱合并后的前置依赖完整性以及全图无环（DAG）
+learnloop candidates check <候选文件名>
+
+# 4. 预览并提升入库
+learnloop candidates promote <候选文件名> --dry-run
+learnloop candidates promote <候选文件名>                 # 整批写入 atoms/<slug>.yaml
+learnloop candidates promote <候选文件名> --atom <slug>   # 只提升单个原子
 ```
 
-启动后它会先验一次凭证、报一声是否连上（偶尔网络抖一下会报「凭证校验失败：fetch failed（…）」，发第一条消息时会自动重试）。
-**主动触达发到哪**不用手配：你在单聊里给机器人发第一条消息（比如「状态」），
-daemon 就记住那个会话，`learnloop rhythm` 的「发到」一栏能看到。想指定别的会话，再配 `LEARNLOOP_FEISHU_CHAT_ID`。
+若候选原子的 slug 命中 `scripts/gen-atoms.ts` 的 `ROWS` 保护清单，`promote` 默认拒绝直接覆盖 YAML；加上 `--to-rows` 会输出可直接粘贴进 `ROWS` 的 TypeScript 片段，粘贴后重跑 `scripts/gen-atoms.ts` 即可。
 
-谁能给机器人发消息，谁就算学生（单人工具，不另设身份）。想只让自己用：在 `.env` 里配 `LEARNLOOP_FEISHU_OPEN_ID`，
-别人发来的一律不理——你的 open_id 打在 daemon 日志的入站行里（`← [feishu:chat:…]（ou_xxx） …`），从那里抄。
+---
 
-能用的方式与终端通道相同（出题、语音/图片作答、陪学讲解、丢链接/文档、计划、状态）。有题在等时直接回文字、语音或手写推导照片就是作答；「来一题」「讲解」「计划」「状态」「停」这几个词任何时候都当命令，
-不会被当成回答。发送 PDF/文档文件会立即回执并后台异步拆解候选原子；发送手写推导照片会经 OCR 识别后判分（下载或识别失败会直说，且不关闭在途题目）。群里的**话题**也响应，但机器人得先有接收群消息的权限
-（被 @ 才收到用 `im:message.group_at_msg:readonly`；收到全部群消息的 `im:message.group_msg` 是敏感权限）；群里的顶层消息不处理。
-飞书语音条可以直接送识别（已实测）；万一取不下来或没听清它会直说，这道题不会因此了结，打字即可。
+## 4. 常见预期行为与排障
 
-判分结果和讲解是**卡片 2.0**：支持流式打字机与代码块渲染，按钮（「看讲解」「语音讲解」「开始检验」等）不用打字，点过的卡片按钮会收掉；同一句话用文字回也一样管用。
-配了 `DEEPSEEK_API_KEY`、飞书 `im:resource` 上传权限与本机 `ffmpeg` 时，语音作答或点击「语音讲解」会在文字/卡片送达后附带分段语音回复。
+- **为什么答对一次还是 `learning`？**
+  首次冲击 `done` 必须**跨天连续 2 次同类型检验通过**（基于本地自然日历 `localDate()`，当天连续复述两次不算跨天，防止同日刷题注水）。
+- **已经是 `done` 的原子复习答错了，下游会重新锁住吗？**
+  不会。已 `done` 原子复习未通过时保持 `done` 且 `lastPassedAt` 不变，不会重锁已解锁的下游知识点；系统通过 `review` 到期提醒与 `InterestDoc` 盲区信号持续安排复检。
+- **遇到「判分故障（`unavailable`）」会打断连胜吗？**
+  不会。LLM 不可用、返回解析失败、OCR 识别为空或作答文件为空时，判定落入三态中的 `unavailable`，只记在 `UnjudgedDoc` 里供 `status` / `plan` 提醒重检，**不写证据链、不打断连续通过计数**。
+- **长对话或复杂问题下模型偶发没返回正文？**
+  `chat()` 绝不把推理草稿（`reasoning_content` / `<think>`）当正文回给学生。若思考占满输出额度导致正文为空，客户端会自动加倍 token 额度重试一次；仍为空时按场景优雅提示（陪学提示重试、检验落 `unavailable`、问答提示暂时不可用），不会破坏会话历史。
+- **为什么 `review` 里旧章节的到期复习集中出现？**
+  历史进度按 `imports.yaml` 中的真实完成日期计算遗忘曲线；同一天收官的多篇 `quant` / `arch` / `agent` 章节会在同一天到期，属正常现象。
+- **Windows 下 Python 代码题（`code-problem`）明明逻辑正确却判 `fail`？**
+  Windows 终端默认代码页若为 GBK，测试脚本打印 `✅` 等 Unicode 字符会抛 `UnicodeEncodeError`。在运行前设置环境变量 `PYTHONUTF8=1`（PowerShell：`$env:PYTHONUTF8=1`）即可解决。
+- **Node 抓取外部链接（如 GitHub）超时？**
+  Node 内置 `fetch` 默认不读系统代理环境变量；设 `NODE_USE_ENV_PROXY=1` 后再运行 `ingest` 或 `daemon`。
 
-飞书接口临时出错时，回复不会丢：留在发件箱里隔几秒再试，一次比一次隔得久，连续 8 次才放弃。题目放弃时那道题一并撤回（不再等你回答）。
+---
 
-## 本地 Web 工作台、桌面端与 Obsidian 投影
+## 相关手册
 
-- **`learnloop web [--port 3180] [--open]`**：启动仅绑定 `127.0.0.1` 的零依赖莫兰迪单页工作台——含四线进度与盲区侧栏、交互式 SVG 依赖图、历史时间轴滑块（按日期回放掌握状态）、代码题「保存即验」（`fs.watch` + SSE）与显式「记为通过」（经单写者写库）；所有读请求均走 `openSnapshot` 且对未 `done` 原子防剧透。
-- **跨平台桌面端（`apps/desktop/`）**：支持 Windows 与 macOS 的 Electron 轻封装，通过 `ELECTRON_RUN_AS_NODE=1` 复用 `learnloop web --port 0 --json-ready`，带系统托盘/菜单栏与 `Ctrl/Cmd+Shift+L` 全局快捷键（安装与启动见 [apps/desktop/README.md](../apps/desktop/README.md)）。
-- **`learnloop export --vault <dir> [--folder LearnLoop] [--today YYYY-MM-DD] [--dry-run] [--prune]`**：只读投影到 Obsidian vault（生成原子笔记、`学习面板.base`、`学习地图.canvas` 与当日日志，保留 `%% ll:user:start %%...%% ll:user:end %%` 手写区，详见 [obsidian.md](./obsidian.md)）。
-
-## 预期行为
-
-quant/arch/agent 旧章的到期复习会在 review 里集中出现——历史导入按真实完成日计遗忘曲线，同日收官的章会同日到期，属预期。
-
-检验遇到判分故障（LLM 不可用、输出解析不了、没作答）不会记成 fail：输出「判分故障」及原因，证据链与连续通过计数都不动；`status` / `plan` 的「未判定」会提醒重检。
-
-模型思考太长、没给出正文时（长陪学会话里偶发）：自动加倍输出额度重试一次；仍然没有就明确提示——陪学里是「导师这次没答上来，
-再发一次」，检验里按判分故障处理，问答里是「暂时不可用」。它不会把模型的思考过程当成回答回给你。
+- [命令行与环境变量速查手册](./cli-reference.md)
+- [常驻守护进程与飞书机器人配置手册](./daemon-and-feishu.md)
+- [本地 Web 工作台与跨平台桌面端指南](./views.md)
+- [Obsidian 只读投影指南与设计说明](./obsidian.md)
