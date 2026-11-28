@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** learnloop CLI — status / next / study / check / review / plan / history / settle / import-done / rhythm / daemon / ingest / candidates / web。
+/** learnloop CLI — status / next / study / check / review / plan / history / settle / import-done / rhythm / daemon / ingest / candidates / web / export。
  *
  * 这里只做全局参数解析（--atoms / --db）、原子库加载和命令分发；各命令实现在 commands/。
  *
@@ -25,6 +25,7 @@ import { daemonCommand } from "./commands/daemon.ts";
 import { ingestCommand } from "./commands/ingest.ts";
 import { candidatesCommand } from "./commands/candidates.ts";
 import { webCommand } from "./commands/web.ts";
+import { exportCommand } from "./commands/export.ts";
 
 function defaultWorkspace(): { atomsDir: string; db: string } {
   const root = join(homedir(), ".learnloop");
@@ -56,6 +57,8 @@ const HELP = `learnloop — 非线性学习闭环 Agent
                                 查看、校验或提升候选原子入库
   learnloop web [--port 3180] [--open]
                                 启动本地 Web 工作台（只读快照看板 + 时间线 + 单写者交互）
+  learnloop export --vault <dir> [--folder LearnLoop] [--today YYYY-MM-DD] [--dry-run] [--prune]
+                                将原子库与掌握状态单向只读投影到 Obsidian vault（笔记 + .base + .canvas）
   learnloop settle [slug]       把 done 原子沉淀为教材（无 slug = 全部）
   learnloop import-done [--manifest <file>]  按 imports.yaml 把历史进度导入为 done 证据
   learnloop help
@@ -82,6 +85,7 @@ const COMMANDS: Record<string, (ctx: CliContext) => Promise<void>> = {
   ingest: ingestCommand,
   candidates: candidatesCommand,
   web: webCommand,
+  export: exportCommand,
   settle: settleCommand,
   "import-done": importDoneCommand,
 };
