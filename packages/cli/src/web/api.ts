@@ -90,11 +90,22 @@ async function withSnapshot<T>(dbPath: string, fn: (reader: MasteryReader) => Pr
   }
 }
 
-function findAtom(graph: Graph, rawSlug: string): Atom | undefined {
-  const decoded = decodeURIComponent(rawSlug).trim();
-  if (decoded === "") return undefined;
+type SlugLookup =
+  | { readonly ok: true; readonly atom: Atom }
+  | { readonly ok: false; readonly status: 400 | 404; readonly error: string };
+
+function findAtom(graph: Graph, rawSlug: string): SlugLookup {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(rawSlug).trim();
+  } catch {
+    return { ok: false, status: 400, error: `非法的 slug 编码: ${rawSlug}` };
+  }
+  if (decoded === "") return { ok: false, status: 404, error: `原子不存在: ${rawSlug}` };
   const atomId = decoded.startsWith("ka/") ? decoded : `ka/${decoded}`;
-  return graph.atoms.get(atomId);
+  const atom = graph.atoms.get(atomId);
+  if (atom === undefined) return { ok: false, status: 404, error: `原子不存在: ${decoded}` };
+  return { ok: true, atom };
 }
 
 function deriveDirectStates(
@@ -418,59 +429,63 @@ async function handleGraph(ctx: ApiContext, res: ServerResponse): Promise<void> 
 }
 
 async function handleAtomDetail(ctx: ApiContext, rawSlug: string, res: ServerResponse): Promise<void> {
-  const atom = findAtom(ctx.graph, rawSlug);
-  if (atom === undefined) {
-    sendJson(res, 404, { error: `原子不存在: ${rawSlug}` });
+  const lookup = findAtom(ctx.graph, rawSlug);
+  if (!lookup.ok) {
+    sendJson(res, lookup.status, { error: lookup.error });
     return;
   }
+  const atom = lookup.atom;
 
   const now = ctx.now();
-  const [snapshotData, content] = await Promise.all([
-    withSnapshot(ctx.db, async (reader) => {
-      const [mastery, unjudged, interest] = await Promise.all([
-        reader.mastery(),
-        reader.unjudged(),
-        reader.interest(),
-      ]);
-      const states = deriveDirectStates(ctx.graph, mastery);
-      const state = states.get(atom.id) ?? "locked";
-      const record = mastery[atom.id];
-      const schedule = record === undefined ? undefined : scheduleOf(record, now);
+  const snapshotData = await withSnapshot(ctx.db, async (reader) => {
+    const [mastery, unjudged, interest] = await Promise.all([
+      reader.mastery(),
+      reader.unjudged(),
+      reader.interest(),
+    ]);
+    const states = deriveDirectStates(ctx.graph, mastery);
+    const state = states.get(atom.id) ?? "locked";
+    const record = mastery[atom.id];
+    const schedule = record === undefined ? undefined : scheduleOf(record, now);
 
-      const mapNeighbor = (neighborId: string) => {
-        const target = ctx.graph.atoms.get(neighborId);
-        return {
-          id: neighborId,
-          slug: id({ id: neighborId }),
-          title: target?.title ?? neighborId,
-          kind: target?.kind ?? "concept",
-          line: target === undefined ? "misc" : lineOf(target),
-          state: states.get(neighborId) ?? "locked",
-        };
-      };
-
-      const weaknessSignals = interest.weaknessSignals
-        .filter((s) => s.status === "open" && s.relatedAtomId === atom.id)
-        .map((s) => ({
-          id: s.id,
-          at: s.at,
-          source: s.source,
-          summary: s.summary,
-          tags: s.tags,
-        }));
-
+    const mapNeighbor = (neighborId: string) => {
+      const target = ctx.graph.atoms.get(neighborId);
       return {
-        state,
-        record,
-        schedule,
-        unjudged: unjudged[atom.id] ?? [],
-        upstream: atom.deps.map(mapNeighbor),
-        downstream: unlocks(ctx.graph, atom.id).map(mapNeighbor),
-        weaknessSignals,
+        id: neighborId,
+        slug: id({ id: neighborId }),
+        title: target?.title ?? neighborId,
+        kind: target?.kind ?? "concept",
+        line: target === undefined ? "misc" : lineOf(target),
+        state: states.get(neighborId) ?? "locked",
       };
-    }),
-    loadAtomContentPreview(atom, ctx.contentDir),
-  ]);
+    };
+
+    const weaknessSignals = interest.weaknessSignals
+      .filter((s) => s.status === "open" && s.relatedAtomId === atom.id)
+      .map((s) => ({
+        id: s.id,
+        at: s.at,
+        source: s.source,
+        summary: s.summary,
+        tags: s.tags,
+      }));
+
+    return {
+      state,
+      record,
+      schedule,
+      unjudged: unjudged[atom.id] ?? [],
+      upstream: atom.deps.map(mapNeighbor),
+      downstream: unlocks(ctx.graph, atom.id).map(mapNeighbor),
+      weaknessSignals,
+    };
+  });
+
+  // 防剧透保护：仅 state === "done" 时暴露沉淀讲义预览（讲义可能含参考答案/核心结论）
+  const content =
+    snapshotData.state === "done"
+      ? await loadAtomContentPreview(atom, ctx.contentDir)
+      : { exists: false };
 
   const verifyTarget =
     atom.check.type === "code-problem" && atom.check.verify !== undefined
@@ -539,11 +554,12 @@ async function handleVerify(
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
-  const atom = findAtom(ctx.graph, rawSlug);
-  if (atom === undefined) {
-    sendJson(res, 404, { error: `原子不存在: ${rawSlug}` });
+  const lookup = findAtom(ctx.graph, rawSlug);
+  if (!lookup.ok) {
+    sendJson(res, lookup.status, { error: lookup.error });
     return;
   }
+  const atom = lookup.atom;
   if (atom.check.type !== "code-problem") {
     sendJson(res, 400, { error: `原子 ${atom.id} 类型为 ${atom.check.type}，仅 code-problem 支持本地脚本验证` });
     return;
@@ -613,11 +629,12 @@ async function handleWatcherWatch(
     return;
   }
 
-  const atom = findAtom(ctx.graph, rawSlug);
-  if (atom === undefined) {
-    sendJson(res, 404, { error: `原子不存在: ${rawSlug}` });
+  const lookup = findAtom(ctx.graph, rawSlug);
+  if (!lookup.ok) {
+    sendJson(res, lookup.status, { error: lookup.error });
     return;
   }
+  const atom = lookup.atom;
   if (atom.check.type !== "code-problem") {
     sendJson(res, 400, { error: `原子 ${atom.id} 不是 code-problem，无法开启保存即验` });
     return;

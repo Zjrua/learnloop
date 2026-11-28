@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, it } from "vitest";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSession } from "@earendil-works/pi-durable";
@@ -38,6 +39,11 @@ function makeFixture() {
   writeFileSync(
     join(contentDir, "ml-base.md"),
     "# 线性代数基础\n\n## 核心结论\n- 特征分解与奇异值分解。\n",
+    "utf8",
+  );
+  writeFileSync(
+    join(contentDir, "ml-attn.md"),
+    "# 缩放点积注意力\n\nSECRET_CONTENT_SPOILER_ATTN\n",
     "utf8",
   );
 
@@ -224,6 +230,7 @@ describe("Web Workbench (learnloop web)", () => {
       const attn = (await attnRes.json()) as {
         state: string;
         check: { prompt: string; answer?: string };
+        content: { exists: boolean; markdown?: string };
         upstream: Array<{ slug: string }>;
         downstream: Array<{ slug: string }>;
         evidence: Array<{ passed: boolean }>;
@@ -231,11 +238,18 @@ describe("Web Workbench (learnloop web)", () => {
       };
       expect(attn.state).toBe("learning");
       expect(attn.check.answer).toBeUndefined(); // 非 done 绝不暴露参考答案
+      expect(attn.content.exists).toBe(false); // 非 done 绝不暴露讲义正文
+      expect(attn.content.markdown).toBeUndefined();
       expect(JSON.stringify(attn)).not.toContain("SECRET_SPOILER_MUST_NOT_LEAK");
+      expect(JSON.stringify(attn)).not.toContain("SECRET_CONTENT_SPOILER_ATTN");
       expect(attn.upstream.map((u) => u.slug)).toEqual(["ml-base"]);
       expect(attn.downstream.map((d) => d.slug)).toEqual(["agent-loop"]);
       expect(attn.evidence).toHaveLength(1);
       expect(attn.unjudged).toHaveLength(1);
+
+      // 非法百分号编码返回 400 而不是 500
+      const malformedRes = await fetch(`${server.url}/api/atoms/%E0%A4%A`);
+      expect(malformedRes.status).toBe(400);
 
       const baseRes = await fetch(`${server.url}/api/atoms/ml-base`);
       expect(baseRes.status).toBe(200);
@@ -491,5 +505,63 @@ describe("Web Workbench (learnloop web)", () => {
 
     const inlineEval = resolveVerifyTarget('node -e "process.exit(0)"', verifyCwd);
     expect(inlineEval).toBeUndefined();
+  });
+
+  it("安全护栏：拒绝非 application/json POST、跨站 Origin POST 与恶意 Host DNS-rebinding 且不写库", async () => {
+    const fixture = makeFixture();
+    const db = join(rootDir, "csrf-guard-test.sqlite");
+    const server = await startWebServer({
+      graph: fixture.graph,
+      db,
+      atomsDir: fixture.atomsDir,
+      contentDir: fixture.contentDir,
+      port: 0,
+    });
+
+    try {
+      // 1. 简单跨站 POST（Content-Type: text/plain）→ 415，不执行、不写库
+      const plainPost = await fetch(`${server.url}/api/verify/lc-pass`, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain" },
+        body: JSON.stringify({ record: true }),
+      });
+      expect(plainPost.status).toBe(415);
+
+      // 2. 跨站 Origin POST → 403，不执行、不写库
+      const evilOriginPost = await fetch(`${server.url}/api/verify/lc-pass`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "http://evil.example",
+        },
+        body: JSON.stringify({ record: true }),
+      });
+      expect(evilOriginPost.status).toBe(403);
+
+      // 3. 伪造 Host 头（DNS rebinding）GET → 403
+      const evilHostStatus = await new Promise<number>((resolveStatus, reject) => {
+        const req = httpRequest(
+          {
+            host: "127.0.0.1",
+            port: server.port,
+            path: "/api/overview",
+            method: "GET",
+            headers: { Host: "evil.example" },
+          },
+          (res) => {
+            res.resume();
+            res.on("end", () => resolveStatus(res.statusCode ?? 0));
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      });
+      expect(evilHostStatus).toBe(403);
+
+      // 4. 确认上述被拦截请求未触发任何落库写入
+      expect(existsSync(db)).toBe(false);
+    } finally {
+      await server.close();
+    }
   });
 });

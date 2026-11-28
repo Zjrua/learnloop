@@ -64,14 +64,52 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
   };
 
   const html = renderWorkbenchHtml();
+  let boundPort = requestedPort;
+
+  const isAllowedHost = (rawHost: string | undefined): boolean => {
+    if (rawHost === undefined) return false;
+    const normalized = rawHost.trim().toLowerCase();
+    const allowed = new Set([
+      `127.0.0.1:${boundPort}`,
+      `localhost:${boundPort}`,
+      `[::1]:${boundPort}`,
+      `${host.toLowerCase()}:${boundPort}`,
+    ]);
+    return allowed.has(normalized);
+  };
 
   const server = createServer((req, res) => {
     void (async () => {
       try {
+        // 防 DNS Rebinding：严格校验 Host 头必须指向本机回环地址及当前监听端口
+        const reqHost = req.headers.host?.trim().toLowerCase();
+        if (!isAllowedHost(reqHost)) {
+          res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ error: "Forbidden host" }));
+          return;
+        }
+
+        const method = req.method ?? "GET";
+        if (method === "POST") {
+          // 防跨站 CSRF：校验 Origin（若存在必须同源）并强制 Content-Type: application/json
+          const origin = req.headers.origin?.trim().toLowerCase();
+          if (origin !== undefined && origin !== `http://${reqHost}`) {
+            res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+            res.end(JSON.stringify({ error: "Forbidden origin" }));
+            return;
+          }
+          const mediaType = req.headers["content-type"]?.split(";")[0]?.trim().toLowerCase();
+          if (mediaType !== "application/json") {
+            res.writeHead(415, { "Content-Type": "application/json; charset=utf-8" });
+            res.end(JSON.stringify({ error: "Content-Type 必须为 application/json" }));
+            return;
+          }
+        }
+
         const rawUrl = req.url ?? "/";
         const url = new URL(rawUrl, `http://${host}`);
 
-        if ((req.method ?? "GET") === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
+        if (method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
           res.writeHead(200, {
             "Content-Type": "text/html; charset=utf-8",
             "Cache-Control": "no-store",
@@ -105,6 +143,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
     };
     const onListening = (): void => {
       server.off("error", onError);
+      boundPort = (server.address() as AddressInfo).port;
       resolveListen();
     };
     server.once("error", onError);
@@ -112,8 +151,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
     server.listen(requestedPort, host);
   });
 
-  const addr = server.address() as AddressInfo;
-  const port = addr.port;
+  const port = boundPort;
   const url = `http://${host}:${port}`;
 
   let closed = false;
