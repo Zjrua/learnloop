@@ -3,6 +3,9 @@
 // 用法: node scripts/record-check.mts <slug> <pass|fail> [note]
 // 行为: recordEvidence（按原子自身 check 类型）→ 打印新状态与证据数。
 //   通过不影响 done 判定语义：连续 2 次同类型通过仍由 recordEvidence 自动推进。
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createSession } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Workspace } from "@learnloop/durable";
@@ -17,7 +20,7 @@ if (!slug || (verdict !== "pass" && verdict !== "fail")) {
 const passed = verdict === "pass";
 const note = noteParts.join(" ") || undefined;
 
-const loaded = await loadAtoms(new URL("../atoms", import.meta.url).pathname);
+const loaded = await loadAtoms(fileURLToPath(new URL("../atoms", import.meta.url)));
 if (!loaded.ok) {
   console.error(loaded.errors.join("\n"));
   process.exit(1);
@@ -29,7 +32,7 @@ if (!atom) {
   process.exit(1);
 }
 
-const db = `${process.env.HOME}/.learnloop/learnloop.sqlite`;
+const db = join(homedir(), ".learnloop", "learnloop.sqlite");
 const session = createSession(await openNodeSqliteStorage(db));
 const ws = await Workspace.open(session, BACKGROUND_CONTEXT);
 await ws.recordEvidence(atom.id, atom.check.type, passed, note);

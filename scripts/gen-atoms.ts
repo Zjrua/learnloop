@@ -5,10 +5,11 @@
  */
 
 import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { stringify } from "yaml";
 
-type Row = {
+export type Row = {
   slug: string;
   title: string;
   kind: "concept" | "algorithm" | "derivation" | "project-skill";
@@ -34,7 +35,7 @@ const EXISTING = new Set([
 const FA = (file: string) => ({ type: "url", ref: `https://github.com/humanlayer/12-factor-agents/blob/main/content/${file}.md` });
 const DSH = (file: string) => ({ type: "url", ref: `https://github.com/deepseek-ai/dsh-superagent-prototype/blob/main/docs/${file}.md` });
 
-const ROWS: Row[] = [
+export const ROWS: Row[] = [
   // ========================= ml 线（D2L 主路径 00-06，28 篇） =========================
   {
     slug: "ml-00-01-linear-algebra", title: "线性代数基础（张量运算与矩阵乘法）",
@@ -465,6 +466,20 @@ const ROWS: Row[] = [
   },
 ];
 
+export function renderAtomYaml(r: Row): string {
+  const doc = {
+    id: `ka/${r.slug}`,
+    title: r.title,
+    kind: r.kind,
+    ...(r.deps.length > 0 ? { deps: r.deps.map((d) => `ka/${d}`) } : {}),
+    estimate_min: r.estimateMin,
+    tags: [r.line, ...r.tags],
+    materials: [{ type: "notebook", ref: r.material }, ...(r.extraMaterials ?? [])],
+    check: { type: r.checkType, prompt: r.prompt },
+  };
+  return stringify(doc, { lineWidth: 100 });
+}
+
 async function main(): Promise<void> {
   const atomsDir = process.argv[2] ?? "atoms";
   // 自检 1：表内 slug 唯一
@@ -482,23 +497,16 @@ async function main(): Promise<void> {
   }
   let n = 0;
   for (const r of ROWS) {
-    const doc = {
-      id: `ka/${r.slug}`,
-      title: r.title,
-      kind: r.kind,
-      ...(r.deps.length > 0 ? { deps: r.deps.map((d) => `ka/${d}`) } : {}),
-      estimate_min: r.estimateMin,
-      tags: [r.line, ...r.tags],
-      materials: [{ type: "notebook", ref: r.material }, ...(r.extraMaterials ?? [])],
-      check: { type: r.checkType, prompt: r.prompt },
-    };
-    await writeFile(join(atomsDir, `${r.slug}.yaml`), stringify(doc, { lineWidth: 100 }), "utf8");
+    await writeFile(join(atomsDir, `${r.slug}.yaml`), renderAtomYaml(r), "utf8");
     n += 1;
   }
   console.log(`written ${n} atoms → ${atomsDir}`);
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
+const isMain = process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+if (isMain) {
+  main().catch((e) => {
+    console.error(e);
+    process.exit(1);
+  });
+}

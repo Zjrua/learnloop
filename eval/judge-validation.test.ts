@@ -87,4 +87,22 @@ describe("runJudgeValidation（unavailable 不算误判 + 反馈结构合规统�
     stubJudge(() => "我不会判");
     await expect(runJudgeValidation(llm, samples)).rejects.toThrow(/没有已判定样本/);
   });
+
+  it("productionMode（无参考答案）：不传专家参考答案，复现真实原子库 reference = prompt 路径", async () => {
+    const seenSystems: Record<string, string> = {};
+    const one: ValSample[] = [
+      { id: "P1", topic: "t", checkType: "feynman", question: "讲清原理", reference: "专家参考答案_SECRET", answer: "我的回答", label: true },
+      { id: "P2", topic: "t", checkType: "derivation", question: "推导公式", reference: "专家推导_SECRET", answer: "逐步推导", label: true },
+    ];
+    stubJudge((q, sys) => {
+      seenSystems[q] = sys;
+      return json(true, "讲清楚了。");
+    });
+
+    await runJudgeValidation(llm, one, { productionMode: true });
+    expect(seenSystems["讲清原理"]).not.toContain("专家参考答案_SECRET");
+    expect(seenSystems["讲清原理"]).toContain("讲清原理");
+    expect(seenSystems["推导公式"]).not.toContain("专家推导_SECRET");
+    expect(seenSystems["推导公式"]).toContain("[Derivation Requirement]");
+  });
 });

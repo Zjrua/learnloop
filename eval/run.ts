@@ -2,11 +2,11 @@
 /** eval CLI 入口：全链路中文评测（stats 自检 / judge 判分与反馈 / router 意图路由 / agent 陪学沉淀摄取）。
  *
  * 用法（仓库根目录）:
- *   node --experimental-strip-types eval/run.ts self-check          # 统计与数据集不变量自检（不调 LLM）
- *   node --experimental-strip-types eval/run.ts judge [--dry-run]   # 30 条真实中文判分 + 反馈三段式评测
- *   node --experimental-strip-types eval/run.ts router [--dry-run]  # 26 条飞书/终端中文路由与意图分类评测
- *   node --experimental-strip-types eval/run.ts agent [--dry-run]   # 6 个陪学/讲义/摄取全链路行为护栏评测
- *   node --experimental-strip-types eval/run.ts all [--dry-run]     # 一次跑齐全部评测环节
+ *   node --experimental-strip-types eval/run.ts self-check                 # 统计与数据集不变量自检（不调 LLM）
+ *   node --experimental-strip-types eval/run.ts judge [--dry-run] [--prod] # 30 条真实中文判分 + 反馈三段式评测（--prod 模拟无参考答案的生产条件）
+ *   node --experimental-strip-types eval/run.ts router [--dry-run]         # 26 条飞书/终端中文路由与意图分类评测
+ *   node --experimental-strip-types eval/run.ts agent [--dry-run]          # 6 个陪学/讲义/摄取全链路行为护栏评测
+ *   node --experimental-strip-types eval/run.ts all [--dry-run] [--prod]   # 一次跑齐全部评测环节
  */
 
 import { join } from "node:path";
@@ -19,6 +19,7 @@ import { cohensKappa, judgeMetrics, mcnemarExact, wilsonCi } from "./stats.ts";
 
 const cmd = process.argv[2] ?? "help";
 const dryRun = process.argv.includes("--dry-run");
+const prodMode = process.argv.includes("--prod");
 
 async function resolveLlm(): Promise<LlmConfig> {
   await loadEnvFile(join(process.cwd(), ".env.omlx"));
@@ -48,10 +49,11 @@ function selfCheck(): void {
   console.log(`  datasets = judge(${judgeSet.length}) + router(${routerSet.length}) + agent(${scenarios.length})`);
 }
 
-async function judgeCmd(dry: boolean, llm?: LlmConfig): Promise<void> {
+async function judgeCmd(dry: boolean, llm?: LlmConfig, productionMode = false): Promise<void> {
   const samples = buildValidationSet();
   const pos = samples.filter((s) => !s.label).length;
-  console.log(`=== [Judge 判分与反馈验证集] ${samples.length} 样本（${samples.length - pos} pass + ${pos} fail） ===`);
+  const tag = productionMode ? " [prod: 无参考答案]" : "";
+  console.log(`=== [Judge 判分与反馈验证集]${tag} ${samples.length} 样本（${samples.length - pos} pass + ${pos} fail） ===`);
 
   if (dry) {
     // 干跑启发式桩：详细且包含多步推理关键词的判 pass，验证统计管道
@@ -74,7 +76,7 @@ async function judgeCmd(dry: boolean, llm?: LlmConfig): Promise<void> {
 
   const cfg = llm ?? (await resolveLlm());
   const t0 = Date.now();
-  const r = await runJudgeValidation(cfg, samples);
+  const r = await runJudgeValidation(cfg, samples, { productionMode });
   const dt = Math.round((Date.now() - t0) / 1000);
 
   console.log(`  混淆矩阵（${dt}s）: tp=${r.confusion.tp} fp=${r.confusion.fp} fn=${r.confusion.fn} tn=${r.confusion.tn}`);
@@ -160,7 +162,7 @@ async function agentCmd(dry: boolean, llm?: LlmConfig): Promise<void> {
 if (cmd === "self-check") {
   selfCheck();
 } else if (cmd === "judge") {
-  await judgeCmd(dryRun);
+  await judgeCmd(dryRun, undefined, prodMode);
 } else if (cmd === "router") {
   await routerCmd(dryRun);
 } else if (cmd === "agent") {
@@ -169,9 +171,9 @@ if (cmd === "self-check") {
   selfCheck();
   console.log();
   const llm = dryRun ? undefined : await resolveLlm();
-  await judgeCmd(dryRun, llm);
+  await judgeCmd(dryRun, llm, prodMode);
   await routerCmd(dryRun, llm);
   await agentCmd(dryRun, llm);
 } else {
-  console.log("用法: node --experimental-strip-types eval/run.ts <self-check | judge | router | agent | all> [--dry-run]");
+  console.log("用法: node --experimental-strip-types eval/run.ts <self-check | judge | router | agent | all> [--dry-run] [--prod]");
 }

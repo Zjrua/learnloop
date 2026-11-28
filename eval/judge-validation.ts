@@ -277,12 +277,22 @@ export type JudgeValResult = {
   }[];
 };
 
+export type JudgeValOptions = {
+  readonly concurrency?: number;
+  /** 生产条件模式：不传专家参考答案，复现真实原子库（67/67 个 feynman/derivation 原子无 check.answer，reference 回退到 prompt）。 */
+  readonly productionMode?: boolean;
+};
+
 /** 跑 judge 验证：经真实 runCheck（确保 derivation 前缀等完整生效），按输入顺序汇总结果。 */
 export async function runJudgeValidation(
   llm: LlmConfig,
   samples: readonly ValSample[] = buildValidationSet(),
-  concurrency = 4,
+  concurrencyOrOpts: number | JudgeValOptions = 4,
 ): Promise<JudgeValResult> {
+  const opts: JudgeValOptions =
+    typeof concurrencyOrOpts === "number" ? { concurrency: concurrencyOrOpts } : concurrencyOrOpts;
+  const concurrency = opts.concurrency ?? 4;
+  const productionMode = opts.productionMode === true;
   const outcomes = new Array<Awaited<ReturnType<typeof runCheck>>>(samples.length);
   let cursor = 0;
   const worker = async (): Promise<void> => {
@@ -295,7 +305,10 @@ export async function runJudgeValidation(
         id: `ka/${s.topic}`,
         title: s.topic,
         kind: type === "derivation" ? "derivation" : "concept",
-        check: { type, prompt: s.question, answer: s.reference },
+        check:
+          productionMode && type !== "quiz"
+            ? { type, prompt: s.question }
+            : { type, prompt: s.question, answer: s.reference },
       });
       outcomes[idx] = await runCheck(atom, {
         cwd: process.cwd(),

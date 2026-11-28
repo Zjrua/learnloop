@@ -3,6 +3,8 @@
 // 用法: node scripts/remove-evidence.mts <slug> <ISO日期> [--state learning|done]
 // 状态默认保持不变（历史导入是「单次通过即 done」语义，重放连续2次规则会错误降级）；
 // 确需重算时用 --state 显式指定。
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { createSession } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Workspace, MasteryDoc } from "@learnloop/durable";
@@ -17,7 +19,7 @@ if (!slug || !at || (forcedState && forcedState !== "learning" && forcedState !=
   process.exit(1);
 }
 const atomId = slug.startsWith("ka/") ? slug : `ka/${slug}`;
-const db = `${process.env.HOME}/.learnloop/learnloop.sqlite`;
+const db = join(homedir(), ".learnloop", "learnloop.sqlite");
 const session = createSession(await openNodeSqliteStorage(db));
 const ws = await Workspace.open(session, BACKGROUND_CONTEXT);
 const rec = (await ws.mastery())[atomId];
