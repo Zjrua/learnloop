@@ -112,6 +112,50 @@ describe("本地单写者代理（startWriteBridge + openWritableWorkspace）", 
     await remote.setRhythm({ mode: "auto", dailyCap: 5 });
     expect(await remote.rhythm()).toMatchObject({ mode: "auto", dailyCap: 5 });
 
+    await remote.setTutorSession("thread:rpc", {
+      atomId: "ka/a",
+      startedAt: 1_700_000_000_000,
+      history: [{ role: "user", content: "讲一下重点" }],
+      summary: "首轮摘要",
+      summarizedCount: 1,
+    });
+    expect((await ws.tutorMemory())["thread:rpc"]?.active).toEqual({
+      atomId: "ka/a",
+      startedAt: 1_700_000_000_000,
+      history: [{ role: "user", content: "讲一下重点" }],
+      summary: "首轮摘要",
+      summarizedCount: 1,
+    });
+    // 经 JSON-RPC 传 undefined（序列化为 null）也能正确清掉 active
+    await remote.setTutorSession("thread:rpc", undefined);
+    expect((await ws.tutorMemory())["thread:rpc"]?.active).toBeUndefined();
+    expect((await ws.tutorMemory())["thread:rpc"]?.atomId).toBe("ka/a");
+
+    await remote.recordInterestSignal({
+      id: "rpc-sig",
+      at: "2026-11-28T05:00:00.000Z",
+      source: "tutor",
+      summary: "边界条件总漏判",
+      relatedAtomId: "ka/a",
+      tags: ["algo"],
+    });
+    expect(await remote.interest()).toEqual({
+      tagWeights: { algo: { weight: 1, updatedAt: "2026-11-28T05:00:00.000Z" } },
+      weaknessSignals: [
+        {
+          id: "rpc-sig",
+          at: "2026-11-28T05:00:00.000Z",
+          source: "tutor",
+          summary: "边界条件总漏判",
+          relatedAtomId: "ka/a",
+          tags: ["algo"],
+          status: "open",
+        },
+      ],
+    });
+    await remote.resolveInterest("ka/a");
+    expect((await remote.interest()).weaknessSignals[0]?.status).toBe("resolved");
+
     const convId = await remote.newConversation();
     const entryId = await remote.appendEntry(convId, "turn", [{ role: "user", content: "hi" }]);
     expect(convId).toBeGreaterThan(0);

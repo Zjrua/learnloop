@@ -3,7 +3,22 @@ import { readFileSync } from "node:fs";
 import { MemoryStorage, createSession } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { localDate } from "@learnloop/core";
-import { ALL_DOCS, MasteryDoc, OutboxDoc, RhythmDoc, ThreadRouteDoc, TutorDoc, UnjudgedDoc, Workspace } from "../src/workspace.ts";
+import {
+  ALL_DOCS,
+  INTEREST_SIGNAL_LIMIT,
+  InterestDoc,
+  MasteryDoc,
+  OutboxDoc,
+  RhythmDoc,
+  TUTOR_HISTORY_LIMIT,
+  ThreadRouteDoc,
+  TutorDoc,
+  UnjudgedDoc,
+  Workspace,
+  commitAsked,
+  commitSettled,
+  commitTutorSession,
+} from "../src/workspace.ts";
 
 const ctx = BACKGROUND_CONTEXT;
 
@@ -194,9 +209,252 @@ describe("ALL_DOCS 与 ensureDocs", () => {
       (await w.session.snapshot(ThreadRouteDoc, ctx)) !== undefined,
       (await w.session.snapshot(OutboxDoc, ctx)) !== undefined,
       (await w.session.snapshot(TutorDoc, ctx)) !== undefined,
+      (await w.session.snapshot(InterestDoc, ctx)) !== undefined,
     ];
     expect(await defined()).toEqual(ALL_DOCS.map(() => true));
     expect((await w.mastery())["ka/a"]?.evidence).toHaveLength(1);
+    await w.close();
+  });
+});
+
+describe("TutorDoc 多轮陪学会话持久化（保持 v1 兼容）", () => {
+  it("无既有记录时创建 { atomId, askedAt: '' } 并保留 active；history 截断至 TUTOR_HISTORY_LIMIT", async () => {
+    const w = await openWorkspace();
+    expect(TutorDoc.definition.version).toBe(1);
+
+    const turns = Array.from({ length: TUTOR_HISTORY_LIMIT + 5 }, (_, i) => ({
+      role: (i % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
+      content: `turn-${i}`,
+    }));
+    await w.setTutorSession("thread:study-only", {
+      atomId: "ka/a",
+      startedAt: 1_700_000_000_000,
+      history: turns,
+      summary: "前几轮摘要",
+      summarizedCount: 4,
+    });
+
+    const mem = (await w.tutorMemory())["thread:study-only"];
+    expect(mem).toMatchObject({
+      atomId: "ka/a",
+      askedAt: "",
+      active: {
+        atomId: "ka/a",
+        startedAt: 1_700_000_000_000,
+        summary: "前几轮摘要",
+        summarizedCount: 4,
+      },
+    });
+    expect(mem?.active?.history).toHaveLength(TUTOR_HISTORY_LIMIT);
+    expect(mem?.active?.history[0]?.content).toBe("turn-5");
+    expect(mem?.active?.history.at(-1)?.content).toBe(`turn-${TUTOR_HISTORY_LIMIT + 4}`);
+    await w.close();
+  });
+
+  it("已有出题/作答/判分记录时，setTutorSession 保留原字段，传 undefined 仅清 active；新出题自然清掉 active", async () => {
+    const w = await openWorkspace();
+    await w.session.commit(async (tx) => {
+      await commitAsked(tx, "thread:1", "ka/a", "2026-11-28T01:00:00.000Z");
+      await commitSettled(
+        tx,
+        "thread:1",
+        { answer: "我的答案", verdict: "fail", feedback: "缺关键步骤" },
+        "2026-11-28T01:05:00.000Z",
+      );
+      await commitTutorSession(tx, "thread:1", {
+        atomId: "ka/a",
+        startedAt: 1000,
+        history: [{ role: "assistant", content: "我们拆一下" }],
+        summarizedCount: 0,
+      });
+    }, ctx);
+
+    let mem = (await w.tutorMemory())["thread:1"];
+    expect(mem?.askedAt).toBe("2026-11-28T01:00:00.000Z");
+    expect(mem?.answer).toBe("我的答案");
+    expect(mem?.verdict).toBe("fail");
+    expect(mem?.feedback).toBe("缺关键步骤");
+    expect(mem?.settledAt).toBe("2026-11-28T01:05:00.000Z");
+    expect(mem?.active?.history).toEqual([{ role: "assistant", content: "我们拆一下" }]);
+
+    // 清除 active：原出题/判分记录完整保留
+    await w.setTutorSession("thread:1", undefined);
+    mem = (await w.tutorMemory())["thread:1"];
+    expect(mem?.active).toBeUndefined();
+    expect(mem?.answer).toBe("我的答案");
+    expect(mem?.feedback).toBe("缺关键步骤");
+
+    // 清除不存在的话题不报错、不造空记录
+    await w.setTutorSession("thread:missing", undefined);
+    expect((await w.tutorMemory())["thread:missing"]).toBeUndefined();
+
+    // 再次写入 active 后出新题：commitAsked 覆盖整条，自然清掉 active
+    await w.setTutorSession("thread:1", {
+      atomId: "ka/a",
+      startedAt: 2000,
+      history: [{ role: "user", content: "再讲讲" }],
+      summarizedCount: 0,
+    });
+    await w.session.commit((tx) => commitAsked(tx, "thread:1", "ka/b", "2026-11-28T02:00:00.000Z"), ctx);
+    mem = (await w.tutorMemory())["thread:1"];
+    expect(mem).toEqual({ atomId: "ka/b", askedAt: "2026-11-28T02:00:00.000Z" });
+    await w.close();
+  });
+});
+
+describe("InterestDoc 盲区信号与标签权重", () => {
+  it("记录信号会累加 tagWeights，同 relatedAtomId 或同归一化 summary 的 open 信号原地去重刷新", async () => {
+    const w = await openWorkspace();
+    expect(await w.interest()).toEqual({ tagWeights: {}, weaknessSignals: [] });
+
+    await w.recordInterestSignal({
+      id: "sig-1",
+      at: "2026-11-28T01:00:00.000Z",
+      source: "tutor",
+      summary: "  Softmax 数值稳定性  ",
+      relatedAtomId: "ka/ml-softmax",
+      tags: ["ml", "math", "ml"],
+    });
+    await w.recordInterestSignal({
+      id: "sig-2",
+      at: "2026-11-28T02:00:00.000Z",
+      source: "check-fail",
+      summary: "减去最大值后仍漏了 log-sum-exp",
+      relatedAtomId: "ka/ml-softmax",
+      tags: ["ml", "numerical"],
+    });
+
+    let interest = await w.interest();
+    expect(interest.weaknessSignals).toHaveLength(1);
+    expect(interest.weaknessSignals[0]).toEqual({
+      id: "sig-1",
+      at: "2026-11-28T02:00:00.000Z",
+      source: "check-fail",
+      summary: "减去最大值后仍漏了 log-sum-exp",
+      relatedAtomId: "ka/ml-softmax",
+      tags: ["ml", "math", "numerical"],
+      status: "open",
+    });
+    expect(interest.tagWeights).toEqual({
+      ml: { weight: 2, updatedAt: "2026-11-28T02:00:00.000Z" },
+      math: { weight: 1, updatedAt: "2026-11-28T01:00:00.000Z" },
+      numerical: { weight: 1, updatedAt: "2026-11-28T02:00:00.000Z" },
+    });
+
+    // 无 relatedAtomId 时按归一化 summary 去重刷新
+    await w.recordInterestSignal({
+      id: "sig-chat-1",
+      at: "2026-11-28T03:00:00.000Z",
+      source: "chat",
+      summary: "KV   Cache  显存估算",
+      tags: ["arch"],
+    });
+    await w.recordInterestSignal({
+      id: "sig-chat-2",
+      at: "2026-11-28T04:00:00.000Z",
+      source: "chat",
+      summary: "kv cache 显存估算",
+      relatedAtomId: "ka/arch-kv-cache",
+      tags: ["inference"],
+    });
+
+    interest = await w.interest();
+    expect(interest.weaknessSignals).toHaveLength(2);
+    expect(interest.weaknessSignals[1]).toEqual({
+      id: "sig-chat-1",
+      at: "2026-11-28T04:00:00.000Z",
+      source: "chat",
+      summary: "kv cache 显存估算",
+      relatedAtomId: "ka/arch-kv-cache",
+      tags: ["arch", "inference"],
+      status: "open",
+    });
+    await w.close();
+  });
+
+  it("recordEvidence(pass) 自动消解对应原子的 open 盲区信号；fail 不消解；resolved 后同原子新信号另起一条", async () => {
+    const w = await openWorkspace();
+    await w.recordInterestSignal({
+      id: "s-a",
+      at: "2026-11-28T01:00:00.000Z",
+      source: "check-fail",
+      summary: "a 没讲清",
+      relatedAtomId: "ka/a",
+      tags: ["ml"],
+    });
+    await w.recordInterestSignal({
+      id: "s-b",
+      at: "2026-11-28T01:00:00.000Z",
+      source: "tutor",
+      summary: "b 没讲清",
+      relatedAtomId: "ka/b",
+      tags: ["eval"],
+    });
+
+    // fail 不消解
+    await w.recordEvidence("ka/a", "feynman", false, "还是不对", "2026-11-28");
+    expect((await w.interest()).weaknessSignals.find((s) => s.id === "s-a")?.status).toBe("open");
+
+    // pass 自动消解 ka/a，不影响 ka/b
+    await w.recordEvidence("ka/a", "feynman", true, "讲清楚了", "2026-11-29");
+    let signals = (await w.interest()).weaknessSignals;
+    expect(signals.find((s) => s.id === "s-a")?.status).toBe("resolved");
+    expect(signals.find((s) => s.id === "s-b")?.status).toBe("open");
+
+    // 显式 resolveInterest 消解 ka/b
+    await w.resolveInterest("ka/b");
+    expect((await w.interest()).weaknessSignals.find((s) => s.id === "s-b")?.status).toBe("resolved");
+
+    // resolved 后同原子再次出现问题，新增 open 信号而不复活旧 resolved 记录
+    await w.recordInterestSignal({
+      id: "s-a-2",
+      at: "2026-11-30T01:00:00.000Z",
+      source: "tutor",
+      summary: "a 新盲区",
+      relatedAtomId: "ka/a",
+      tags: ["ml"],
+    });
+    signals = (await w.interest()).weaknessSignals;
+    expect(signals.filter((s) => s.relatedAtomId === "ka/a")).toHaveLength(2);
+    expect(signals.find((s) => s.id === "s-a")?.status).toBe("resolved");
+    expect(signals.find((s) => s.id === "s-a-2")?.status).toBe("open");
+    await w.close();
+  });
+
+  it("盲区信号受 INTEREST_SIGNAL_LIMIT 封顶，超限时优先淘汰最旧的 resolved 条目", async () => {
+    const w = await openWorkspace();
+    // 先写入 1 条 open 和 1 条 resolved，再灌满超过上限的 open 信号
+    await w.recordInterestSignal({
+      id: "early-open",
+      at: "2026-11-01T00:00:00.000Z",
+      source: "chat",
+      summary: "early-open",
+    });
+    await w.recordInterestSignal({
+      id: "early-resolved",
+      at: "2026-11-01T00:01:00.000Z",
+      source: "check-fail",
+      summary: "early-resolved",
+      relatedAtomId: "ka/resolved",
+    });
+    await w.resolveInterest("ka/resolved");
+
+    for (let i = 0; i < INTEREST_SIGNAL_LIMIT; i++) {
+      await w.recordInterestSignal({
+        id: `bulk-${i}`,
+        at: `2026-11-02T00:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}.000Z`,
+        source: "chat",
+        summary: `bulk-summary-${i}`,
+      });
+    }
+
+    const signals = (await w.interest()).weaknessSignals;
+    expect(signals).toHaveLength(INTEREST_SIGNAL_LIMIT);
+    // resolved 先被淘汰，接着才淘汰最旧的 open（early-open），全部保留最新的 INTEREST_SIGNAL_LIMIT 条
+    expect(signals.some((s) => s.id === "early-resolved")).toBe(false);
+    expect(signals.some((s) => s.id === "early-open")).toBe(false);
+    expect(signals[0]?.id).toBe("bulk-0");
+    expect(signals.at(-1)?.id).toBe(`bulk-${INTEREST_SIGNAL_LIMIT - 1}`);
     await w.close();
   });
 });

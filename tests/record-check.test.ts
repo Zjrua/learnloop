@@ -62,7 +62,24 @@ describe("scripts/record-check.mts", () => {
   it("auto 模式：pass 落证据；unavailable 记 UnjudgedDoc 且不破坏原有连胜计数", async () => {
     const ws = await Workspace.open(createSession(new MemoryStorage()), BACKGROUND_CONTEXT);
     // 借一个不真关的代理让 executeRecordCheck 结束后还能继续断言
-    const nonClosing = { ...ws, mastery: () => ws.mastery(), unjudged: () => ws.unjudged(), rhythm: () => ws.rhythm(), setRhythm: ws.setRhythm.bind(ws), recordEvidence: ws.recordEvidence.bind(ws), recordUnjudged: ws.recordUnjudged.bind(ws), removeEvidence: ws.removeEvidence.bind(ws), setState: ws.setState.bind(ws), newConversation: ws.newConversation.bind(ws), appendEntry: ws.appendEntry.bind(ws), close: async () => {} };
+    const nonClosing = {
+      ...ws,
+      mastery: () => ws.mastery(),
+      unjudged: () => ws.unjudged(),
+      rhythm: () => ws.rhythm(),
+      setRhythm: ws.setRhythm.bind(ws),
+      interest: () => ws.interest(),
+      recordInterestSignal: ws.recordInterestSignal.bind(ws),
+      resolveInterest: ws.resolveInterest.bind(ws),
+      setTutorSession: ws.setTutorSession.bind(ws),
+      recordEvidence: ws.recordEvidence.bind(ws),
+      recordUnjudged: ws.recordUnjudged.bind(ws),
+      removeEvidence: ws.removeEvidence.bind(ws),
+      setState: ws.setState.bind(ws),
+      newConversation: ws.newConversation.bind(ws),
+      appendEntry: ws.appendEntry.bind(ws),
+      close: async () => {},
+    };
 
     const out1 = await executeRecordCheck(parseRecordCheckArgs(["ext-a", "pass", "第一次", "--mode", "auto"]), atom, async () => nonClosing);
     expect(out1).toContain("已记录 ka/ext-a pass");

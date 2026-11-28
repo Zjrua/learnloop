@@ -8,6 +8,7 @@
  *   - 未判定项 / 节奏 / 话题路由 / 发件箱 = 全库各一份的 session doc
  */
 
+import { randomUUID } from "node:crypto";
 // chord 1.6 起根入口不再转出 context 子模块（pi-durable 自身也从这里引）
 import type { Context } from "@earendil-works/chord/context";
 import type { ConversationId, EntryId, Session, Tx } from "@earendil-works/pi-durable";
@@ -209,17 +210,37 @@ export const OutboxDoc = defineDoc<OutboxValue>({
   initial: (): OutboxValue => ({ items: [] }),
 });
 
+/** 陪学多轮对话中的一轮消息（可变 JSON 形态）。 */
+export type TutorTurn = {
+  role: "user" | "assistant";
+  content: string;
+};
+
+export const TUTOR_HISTORY_LIMIT = 24;
+
+/** 持久化在 TutorDoc 中的进行中多轮陪学会话状态。 */
+export type TutorSessionState = {
+  atomId: string;
+  startedAt: number; // ms from nowMs()
+  history: TutorTurn[]; // cap TUTOR_HISTORY_LIMIT (24)
+  summary?: string;
+  summarizedCount: number;
+};
+
 /** 话题上最近一道题的情况（TutorDoc）：陪学拿它当上下文——学生说「讲讲这一块」时说的是哪块、
- *  他刚才怎么答的、判分给了什么反馈。题目了结之后话题绑定就解开了，所以另存一份。 */
+ *  他刚才怎么答的、判分给了什么反馈。题目了结之后话题绑定就解开了，所以另存一份。
+ *  注意：保持 version: 1 以向后兼容既有库中的记录（active 为可选字段）。 */
 export type TutorMemory = {
   atomId: string;
-  askedAt: string; // ISO 时间戳
+  askedAt: string; // ISO 时间戳；未先出题直接开启陪学时为 ""
   /** 学生最近的作答与判定（答过才有） */
   answer?: string;
   verdict?: "pass" | "fail" | "unavailable";
   feedback?: string;
   /** 了结的时刻 */
   settledAt?: string;
+  /** 进行中的多轮陪学上下文 */
+  active?: TutorSessionState;
 };
 
 export type TutorValue = { [threadKey: string]: TutorMemory };
@@ -232,11 +253,70 @@ export const TutorDoc = defineDoc<TutorValue>({
   initial: (): TutorValue => ({}),
 });
 
+/** 兴趣/盲区标签权重（InterestDoc）。 */
+export type TagWeight = {
+  weight: number;
+  updatedAt: string; // ISO 时间戳
+};
+
+export type WeaknessSignalSource = "chat" | "tutor" | "check-fail";
+
+/** 从日常问答、陪学追问或检验失败中捕获的盲区信号。 */
+export type WeaknessSignal = {
+  id: string;
+  at: string; // ISO 时间戳
+  source: WeaknessSignalSource;
+  summary: string;
+  relatedAtomId?: string;
+  tags: string[]; // mutable JSON array for defineDoc
+  status: "open" | "resolved";
+};
+
+export type InterestValue = {
+  tagWeights: { [tag: string]: TagWeight };
+  weaknessSignals: WeaknessSignal[];
+};
+
+export const INTEREST_SIGNAL_LIMIT = 100;
+
+/** 每次返回一份新的：文档是可变 JSON，不能让初始值共享同一个对象。 */
+export function defaultInterest(): InterestValue {
+  return { tagWeights: {}, weaknessSignals: [] };
+}
+
+export const InterestDoc = defineDoc<InterestValue>({
+  kind: "learnloop.interest",
+  version: 1,
+  scope: "session",
+  checkpointWhen: () => false,
+  initial: (): InterestValue => defaultInterest(),
+});
+
+/** 写入盲区/兴趣信号时的入参。 */
+export type InterestSignalInput = {
+  readonly id?: string;
+  readonly at?: string; // ISO 时间戳；daemon 中传 nowMs() 转换的 ISO 字符串
+  readonly source: WeaknessSignalSource;
+  readonly summary: string;
+  readonly relatedAtomId?: string;
+  readonly tags?: readonly string[];
+  /** 每个 tag 累加的权重增量（默认 1） */
+  readonly weightDelta?: number;
+};
+
 /** learnloop 自己的 session 文档，一共这几种。daemon 启动时一次建齐（`Workspace.ensureDocs`）：
  *  库不是 daemon 独占的，终端里的命令也会用；谁第一个用到一种文档，谁就替它新建一条持久化记录。
  *  daemon 长开着的时候由终端那边来建，daemon 手里的 id 计数器就会落后（见 daemon 包的 shared-db.ts）。
  *  新增一种文档必须登记在这里——有测试对着源码数 defineDoc 的个数。 */
-export const ALL_DOCS = [MasteryDoc, UnjudgedDoc, RhythmDoc, ThreadRouteDoc, OutboxDoc, TutorDoc] as const;
+export const ALL_DOCS = [
+  MasteryDoc,
+  UnjudgedDoc,
+  RhythmDoc,
+  ThreadRouteDoc,
+  OutboxDoc,
+  TutorDoc,
+  InterestDoc,
+] as const;
 
 /** 出题时记下：这个话题在问哪道题。与题目写进发件箱在同一个 commit 里。 */
 export async function commitAsked(tx: Tx, threadKey: string, atomId: string, at: string): Promise<void> {
@@ -254,6 +334,150 @@ export async function commitSettled(
   const prev = doc[threadKey];
   if (prev === undefined) return;
   doc[threadKey] = { ...prev, ...settled, settledAt: at };
+}
+
+/** 持久化或清除某个话题进行中的多轮陪学会话，保留既有的出题/作答/判分上下文。 */
+export async function commitTutorSession(
+  tx: Tx,
+  threadKey: string,
+  active: TutorSessionState | undefined,
+): Promise<void> {
+  const doc = await tx.doc(TutorDoc);
+  const prev = doc[threadKey];
+  if (active === undefined) {
+    if (prev === undefined || prev.active === undefined) return;
+    delete prev.active;
+    return;
+  }
+  const normalized: TutorSessionState = {
+    atomId: active.atomId,
+    startedAt: active.startedAt,
+    history: active.history.slice(-TUTOR_HISTORY_LIMIT).map((turn) => ({
+      role: turn.role,
+      content: turn.content,
+    })),
+    ...(active.summary === undefined ? {} : { summary: active.summary }),
+    summarizedCount: active.summarizedCount,
+  };
+  if (prev === undefined) {
+    doc[threadKey] = { atomId: normalized.atomId, askedAt: "", active: normalized };
+  } else {
+    doc[threadKey] = {
+      ...prev,
+      ...(prev.askedAt === "" ? { atomId: normalized.atomId } : {}),
+      active: normalized,
+    };
+  }
+}
+
+function normalizeSignalSummary(summary: string): string {
+  return summary.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function uniqueTags(raw: readonly string[] | undefined): string[] {
+  const result: string[] = [];
+  for (const item of raw ?? []) {
+    const tag = item.trim();
+    if (tag !== "" && !result.includes(tag)) result.push(tag);
+  }
+  return result;
+}
+
+/** 记录或刷新一条盲区信号，并按标签累加兴趣/盲区权重。
+ *  同一 relatedAtomId 或相同归一化 summary 的未解决信号会原地去重刷新并移至末尾；
+ *  总条数超过 INTEREST_SIGNAL_LIMIT 时优先淘汰最旧的 resolved 条目，再淘汰最旧的 open 条目。 */
+export async function commitInterestSignal(tx: Tx, input: InterestSignalInput): Promise<void> {
+  const doc = await tx.doc(InterestDoc);
+  const at = input.at ?? new Date().toISOString();
+  const tags = uniqueTags(input.tags);
+  const delta = input.weightDelta ?? 1;
+  if (Number.isFinite(delta) && delta !== 0) {
+    for (const tag of tags) {
+      const prev = doc.tagWeights[tag];
+      doc.tagWeights[tag] = {
+        weight: Math.max(0, (prev?.weight ?? 0) + delta),
+        updatedAt: at,
+      };
+    }
+  }
+
+  const summary = input.summary.trim();
+  if (summary === "") return;
+
+  const normSummary = normalizeSignalSummary(summary);
+  let matchIdx = -1;
+  if (input.relatedAtomId !== undefined) {
+    for (let i = doc.weaknessSignals.length - 1; i >= 0; i--) {
+      const existing = doc.weaknessSignals[i]!;
+      if (existing.status === "open" && existing.relatedAtomId === input.relatedAtomId) {
+        matchIdx = i;
+        break;
+      }
+    }
+  }
+  if (matchIdx < 0) {
+    for (let i = doc.weaknessSignals.length - 1; i >= 0; i--) {
+      const existing = doc.weaknessSignals[i]!;
+      if (existing.status !== "open") continue;
+      const sameSummary = normalizeSignalSummary(existing.summary) === normSummary;
+      const atomCompatible =
+        input.relatedAtomId === undefined ||
+        existing.relatedAtomId === undefined ||
+        existing.relatedAtomId === input.relatedAtomId;
+      if (sameSummary && atomCompatible) {
+        matchIdx = i;
+        break;
+      }
+    }
+  }
+
+  if (matchIdx >= 0) {
+    const prev = doc.weaknessSignals[matchIdx]!;
+    const mergedTags = uniqueTags([...prev.tags, ...tags]);
+    const relatedAtomId = input.relatedAtomId ?? prev.relatedAtomId;
+    const refreshed: WeaknessSignal = {
+      id: prev.id,
+      at,
+      source: input.source,
+      summary,
+      ...(relatedAtomId === undefined ? {} : { relatedAtomId }),
+      tags: mergedTags,
+      status: "open",
+    };
+    doc.weaknessSignals.splice(matchIdx, 1);
+    doc.weaknessSignals.push(refreshed);
+  } else {
+    const created: WeaknessSignal = {
+      id: input.id ?? randomUUID(),
+      at,
+      source: input.source,
+      summary,
+      ...(input.relatedAtomId === undefined ? {} : { relatedAtomId: input.relatedAtomId }),
+      tags,
+      status: "open",
+    };
+    doc.weaknessSignals.push(created);
+  }
+
+  while (doc.weaknessSignals.length > INTEREST_SIGNAL_LIMIT) {
+    const resolvedIdx = doc.weaknessSignals.findIndex((s) => s.status === "resolved");
+    if (resolvedIdx >= 0) {
+      doc.weaknessSignals.splice(resolvedIdx, 1);
+    } else {
+      doc.weaknessSignals.shift();
+    }
+  }
+}
+
+/** 将指定原子的全部未解决盲区信号标记为 resolved。 */
+export async function commitResolveInterest(tx: Tx, atomId: string): Promise<void> {
+  const doc = await tx.doc(InterestDoc);
+  for (let i = 0; i < doc.weaknessSignals.length; i++) {
+    const sig = doc.weaknessSignals[i]!;
+    if (sig.status === "open" && sig.relatedAtomId === atomId) {
+      sig.status = "resolved";
+    }
+  }
 }
 
 /** 去掉某原子下与 check 同类型的未判定条目；清空后返回 undefined（文档里不留空数组）。 */
@@ -307,6 +531,11 @@ export async function commitEvidence(
   const pending = withoutCheck(u[atomId], check);
   if (pending === undefined) delete u[atomId];
   else u[atomId] = pending;
+
+  // 检验通过后自动消解该原子的未解决盲区信号
+  if (passed) {
+    await commitResolveInterest(tx, atomId);
+  }
 }
 
 /** 在一个事务里登记一次判分故障（没有产生判定，不是证据）。 */
@@ -344,6 +573,10 @@ export type WorkspaceClient = {
   unjudged(): Promise<UnjudgedValue>;
   rhythm(): Promise<RhythmValue>;
   setRhythm(patch: RhythmPatch): Promise<void>;
+  interest(): Promise<InterestValue>;
+  recordInterestSignal(input: InterestSignalInput): Promise<void>;
+  resolveInterest(atomId: string): Promise<void>;
+  setTutorSession(threadKey: string, active: TutorSessionState | undefined): Promise<void>;
   recordEvidence(atomId: string, check: CheckType, passed: boolean, note?: string, at?: string): Promise<void>;
   recordUnjudged(atomId: string, check: string, reason: UnavailableReason, detail: string, at?: string): Promise<void>;
   removeEvidence(atomId: string, at: string, forcedState?: "learning" | "done"): Promise<RemoveEvidenceResult | undefined>;
@@ -391,6 +624,25 @@ export class Workspace implements WorkspaceClient {
   /** 回读某个 entry 时点的 mastery（用于「上周我会什么」类查询）。 */
   async masteryAsOf(entryId: EntryId): Promise<MasteryValue> {
     return (await this.session.snapshotAsOf(MasteryDoc, this.rootConversationId, entryId, this.#ctx)) ?? {};
+  }
+
+  /** 根会话里的全部 entry id（升序），用于配合 masteryAsOf 回放历史快照。 */
+  async rootEntryIds(): Promise<readonly EntryId[]> {
+    return this.session.commit(async (tx) => {
+      const ids: EntryId[] = [];
+      let cursor: Parameters<Tx["scanEntries"]>[2];
+      while (true) {
+        const page = await tx.scanEntries(
+          { conversationId: this.rootConversationId, order: "ascending" },
+          200,
+          cursor,
+        );
+        for (const item of page.items) ids.push(item.id);
+        if (page.next === undefined) break;
+        cursor = page.next;
+      }
+      return ids;
+    }, this.#ctx);
   }
 
   /** 读当前未判定项（键 = atom id；不存在返回空对象）。 */
@@ -516,6 +768,7 @@ export class Workspace implements WorkspaceClient {
         await tx.doc(ThreadRouteDoc);
         await tx.doc(OutboxDoc);
         await tx.doc(TutorDoc);
+        await tx.doc(InterestDoc);
       },
       this.#ctx,
     );
@@ -524,6 +777,26 @@ export class Workspace implements WorkspaceClient {
   /** 每个话题上最近一道题的情况（陪学的上下文）。 */
   async tutorMemory(): Promise<TutorValue> {
     return (await this.session.snapshot(TutorDoc, this.#ctx)) ?? {};
+  }
+
+  /** 持久化或清除某个话题进行中的多轮陪学会话。 */
+  async setTutorSession(threadKey: string, active: TutorSessionState | undefined): Promise<void> {
+    await this.session.commit((tx) => commitTutorSession(tx, threadKey, active), this.#ctx);
+  }
+
+  /** 读兴趣标签权重与盲区信号（未写过返回默认空结构）。 */
+  async interest(): Promise<InterestValue> {
+    return (await this.session.snapshot(InterestDoc, this.#ctx)) ?? defaultInterest();
+  }
+
+  /** 记录或刷新一条盲区/兴趣信号。 */
+  async recordInterestSignal(input: InterestSignalInput): Promise<void> {
+    await this.session.commit((tx) => commitInterestSignal(tx, input), this.#ctx);
+  }
+
+  /** 消解指定原子的全部未解决盲区信号。 */
+  async resolveInterest(atomId: string): Promise<void> {
+    await this.session.commit((tx) => commitResolveInterest(tx, atomId), this.#ctx);
   }
 
   async close(): Promise<void> {

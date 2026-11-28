@@ -19,10 +19,13 @@ import { createSession, type ConversationId, type EntryId } from "@earendil-work
 import type { CheckType, UnavailableReason } from "@learnloop/core";
 import {
   Workspace,
+  type InterestSignalInput,
+  type InterestValue,
   type MasteryValue,
   type RemoveEvidenceResult,
   type RhythmPatch,
   type RhythmValue,
+  type TutorSessionState,
   type UnjudgedValue,
   type WorkspaceClient,
 } from "./workspace.ts";
@@ -136,6 +139,10 @@ type RpcMethod =
   | "unjudged"
   | "rhythm"
   | "setRhythm"
+  | "interest"
+  | "recordInterestSignal"
+  | "resolveInterest"
+  | "setTutorSession"
   | "recordEvidence"
   | "recordUnjudged"
   | "removeEvidence"
@@ -185,6 +192,17 @@ async function dispatchRpc(workspace: WorkspaceClient, req: RpcRequest): Promise
       return workspace.rhythm();
     case "setRhythm":
       return workspace.setRhythm(a[0] as RhythmPatch);
+    case "interest":
+      return workspace.interest();
+    case "recordInterestSignal":
+      return workspace.recordInterestSignal(a[0] as InterestSignalInput);
+    case "resolveInterest":
+      return workspace.resolveInterest(a[0] as string);
+    case "setTutorSession":
+      return workspace.setTutorSession(
+        a[0] as string,
+        a[1] === null || a[1] === undefined ? undefined : (a[1] as TutorSessionState),
+      );
     case "recordEvidence":
       return workspace.recordEvidence(
         a[0] as string,
@@ -336,6 +354,16 @@ export function createRemoteWorkspace(
     rhythm: () => call<RhythmValue>("rhythm"),
     setRhythm: async (patch) => {
       await call<null>("setRhythm", patch);
+    },
+    interest: () => call<InterestValue>("interest"),
+    recordInterestSignal: async (input) => {
+      await call<null>("recordInterestSignal", input);
+    },
+    resolveInterest: async (atomId) => {
+      await call<null>("resolveInterest", atomId);
+    },
+    setTutorSession: async (threadKey, active) => {
+      await call<null>("setTutorSession", threadKey, active ?? null);
     },
     recordEvidence: async (atomId, check, passed, note, at) => {
       await call<null>("recordEvidence", atomId, check, passed, note, at);
