@@ -39,6 +39,9 @@
 
 ## 1. 项目现状与设计基石（M1–M5 已落地基线与 M6/M7 纪律）
 
+> [!NOTE]
+> **§1–§4 为 2026-11-17 初版 v3.0 调研与设计稿**，保留作架构演进背景参考。其中关于 `packages/deepseek` / `packages/feishu` / `packages/server` / `packages/web`、`createSession(..., { readOnly: true })`、`Harness.root()` 及 `RhythmDoc.pendingUnavailable` 的早期设想**已在落地中被纠偏**——当前实际拓扑、约束与里程碑排期一律以文首 **v3.1 对齐说明**、下文 **§5** 及 [AGENTS.md](../AGENTS.md) 为准。
+
 LearnLoop 重构自早期 `adaptive-learning-agent`，目前 **M1–M5 已全部交付，基座已升级至 `@earendil-works/pi-durable@1.5.0` 与 `@earendil-works/chord@1.5.0`**。
 
 ### 1.1 现有包结构与已实现能力
@@ -377,23 +380,23 @@ learnloop desktop                              # 启动 Electron 桌面应用
 
 ### M8：飞书常驻协调与注意力门禁（🚧 进行中）
 - **已落地**：`learnloop daemon`（Router 两阶段准入、学练分离、`MicroCheck` 与 `Scheduler` durable tasks、事务性 `OutboxDoc`、`observe → auto` 影子推演、共享库单实例锁与 id 对齐）、飞书卡片 JSON 2.0（原生代码块 + 按钮即时 Toast 反馈 + 思考中 `Typing` 表情）。
-- **收官标准**：在真实飞书单聊中连续运行 1–2 周，审阅 `learnloop rhythm` 影子日志并平稳切入 `--mode auto`；验证辩证判分反馈与讲解卡片的实际转 `done` 效率。
+- **收官标准**：观察期内只修 bug、不加新入口；在真实飞书单聊中连续运行 1–2 周，审阅 `learnloop rhythm` 影子日志与转化指标（推送响应率、到期复习按时完成率、`learning → done` 天数）后平稳切入 `--mode auto`。
 
-### M9：Superagent 架构升级——Router 统一分发与多会话隔离（新规划）
-- **目标**：补齐与 `dsh-superagent-prototype` 的核心结构差距，从「单会话状态机 + 内存 Map」升级为「Router 统一调度 + 按任务/话题隔离的持久化 Worker」。
+### M9：运行可信与结构收口（v3.1 重排，先于并发与新入口）
+- **目标**：还清「运行可信」阶段的结构债，解除跨进程共享库的私有反射依赖，为后续自动化打牢底座。
 - **实施内容**：
-  1. **拆瘦 `daemon.ts`**：将发件箱投递、陪学运行时与通道接线拆分为独立模块。
-  2. **按 `threadKey` 分片并发与长任务异步化**：消除全局单一 `chain` 阻塞，将网页/文档摄取改为异步回执任务。
-  3. **统一分发与会话持久化**：定时触发与外部消息统一经由 Router 编排；将进行中的多轮陪学上下文与压缩摘要持久化至 `TutorDoc` / 独立 Conversation，避免进程重启中断会话。
+  1. **拆瘦 `daemon.ts` 与时间纪律门禁**（✅ 已落地）：发件箱投递（`outbox.ts`）、陪学运行时（`tutoring.ts`）独立成模块；全仓统一本地日期（`localDate`）并加 daemon 时钟纪律源码扫描测试。
+  2. **单写者收口**：daemon 运行时提供轻量本地写入口，终端写命令经其转发，逐步解除 `shared-db.ts` 对 `pi-durable` 私有字段的反射依赖。
+  3. **外部写路径受控化与运行指标**：为 `scripts/record-check.mts` 补齐 `observe/auto` 与 `unavailable` 三态；在 `learnloop rhythm` 增加推送响应率、到期按时率与 `learning → done` 平均天数统计。
+- **验收标准**：daemon 与 CLI 并发写无覆盖风险；所有外部写入均经过三态与门禁校验。
+
+### M10：话题并发、陪学续接与隐式盲区闭环（v3.1 重排）
+- **目标**：消除慢任务全局阻塞，让重启后的多轮陪学不断线，并按真实使用证据决定是否接入盲区回流。
+- **实施内容**：
+  1. **按 `threadKey` 分片并发与长任务异步化**：消除全局单一 `chain` 阻塞，将网页/文档摄取改为异步回执任务。
+  2. **陪学多轮上下文持久化**：将进行中的多轮陪学 history 与摘要持久化进 `TutorDoc`（除非明确推翻 `AGENTS.md`「不做」清单里「study/check 不迁 pi agent runtime」的决定，否则不另建独立 Worker Conversation）。
+  3. **按需落地 `InterestDoc`（带触发条件）**：仅当真实日志中观察到「连续多次在问答中追问同一四线概念」时再启动——从问答与错题追问提取 `weaknessSignals` 与标签权重，接入 `planFragment` 与主动推荐排序。
 - **验收标准**：慢摄取任务执行期间其他话题与卡片按钮无阻塞；daemon 重启后多轮陪学上下文无缝续接。
-
-### M10：隐式盲区闭环与写路径收口（新规划）
-- **目标**：打通「日常提问 / 外部开发暴露盲区 → 碎片时间精准复现」的反馈闭环，并收口所有数据库写路径。
-- **实施内容**：
-  1. **落地 `InterestDoc`**：从日常问答与错题追问中提取 `weaknessSignals` 与标签权重，接入 `planFragment` 与主动推荐排序。
-  2. **外部写路径受控化**：重构 `scripts/record-check.mts`（修复跨平台路径、补齐 `observe/auto` 与 `unavailable` 三态），并为外部 Coding Agent / 定时脚本提供薄桥接写入盲区信号或检验结果。
-  3. **单写者收口预研**：在需要多写入端时，由 `daemon` 提供轻量本地写入口，逐步解除对 `pi-durable` 私有字段的反射依赖。
-- **验收标准**：问答中反复追问的知识概念能自动在后续碎片推荐中置顶；所有外部写入均经过三态与门禁校验。
 
 ### M11：深度多模态摄取与推导批改（新规划）
 - **目标**：扩展碎片学习的输入边界，覆盖论文/讲义与手写推导类原子。

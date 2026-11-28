@@ -58,7 +58,7 @@ check:
   verify: python ../Interview_prep/leetcode/code/0053_maximum-subarray.py
 ```
 
-掌握规则：**连续 2 次同类型 check 通过 → done**。证据链全量存 durable（rewindable，可回读任意时点）。判分故障（LLM 不可用等）不记证据，`status` 会提示重检。
+掌握规则：**跨天连续 2 次同类型 check 通过 → done**（防同日复述注水；已是 done 后复习失败保持 done，靠 review 持续提醒）。证据链全量存 durable（rewindable，可回读任意时点）。判分故障（LLM 不可用等）不记证据，`status` 会提示重检。
 
 ## 状态推导
 
