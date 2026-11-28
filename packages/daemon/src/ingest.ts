@@ -6,7 +6,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { stringify } from "yaml";
-import { AtomValidationError, parseAtom, type AtomFile } from "@learnloop/core";
+import { AtomValidationError, localDate, parseAtom, type AtomFile } from "@learnloop/core";
 import type { LlmMessage } from "@learnloop/agent";
 
 export type IngestReport = {
@@ -97,7 +97,7 @@ export async function ingestUrl(deps: IngestDeps, url: string, candidatesDir: st
   if (atoms.length === 0) return { accepted: 0, rejected };
 
   const host = new URL(url).hostname.replace(/^www\./, "");
-  const path = join(candidatesDir, `${now.toISOString().slice(0, 10)}-${host}.yaml`);
+  const path = join(candidatesDir, `${localDate(now)}-${host}.yaml`);
   await mkdir(dirname(path), { recursive: true });
   await writeFile(
     path,

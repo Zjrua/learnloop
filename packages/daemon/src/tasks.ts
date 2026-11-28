@@ -9,7 +9,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import { defineExtension, defineSignal, defineTask } from "@earendil-works/pi-durable";
 import { obj, str } from "@earendil-works/pi-schema";
-import type { Atom, Graph, Verdict } from "@learnloop/core";
+import { localDate, type Atom, type Graph, type Verdict } from "@learnloop/core";
 import { runCheck, type CheckContext, type CheckOutcome } from "@learnloop/agent";
 import {
   OutboxDoc,
@@ -253,7 +253,7 @@ export const MicroCheck = defineTask<MicroCheckInput, MicroState, MicroResult>({
       // undefined = 没有回答信号（超时）；"" = 有信号但没有文字
       const answer = signal !== undefined && "value" in signal ? signal.value.text.trim() : undefined;
       const now = runtime.now();
-      const at = new Date(now).toISOString().slice(0, 10);
+      const at = localDate(new Date(now));
       const createdAt = new Date(now).toISOString();
       const timeout = expired;
 

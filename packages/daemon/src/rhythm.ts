@@ -4,6 +4,7 @@
  * 规则：有一道题还在等回答就不追加；免打扰时段不推；每天有上限；上一道没人理先缓一缓；连续两次没人理就退避。
  * observe 模式拿同一套规则在影子记录上走一遍，所以这里的每条规则两种模式都会走到。 */
 
+import { localDate } from "@learnloop/core";
 import type { PushRecord, RhythmValue } from "@learnloop/durable";
 
 export type PushGate =
@@ -48,8 +49,7 @@ function nextMidnight(now: Date): number {
 /** 「今天」的键，按本地日期。每日上限的重置点是本地零点，两处必须用同一个日历——
  *  以前这里用 UTC 日期：东八区把上限用满之后，本地零点再看一眼时 UTC 日期还是昨天，于是又睡了一整天。 */
 export function dayKey(now: Date): string {
-  const pad = (n: number): string => String(n).padStart(2, "0");
-  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  return localDate(now);
 }
 
 /** 一条触达记录是哪天的（本地日期）。 */

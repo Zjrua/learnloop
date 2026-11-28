@@ -992,4 +992,19 @@ describe("daemon：重启之后", () => {
     expect(tutorOpenings[0]?.opening.last).toEqual({ answer: "我不太清楚", verdict: "fail", feedback: "再想想" });
     expect(channel.sent.at(-1)?.card?.title).toBe("到期 A");
   });
+
+  it("「计划」「状态」与发件箱时间戳严格走注入时钟（不偷用系统时钟）", async () => {
+    const { open, channel, clock } = await fixture();
+    const daemon = await open();
+    await daemon.idle();
+
+    // 假时钟起点是 2026-11-23T02:00:00Z（东八区 2026-11-23 10:00）
+    await daemon.inbound(msg("p1", "计划"));
+    expect(channel.texts().at(-1)).toContain("今日计划（2026-11-23）");
+
+    // 拨到 2026-11-23T17:00:00Z（东八区 2026-11-24 01:00）：本地日期已跨零点，应显示 2026-11-24
+    await clock.advance(15 * HOUR);
+    await daemon.inbound(msg("p2", "计划"));
+    expect(channel.texts().at(-1)).toContain("今日计划（2026-11-24）");
+  });
 });
