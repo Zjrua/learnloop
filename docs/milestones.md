@@ -26,3 +26,14 @@ learnloop 的阶段交付记录，append-only：完成的阶段打 ✅，进行�
 - **M8 🚧** 陪学与交互（第三阶段，用户在飞书里用了一天之后的反馈）：学与练分开——「想弄懂」进陪学（先回应学生的作答、
   再讲清知识点，之后接着追问），「想被考」才出题；判分反馈辩证（先肯定、再指差、给提示，判定标准不放松）；
   判分结果与讲解是带按钮的卡片（看讲解 / 再来一题），飞书卡片回调走长连接
+- **M7 / M8 🚧** 双向语音接入、飞书卡片 2.0 与全链路评测（第四阶段）：语音回复正式接进 daemon（`speech.ts` 分段清理 +
+  `outbox.ts` `speakText` + `feishu.ts` 异步 `ffmpeg` Opus 转码与上传，尚待确认飞书 `im:resource` 上传权限完成端到端实测）；
+  飞书交互升级至卡片 JSON 2.0（CardKit 流式打字机、原生代码块、按钮点击即时 Toast、思考中 `Typing` 表情、单聊引用回复与群
+  `@机器人` 自动收敛进话题）；导师/判分/沉淀/摄取提示词英文规范化；`eval/` 升级为全链路评测（30 样本 judge 含 `--prod`
+  无参考答案基线 + 26 样本 router + 6 场景 agent 行为护栏）
+- **M9 🚧** 运行可信与结构收口（工程落地完成，随 M7/M8 观察窗口一并收官）：拆出 `outbox.ts` / `tutoring.ts` 与时钟纪律扫描门禁；
+  全仓统一 `localDate()` 本地日期、跨天连续 2 次通过规则与代码题 30s 超时；落地 `packages/durable/src/bridge.ts` 单写者代理
+  （`127.0.0.1` + 随机 Bearer token，CLI 写命令与脚本经代理转发进 daemon 唯一会话，`settle` 改只读快照，移除 `shared-db.ts`
+  对 `pi-durable` 私有字段的反射依赖）；`scripts/record-check.mts` 补齐默认 `observe` → `--mode auto` 与 `unavailable` 三态；
+  `learnloop rhythm` 新增推送响应率、到期复习按时率与 `learning → done` 平均天数统计；修复 `plan.ts` `arch` 线被过滤、`daemon --mode`
+  锁前改库、飞书 `sentCards` 无界缓存与 `auto` 模式污染影子日志四项审计缺陷
