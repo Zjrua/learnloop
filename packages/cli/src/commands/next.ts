@@ -13,7 +13,7 @@ const fragmentLine = (item: FragmentItem): readonly [string, string] => {
 
 export async function nextCommand(ctx: CliContext): Promise<void> {
   const { graph } = ctx;
-  const { states, mastery } = await readState(ctx);
+  const { states, mastery, interest } = await readState(ctx);
   const limitArg = optionValue(ctx.rest, "--limit");
   const limit = limitArg === undefined ? 5 : Number(limitArg);
 
@@ -21,7 +21,7 @@ export async function nextCommand(ctx: CliContext): Promise<void> {
   if (minutesArg !== undefined) {
     const minutes = Number(minutesArg);
     if (!Number.isFinite(minutes) || minutes <= 0) fail("--minutes 需要一个正数（如 5）");
-    const plan = planFragment({ graph, states, mastery, minutes });
+    const plan = planFragment({ graph, states, mastery, interest, minutes });
     console.log(`⏱️ 碎片 ${minutes} 分钟，能做 ${plan.items.length} 道：\n`);
     for (const item of plan.items) {
       const [icon, why] = fragmentLine(item);

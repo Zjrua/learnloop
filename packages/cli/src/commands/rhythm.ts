@@ -35,7 +35,7 @@ export async function rhythmCommand(ctx: CliContext): Promise<void> {
     }
   }
 
-  const { mastery, rhythm: r } = await readState(ctx);
+  const { mastery, rhythm: r, interest } = await readState(ctx);
   console.log(`主动触达: ${r.mode === "observe" ? "observe（不真推；按 auto 的规则推演，每一步都记在下面）" : "auto（会真推）"}`);
   console.log(
     `发到: ${r.homeThreadKey === undefined ? "还没确定——学生在通道里发来第一条消息后自动记住" : r.homeThreadKey}`,
@@ -43,7 +43,7 @@ export async function rhythmCommand(ctx: CliContext): Promise<void> {
   console.log(`免打扰 ${r.quietHours.start}–${r.quietHours.end} 点 · 每天上限 ${r.dailyCap} 次 · 连续没理会后退避 ${r.backoffHours} 小时\n`);
 
   console.log("运行指标（observe → auto 验收参考）:");
-  for (const line of formatRhythmMetrics(rhythmMetrics(mastery, r))) console.log(line);
+  for (const line of formatRhythmMetrics(rhythmMetrics(mastery, r), interest)) console.log(line);
   console.log();
 
   /** 本地时间：每日上限、免打扰都按本地时钟算，日志也按本地时钟看 */

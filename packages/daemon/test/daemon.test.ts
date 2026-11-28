@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -1230,5 +1230,226 @@ describe("daemon：重启之后", () => {
     const r = await daemon.workspace.rhythm();
     expect(r.observed).toEqual([]);
     expect(r.shadow).toEqual([]);
+  });
+});
+
+describe("daemon：M11 文档异步摄取与手写推导图片 OCR", () => {
+  it("文档消息：立刻回执、后台异步拆解并挂接既有图谱 deps，不阻塞其他话题", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "learnloop-daemon-doc-"));
+    dirs.push(dir);
+    const db = join(dir, "loop.sqlite");
+    const clock = new FakeClock();
+    const channel = new FakeChannel();
+
+    let releaseParse!: () => void;
+    let markStarted!: () => void;
+    const started = new Promise<void>((r) => {
+      markStarted = r;
+    });
+
+    const daemon = await startDaemon({
+      db,
+      atomsDir: dir,
+      graph,
+      channel,
+      llm: LLM,
+      now: clock.now,
+      setTimer: clock.setTimer,
+      ttlMs: TTL,
+      defaultThreadKey: THREAD,
+      parseDocument: async (file) => {
+        markStarted();
+        await new Promise<void>((r) => {
+          releaseParse = r;
+        });
+        return { filename: file.filename, text: "基于到期 A 推导注意力缩放因子。" };
+      },
+      overrides: {
+        judge: stubJudge,
+        chat: async (messages) => {
+          const system = messages[0]?.content ?? "";
+          // 确认正式原子图目录已注入提示词，允许候选 deps 挂接 ka/due-a
+          expect(system).toContain("ka/due-a");
+          return JSON.stringify([
+            {
+              id: "ka/ml-scaled-attn",
+              title: "缩放点积注意力",
+              kind: "derivation",
+              deps: ["ka/due-a"],
+              tags: ["ml"],
+              estimateMin: 15,
+              check: { type: "derivation", prompt: "推导为何除以 sqrt(d_k)" },
+            },
+          ]);
+        },
+        assessor: async () => ({ intent: "chat", reason: "stub" }),
+      },
+    });
+    daemons.push(daemon);
+
+    // 1. 发送文档：立即收到回执，inbound 立刻返回（不等 parseDocument）
+    await daemon.inbound({
+      id: "doc-1",
+      threadKey: THREAD,
+      text: "",
+      file: { bytes: new Uint8Array([1, 2, 3]), filename: "notes.pdf", mimeType: "application/pdf" },
+    });
+    expect(channel.texts()).toEqual([expect.stringContaining("⏳ 已收到 notes.pdf，正在后台拆解")]);
+    await started;
+
+    // 2. 后台解析仍阻塞时，另一个话题的消息照常秒回
+    await daemon.inbound({ id: "other-1", threadKey: "test:other", text: "状态" });
+    expect(channel.sent.at(-1)).toMatchObject({ threadKey: "test:other", text: expect.stringContaining("2 原子") });
+
+    // 3. 放行后台解析，等 idle 收尾：候选 YAML 已落盘且 deps 指向既有图谱 ka/due-a
+    releaseParse();
+    await daemon.idle();
+    const finalReply = channel.sent.filter((s) => s.threadKey === THREAD).at(-1)?.text ?? "";
+    expect(finalReply).toContain("已拆出 1 个候选原子");
+    const match = /候选在 (.+\.yaml)/.exec(finalReply);
+    expect(match?.[1]).toBeDefined();
+    const yamlContent = readFileSync(match![1]!, "utf8");
+    expect(yamlContent).toContain("ka/ml-scaled-attn");
+    expect(yamlContent).toContain("ka/due-a");
+  });
+
+  it("fileError：友好提示且不中断话题或关闭进行中的检验", async () => {
+    const { open, channel } = await fixture();
+    const daemon = await open();
+    await daemon.inbound(msg("q1", "来一题"));
+    await daemon.inbound({ id: "fe-1", threadKey: THREAD, text: "", fileError: "文件超过大小上限" });
+    expect(channel.texts().at(-1)).toContain("这个文件没能下载下来：文件超过大小上限");
+    // 进行中的题目仍然开着
+    expect(await daemon.workspace.threadRoutes()).toMatchObject({ [THREAD]: { atomId: "ka/due-a" } });
+  });
+
+  it("手写推导图片：OCR 转写后投递给进行中的 derivation 检验，触发三态判分与辩证卡片", async () => {
+    const deriv = parseAtom({
+      id: "ka/deriv-softmax",
+      title: "Softmax 梯度推导",
+      kind: "derivation",
+      estimateMin: 5,
+      check: { type: "derivation", prompt: "推导 Softmax + Cross-Entropy 对 logits 的梯度" },
+    });
+    const derivGraph = buildGraph([deriv]);
+    const dir = mkdtempSync(join(tmpdir(), "learnloop-daemon-ocr-"));
+    dirs.push(dir);
+    const db = join(dir, "loop.sqlite");
+    const clock = new FakeClock();
+    const channel = new FakeChannel();
+
+    let seenAnswer = "";
+    const daemon = await startDaemon({
+      db,
+      atomsDir: dir,
+      graph: derivGraph,
+      channel,
+      llm: LLM,
+      now: clock.now,
+      setTimer: clock.setTimer,
+      ttlMs: TTL,
+      defaultThreadKey: THREAD,
+      ocr: async () => ({ text: "dL/dz_i = p_i - y_i，步骤正确对", raw: "dL/dz_i = p_i - y_i", engine: "ocr" }),
+      overrides: {
+        judge: async (_q, _ref, answer) => {
+          seenAnswer = answer;
+          return { verdict: "pass", feedback: "**已掌握部分**：梯度推导完整。" };
+        },
+        chat: async () => "ok",
+        assessor: async () => ({ intent: "chat", reason: "stub" }),
+      },
+    });
+    daemons.push(daemon);
+
+    await daemon.workspace.session.commit(
+      (tx) =>
+        tx.createTask(
+          MicroCheck,
+          { threadKey: THREAD, atom: deriv, proactive: false, ttlMs: TTL },
+          { ownership: { kind: "conversation" }, conversationId: daemon.workspace.rootConversationId },
+        ),
+      BACKGROUND_CONTEXT,
+    );
+    await daemon.idle();
+    await daemon.flush();
+    expect(channel.texts().at(-1)).toContain("Softmax 梯度推导");
+
+    await daemon.inbound({
+      id: "img-1",
+      threadKey: THREAD,
+      text: "",
+      image: { bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47]), mimeType: "image/png", filename: "deriv.png" },
+    });
+
+    expect(seenAnswer).toContain("[手写推导识别]");
+    expect(seenAnswer).toContain("dL/dz_i = p_i - y_i");
+    expect(channel.texts().some((t) => t.includes("📷 [手写推导识别]"))).toBe(true);
+    expect(channel.sent.at(-1)?.card?.title).toContain("回答正确");
+    expect((await daemon.workspace.mastery())[deriv.id]?.evidence).toMatchObject([{ check: "derivation", passed: true }]);
+  });
+
+  it("图片 OCR 失败 / 返回空 / imageError：清晰提示学生且不关闭进行中的检验", async () => {
+    const { dir, db, clock, channel } = await fixture();
+
+    let ocrMode: "throw" | "empty" = "throw";
+    const daemon = await startDaemon({
+      db,
+      atomsDir: dir,
+      graph,
+      channel,
+      llm: LLM,
+      now: clock.now,
+      setTimer: clock.setTimer,
+      ttlMs: TTL,
+      defaultThreadKey: THREAD,
+      ocr: async () => {
+        if (ocrMode === "throw") throw new Error("OCR 503");
+        return { text: "   ", raw: "", engine: "ocr" };
+      },
+      overrides: {
+        judge: stubJudge,
+        chat: async () => "ok",
+        assessor: async () => ({ intent: "chat", reason: "stub" }),
+      },
+    });
+    daemons.push(daemon);
+
+    await daemon.inbound(msg("q1", "来一题"));
+    const openAtom = (await daemon.workspace.threadRoutes())[THREAD]?.atomId;
+    expect(openAtom).toBeDefined();
+
+    // 1. imageError 不关题
+    await daemon.inbound({ id: "ie-1", threadKey: THREAD, text: "", imageError: "下载超时" });
+    expect(channel.texts().at(-1)).toContain("这张图片没能下载下来（下载超时）");
+    expect(channel.texts().at(-1)).toContain("这道题还开着");
+    expect((await daemon.workspace.threadRoutes())[THREAD]?.atomId).toBe(openAtom);
+
+    // 2. OCR 抛错不关题
+    await daemon.inbound({
+      id: "ie-2",
+      threadKey: THREAD,
+      text: "",
+      image: { bytes: new Uint8Array([1]), mimeType: "image/png" },
+    });
+    expect(channel.texts().at(-1)).toContain("这张图片没识别出来（OCR 503）");
+    expect(channel.texts().at(-1)).toContain("这道题还开着");
+    expect((await daemon.workspace.threadRoutes())[THREAD]?.atomId).toBe(openAtom);
+
+    // 3. OCR 返回空白不关题
+    ocrMode = "empty";
+    await daemon.inbound({
+      id: "ie-3",
+      threadKey: THREAD,
+      text: "",
+      image: { bytes: new Uint8Array([1]), mimeType: "image/png" },
+    });
+    expect(channel.texts().at(-1)).toContain("这张图片里没有识别出文字或公式");
+    expect(channel.texts().at(-1)).toContain("这道题还开着");
+    expect((await daemon.workspace.threadRoutes())[THREAD]?.atomId).toBe(openAtom);
+
+    // 4. 随后学生打字作答，题目正常判分通过
+    await daemon.inbound(msg("a1", "对的答案"));
+    expect(channel.texts().at(-1)).toContain("回答正确");
+    expect((await daemon.workspace.threadRoutes())[THREAD]).toBeUndefined();
   });
 });

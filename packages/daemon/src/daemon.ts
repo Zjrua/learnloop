@@ -35,6 +35,8 @@ import {
   deepseekTts,
   fetchPageText,
   judge,
+  ocrImage,
+  parseDocumentFile,
   planDay,
   planFragment,
   scheduleOf,
@@ -45,15 +47,17 @@ import {
   type CheckContext,
   type LlmConfig,
   type LlmMessage,
+  type OcrResult,
+  type ParsedDocument,
   type Synthesizer,
   type Transcriber,
   type TutorOpening,
   type VoiceConfig,
 } from "@learnloop/agent";
 import { llmAssessor } from "./assessor.ts";
-import type { Channel, InboundMessage } from "./channel.ts";
+import type { Channel, InboundFile, InboundImage, InboundMessage } from "./channel.ts";
 import { describeError } from "./errors.ts";
-import { ingestReply, ingestUrl } from "./ingest.ts";
+import { ingestDocument, ingestReply, ingestUrl } from "./ingest.ts";
 import { createOutbox, MAX_SEND_ATTEMPTS } from "./outbox.ts";
 import { route, type Assessor } from "./router.ts";
 import {
@@ -84,6 +88,8 @@ export type DaemonDeps = {
   readonly assessor: Assessor;
   /** 一条链接 → 给学生的汇报 */
   readonly ingest: (url: string) => Promise<string>;
+  /** 一份文档 → 给学生的汇报 */
+  readonly ingestDocument: (file: InboundFile) => Promise<string>;
   /** 陪学的开场：把这块知识讲清楚（学生刚答过就结合着讲），支持流式回调 */
   readonly tutorOpening: (
     atom: Atom,
@@ -101,6 +107,7 @@ export type DaemonDeps = {
   ) => Promise<string>;
   readonly transcriber?: Transcriber;
   readonly synthesizer?: Synthesizer;
+  readonly ocr?: (image: InboundImage) => Promise<string | Pick<OcrResult, "text">>;
 };
 
 export type DaemonOptions = {
@@ -111,6 +118,10 @@ export type DaemonOptions = {
   readonly llm: LlmConfig;
   /** DeepSeek 的 key：开了才有语音转写与联网问答 */
   readonly voice?: VoiceConfig;
+  /** 覆盖文档解析实现（默认 @learnloop/agent 的 parseDocumentFile） */
+  readonly parseDocument?: (file: InboundFile) => Promise<Pick<ParsedDocument, "filename" | "text">>;
+  /** 覆盖图片 OCR 实现（默认 @learnloop/agent 的 ocrImage） */
+  readonly ocr?: (image: InboundImage) => Promise<string | Pick<OcrResult, "text">>;
   /** 覆盖默认实现（测试注入桩） */
   readonly overrides?: Partial<DaemonDeps>;
   /** 测试用：存储、假时钟 */
@@ -287,6 +298,10 @@ function composeStatus(
 
 function makeDeps(options: DaemonOptions, nowMs: () => number): DaemonDeps {
   const { llm, voice, atomsDir } = options;
+  const existingAtoms = [...options.graph.atoms.values()];
+  const complete = options.overrides?.chat ?? ((m: readonly LlmMessage[]) => chat(llm, m, 4000));
+  const parseDoc = options.parseDocument ?? ((file: InboundFile) => parseDocumentFile(file, voice));
+  const ocrFn = options.ocr ?? (voice === undefined ? undefined : (img: InboundImage) => ocrImage(img, voice));
   const defaults: DaemonDeps = {
     judge: (q, ref, a) => judge(llm, q, ref, a),
     // 有 DeepSeek 的 key 就走联网问答（搜索与抓取在服务端完成），否则普通问答
@@ -299,20 +314,35 @@ function makeDeps(options: DaemonOptions, nowMs: () => number): DaemonDeps {
     ingest: async (url) => {
       try {
         const report = await ingestUrl(
-          { readUrl: (u) => fetchPageText(u), complete: (m) => chat(llm, m, 4000) },
+          { readUrl: (u) => fetchPageText(u), complete },
           url,
           join(atomsDir, ".candidates"),
-          new Date(nowMs()),
+          { now: new Date(nowMs()), existingAtoms },
         );
         return ingestReply(url, report);
       } catch (e) {
         return ingestReply(url, { accepted: 0, rejected: 0 }, (e as Error).message);
       }
     },
+    ingestDocument: async (file) => {
+      try {
+        const parsed = await parseDoc(file);
+        const report = await ingestDocument(
+          { complete },
+          { name: parsed.filename, content: parsed.text },
+          join(atomsDir, ".candidates"),
+          { now: new Date(nowMs()), existingAtoms },
+        );
+        return ingestReply(parsed.filename, report);
+      } catch (e) {
+        return ingestReply(file.filename, { accepted: 0, rejected: 0 }, (e as Error).message);
+      }
+    },
     tutorOpening: (atom, opening, onDelta) => tutorOpeningTurn(llm, atom, opening, onDelta),
     tutorFollowUp: (atom, history, asked, masteryLine, summary, onDelta) =>
       tutorFollowUpTurn(llm, atom, history, asked, masteryLine, summary, onDelta),
     ...(voice === undefined ? {} : { transcriber: deepseekAsr(voice), synthesizer: deepseekTts(voice) }),
+    ...(ocrFn === undefined ? {} : { ocr: ocrFn }),
   };
   return { ...defaults, ...options.overrides };
 }
@@ -840,7 +870,45 @@ async function bootDaemon(
 
     let text = msg.text;
     let skip = false;
-    if (msg.audio !== undefined) {
+    if (msg.fileError !== undefined) {
+      await outbox.say(msg.threadKey, `📄 这个文件没能下载下来：${msg.fileError}`);
+      skip = true;
+    } else if (msg.file !== undefined) {
+      const file = msg.file;
+      await runAsyncIngest(msg.threadKey, file.filename, () => deps.ingestDocument(file));
+      skip = true;
+    } else if (msg.imageError !== undefined) {
+      const questionOpen = (await workspace.threadRoutes())[msg.threadKey] !== undefined;
+      const still = questionOpen ? "这道题还开着，" : "";
+      await outbox.say(msg.threadKey, `📷 这张图片没能下载下来（${msg.imageError}）。${still}再发一次，或直接打字。`);
+      skip = true;
+    } else if (msg.image !== undefined) {
+      const questionOpen = (await workspace.threadRoutes())[msg.threadKey] !== undefined;
+      const still = questionOpen ? "这道题还开着，" : "";
+      if (deps.ocr === undefined) {
+        await outbox.say(msg.threadKey, `还没配置图片识别（需要 DEEPSEEK_API_KEY），${still}请打字。`);
+        skip = true;
+      } else {
+        let recognized = "";
+        try {
+          const ocrResult = await deps.ocr(msg.image);
+          recognized = (typeof ocrResult === "string" ? ocrResult : ocrResult.text).trim();
+        } catch (e) {
+          // 没识别出文字就不投：题目留着，让学生重拍或打字。
+          await outbox.say(msg.threadKey, `这张图片没识别出来（${(e as Error).message}）。${still}再发一次，或直接打字。`);
+          skip = true;
+        }
+        if (!skip && recognized === "") {
+          await outbox.say(msg.threadKey, `这张图片里没有识别出文字或公式。${still}再发一次，或直接打字。`);
+          skip = true;
+        }
+        if (!skip) {
+          await outbox.say(msg.threadKey, `📷 [手写推导识别]\n${recognized}`);
+          const caption = msg.text.trim();
+          text = caption === "" ? `[手写推导识别]\n${recognized}` : `${caption}\n\n[手写推导识别]\n${recognized}`;
+        }
+      }
+    } else if (msg.audio !== undefined) {
       const questionOpen = (await workspace.threadRoutes())[msg.threadKey] !== undefined;
       const still = questionOpen ? "这道题还开着，" : "";
       if (deps.transcriber === undefined) {

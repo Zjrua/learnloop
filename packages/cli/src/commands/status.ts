@@ -2,7 +2,7 @@
 
 import { unlocks } from "@learnloop/core";
 import { id, readState, type CliContext, type ReadState } from "../shared.ts";
-import { STATE_ICON, healthOf, needsMe, unjudgedLine } from "../view.ts";
+import { STATE_ICON, formatInterestLines, healthOf, needsMe, unjudgedLine } from "../view.ts";
 
 /** 全部原子清单（依赖图推导），依赖与「学完解锁」关系一并标出。 */
 function printAllAtoms(state: ReadState): void {
@@ -20,7 +20,13 @@ function printAllAtoms(state: ReadState): void {
 
 export async function statusCommand(ctx: CliContext): Promise<void> {
   const state = await readState(ctx);
-  const me = needsMe({ graph: state.graph, states: state.states, mastery: state.mastery, unjudged: state.unjudged });
+  const me = needsMe({
+    graph: state.graph,
+    states: state.states,
+    mastery: state.mastery,
+    unjudged: state.unjudged,
+    interest: state.interest,
+  });
   const health = healthOf(state);
   const row = (label: string, text: string) => `  ${label}  ${text}`;
 
@@ -54,6 +60,9 @@ export async function statusCommand(ctx: CliContext): Promise<void> {
     console.log(
       `  ⚠ learning 停滞 ${health.stalled.length} 个：${health.stalled.map((s) => `${id(s.atom)}（${s.days} 天无新证据）`).join("、")}`,
     );
+  }
+  for (const line of formatInterestLines(state.interest)) {
+    console.log(line);
   }
 
   if (ctx.rest.includes("--all")) {

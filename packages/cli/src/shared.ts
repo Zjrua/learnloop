@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { type Atom, deriveStates, type Graph, type MasteryState } from "@learnloop/core";
 import {
   EMPTY_READER,
+  type InterestValue,
   type MasteryValue,
   type RhythmValue,
   type UnjudgedValue,
@@ -29,6 +30,7 @@ export type ReadState = {
   readonly states: ReadonlyMap<string, MasteryState>;
   readonly unjudged: UnjudgedValue;
   readonly rhythm: RhythmValue;
+  readonly interest: InterestValue;
 };
 
 export function fail(msg: string): never {
@@ -51,6 +53,8 @@ export function atomBySlug(graph: Graph, slug: string): Atom {
 const VALUE_FLAGS = new Set([
   "--atoms", "--db", "--limit", "--line", "--lines", "--manifest",
   "--minutes", "--voice", "--channel", "--mode", "--cap", "--quiet",
+  "--image", "--answer-file", "--vault", "--folder", "--today", "--port",
+  "--atom", "--purpose", "--file",
 ]);
 
 /** 命令的位置参数：第一个既不是选项、也不是选项值的参数。 */
@@ -85,6 +89,7 @@ export async function readState(ctx: CliContext): Promise<ReadState> {
       states: deriveStates(ctx.graph, direct),
       unjudged: await reader.unjudged(),
       rhythm: await reader.rhythm(),
+      interest: await reader.interest(),
     };
   } finally {
     await reader.close();

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** learnloop CLI — status / next / study / check / review / plan / history / settle / import-done / rhythm / daemon。
+/** learnloop CLI — status / next / study / check / review / plan / history / settle / import-done / rhythm / daemon / ingest / candidates / web。
  *
  * 这里只做全局参数解析（--atoms / --db）、原子库加载和命令分发；各命令实现在 commands/。
  *
@@ -22,6 +22,9 @@ import { settleCommand } from "./commands/settle.ts";
 import { importDoneCommand } from "./commands/import-done.ts";
 import { rhythmCommand } from "./commands/rhythm.ts";
 import { daemonCommand } from "./commands/daemon.ts";
+import { ingestCommand } from "./commands/ingest.ts";
+import { candidatesCommand } from "./commands/candidates.ts";
+import { webCommand } from "./commands/web.ts";
 
 function defaultWorkspace(): { atomsDir: string; db: string } {
   const root = join(homedir(), ".learnloop");
@@ -39,14 +42,20 @@ const HELP = `learnloop — 非线性学习闭环 Agent
                                 推荐下一个可学原子；给了 --minutes 就按碎片时间挑几道答得完的题
   learnloop history <slug>      单个原子的证据链与复习调度
   learnloop study <slug>        进入陪学对话（/hint 要提示 · /check 检验 · /quit 退出）
-  learnloop check <slug> [--voice <音频文件>]
-                                直接执行该原子的检验；--voice 用一段语音作答（需要 DEEPSEEK_API_KEY）
+  learnloop check <slug> [--voice <音频> | --image <图片> | --answer-file <文件>]
+                                直接执行该原子的检验；支持语音转写、手写推导 OCR 或文本文件作答
   learnloop review [--all]      遗忘曲线到期复习列表
   learnloop plan [--lines a,b]  今日计划（节奏感知：≤2 线 + 到期复习 + 未判定项 + 记录表行）
   learnloop rhythm [--mode observe|auto] [--quiet 23-8] [--cap N]
                                 主动触达的节奏与影子决策日志（默认 observe：按 auto 的规则推演并记录，不真推）
   learnloop daemon [--channel cli|feishu] [--mode observe|auto]
-                                常驻的 Router-Worker：聊天通道里做题、陪学讲解、问答、丢链接；到期时主动找人
+                                常驻的 Router-Worker：聊天通道里做题、陪学讲解、问答、丢链接/文档/图片；到期时主动找人
+  learnloop ingest <URL|文件> [--purpose rich_layout_recognition|text_recognition|user_data]
+                                拆解网页链接或本地文档（PDF/PPT/Word/MD/TXT）为候选原子写入 atoms/.candidates/
+  learnloop candidates <list|show|check|promote> [file] [--atom <slug>] [--to-rows] [--dry-run]
+                                查看、校验或提升候选原子入库
+  learnloop web [--port 3180] [--open]
+                                启动本地 Web 工作台（只读快照看板 + 时间线 + 单写者交互）
   learnloop settle [slug]       把 done 原子沉淀为教材（无 slug = 全部）
   learnloop import-done [--manifest <file>]  按 imports.yaml 把历史进度导入为 done 证据
   learnloop help
@@ -57,8 +66,8 @@ const HELP = `learnloop — 非线性学习闭环 Agent
 
 环境:
   .env.omlx / .env / .env.local  LEARNLOOP_BASE_URL / LEARNLOOP_API_KEY /
-                                 LEARNLOOP_MODEL（study/check/settle/daemon 需要）
-  DEEPSEEK_API_KEY               语音作答与联网问答（可选；没有就不开）`;
+                                 LEARNLOOP_MODEL（study/check/settle/daemon/ingest 需要）
+  DEEPSEEK_API_KEY               语音作答、文档解析、手写 OCR 与联网问答（可选；没有就不开）`;
 
 const COMMANDS: Record<string, (ctx: CliContext) => Promise<void>> = {
   status: statusCommand,
@@ -70,6 +79,9 @@ const COMMANDS: Record<string, (ctx: CliContext) => Promise<void>> = {
   plan: planCommand,
   rhythm: rhythmCommand,
   daemon: daemonCommand,
+  ingest: ingestCommand,
+  candidates: candidatesCommand,
+  web: webCommand,
   settle: settleCommand,
   "import-done": importDoneCommand,
 };

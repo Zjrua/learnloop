@@ -15,6 +15,7 @@ export async function planCommand(ctx: CliContext): Promise<void> {
     graph: state.graph,
     states: state.states,
     mastery: state.mastery,
+    interest: state.interest,
     ...(lines === undefined ? {} : { lines }),
   });
 

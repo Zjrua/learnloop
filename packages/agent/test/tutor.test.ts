@@ -202,7 +202,7 @@ describe("runCheck code-problem", () => {
       kind: "algorithm",
       check: { type: "code-problem", prompt: "p", verify: "echo hello-pass" },
     });
-    const r = await runCheck(atom, { cwd: "/tmp" });
+    const r = await runCheck(atom, { cwd: tmpdir() });
     expect(r.verdict).toBe("pass");
     expect(r.detail).toContain("hello-pass");
   });
@@ -242,7 +242,7 @@ describe("runCheck code-problem", () => {
         verify: 'node -e "process.exit(process.env.PYTHONUTF8 === \'1\' ? 0 : 1)"',
       },
     });
-    const r = await runCheck(atom, { cwd: "/tmp" });
+    const r = await runCheck(atom, { cwd: tmpdir() });
     expect(r.verdict).toBe("pass");
   });
 
@@ -273,37 +273,37 @@ describe("runJudged（quiz / feynman / derivation 的三态）", () => {
   const neverJudge = () => vi.fn(async () => ({ verdict: "pass" as const, feedback: "" }));
 
   it("judge 判 pass / fail → 对应 verdict，feedback 作为 detail（截到 FEEDBACK_MAX_CHARS）", async () => {
-    const pass = await runCheck(atom, { cwd: "/tmp", answer: "a", judge: async () => ({ verdict: "pass", feedback: "讲对了" }) });
+    const pass = await runCheck(atom, { cwd: tmpdir(), answer: "a", judge: async () => ({ verdict: "pass", feedback: "讲对了" }) });
     expect(pass).toEqual({ verdict: "pass", detail: "讲对了" });
-    const fail = await runCheck(atom, { cwd: "/tmp", answer: "a", judge: async () => ({ verdict: "fail", feedback: "缺关键步骤" }) });
+    const fail = await runCheck(atom, { cwd: tmpdir(), answer: "a", judge: async () => ({ verdict: "fail", feedback: "缺关键步骤" }) });
     expect(fail).toEqual({ verdict: "fail", detail: "缺关键步骤" });
-    const long = await runCheck(atom, { cwd: "/tmp", answer: "a", judge: async () => ({ verdict: "fail", feedback: "长".repeat(1000) }) });
+    const long = await runCheck(atom, { cwd: tmpdir(), answer: "a", judge: async () => ({ verdict: "fail", feedback: "长".repeat(1000) }) });
     expect(long.detail).toHaveLength(FEEDBACK_MAX_CHARS);
   });
 
   it("没传 answer → unavailable / nothing_to_answer，judge 根本不调用", async () => {
     const judgeFn = neverJudge();
-    const r = await runCheck(atom, { cwd: "/tmp", judge: judgeFn });
+    const r = await runCheck(atom, { cwd: tmpdir(), judge: judgeFn });
     expect(r).toEqual({ verdict: "unavailable", reason: "nothing_to_answer", detail: "未提供作答内容" });
     expect(judgeFn).not.toHaveBeenCalled();
   });
 
   it("交白卷（空白作答）→ 同样 nothing_to_answer，不拿空作答去问 LLM", async () => {
     const judgeFn = neverJudge();
-    const r = await runCheck(atom, { cwd: "/tmp", answer: "  \n", judge: judgeFn });
+    const r = await runCheck(atom, { cwd: tmpdir(), answer: "  \n", judge: judgeFn });
     expect(r).toEqual({ verdict: "unavailable", reason: "nothing_to_answer", detail: "未提供作答内容" });
     expect(judgeFn).not.toHaveBeenCalled();
   });
 
   it("没配置 judge → unavailable / no_model", async () => {
-    const r = await runCheck(atom, { cwd: "/tmp", answer: "a" });
+    const r = await runCheck(atom, { cwd: tmpdir(), answer: "a" });
     expect(r).toEqual({ verdict: "unavailable", reason: "no_model", detail: "未配置 judge LLM，无法评分" });
   });
 
   it("judge 抛异常 → unavailable / model_error，而不是 fail", async () => {
     const atom2 = parseAtom({ id: "ka/t-judge-err", title: "t", kind: "concept", check: { type: "quiz", prompt: "p", answer: "ref" } });
     const r = await runCheck(atom2, {
-      cwd: "/tmp",
+      cwd: tmpdir(),
       answer: "随便答",
       judge: async () => {
         throw new Error("LLM 502");
@@ -315,7 +315,7 @@ describe("runJudged（quiz / feynman / derivation 的三态）", () => {
 
   it("judge 自己返回 unavailable（tutor.judge 的形态）→ 原样透传", async () => {
     const r = await runCheck(atom, {
-      cwd: "/tmp",
+      cwd: tmpdir(),
       answer: "a",
       judge: async () => ({ verdict: "unavailable", reason: "model_error", detail: "judge 输出无法解析：…" }),
     });
@@ -331,7 +331,7 @@ describe("runJudged（quiz / feynman / derivation 的三态）", () => {
     });
     let seenRef = "";
     await runCheck(deriv, {
-      cwd: "/tmp",
+      cwd: tmpdir(),
       answer: "逐步推导",
       judge: async (_q, ref) => {
         seenRef = ref;
