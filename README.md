@@ -17,10 +17,10 @@ diagnose → recommend → guide → verify → settle → (回到 diagnose)
 | 包 | 职责 |
 |---|---|
 | `@learnloop/core` | Knowledge Atom schema（check 驱动 mastery）+ 依赖图（拓扑/环检测/状态推导） |
-| `@learnloop/durable` | pi-durable 封装：Workspace、rewindable mastery doc、证据链状态机、只读快照 |
-| `@learnloop/agent` | loop 五动作实现 + 碎片计划 + 语音与联网 |
-| `@learnloop/cli` | 命令行入口 |
-| `@learnloop/daemon` | 常驻的 Router-Worker：聊天通道里做题、问答、丢链接；到期时主动找人（先 observe 后 auto） |
+| `@learnloop/durable` | pi-durable 封装：Workspace、rewindable mastery doc、证据链状态机、陪学持久化与盲区信号、只读快照与历史回放、单写者代理 |
+| `@learnloop/agent` | loop 五动作实现 + 碎片计划（盲区加权）+ 候选策展 + Obsidian 只读投影 + 语音/文档/OCR/联网 |
+| `@learnloop/cli` | 命令行入口 + 本地莫兰迪 Web 工作台（`learnloop web`）与 Obsidian 导出（`learnloop export`） |
+| `@learnloop/daemon` | 常驻的 Router-Worker：话题并发聊天做题、持久陪学、异步链接/文档摄取、手写图片 OCR 批改；到期主动找人（先 observe 后 auto） |
 
 ## 快速开始
 
@@ -40,14 +40,13 @@ learnloop status
 learnloop plan
 ```
 
-`status` 默认只列需要你处理的事（今日计划、到期复习、未判定项与健康异常），`status --all` 看全部原子；
-`history <slug>` 看单个原子的证据链。其余命令（next / study / check / review / settle / import-done）与全部选项见 `learnloop help`。
-study / check / settle 需要 LLM 配置：`.env.omlx`（本地 oMLX，优先）→ `.env` → `.env.local`，
+`status` 默认只列需要你处理的事（今日计划、到期复习、未判定项、薄弱盲区与健康异常），`status --all` 看全部原子；
+`history <slug>` 看单个原子的证据链。其余命令（`next` / `study` / `check`（含 `--voice` / `--image` / `--answer-file`）/ `review` / `settle` / `import-done` / `ingest` / `candidates` / `web` / `export`）与全部选项见 `learnloop help`。
+study / check / settle / ingest 需要 LLM 配置：`.env.omlx`（本地 oMLX，优先）→ `.env` → `.env.local`，
 键为 `LEARNLOOP_BASE_URL` / `LEARNLOOP_API_KEY` / `LEARNLOOP_MODEL`。
 
-碎片时间与聊天通道（进行中）：`learnloop next --minutes 5` 挑一道几分钟能答完的检验；`learnloop daemon` 启动常驻的
-Router-Worker（终端通道，或 `--channel feishu`）；`learnloop rhythm` 管它什么时候主动找你。语音作答与联网问答另需
-`DEEPSEEK_API_KEY`，飞书另需 `LEARNLOOP_FEISHU_*`。详见 [日常使用](docs/usage.md)。
+碎片时间、聊天通道与可视化视图：`learnloop next --minutes 5` 挑一道几分钟能答完的检验；`learnloop daemon` 启动常驻的
+Router-Worker（终端通道，或 `--channel feishu`，支持语音、文档异步摄取与手写推导图 OCR）；`learnloop rhythm` 管它什么时候主动找你；`learnloop web` 启动本地莫兰迪 Web 工作台（另有跨平台 Windows/macOS 桌面封装 [apps/desktop](apps/desktop/README.md)）；`learnloop export --vault <dir>` 导出 Obsidian 只读投影。语音/文档/OCR/联网另需 `DEEPSEEK_API_KEY`，飞书另需 `LEARNLOOP_FEISHU_*`。详见 [日常使用](docs/usage.md)。
 
 ## 原子格式（atoms/*.yaml）
 

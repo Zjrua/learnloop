@@ -37,3 +37,15 @@ learnloop 的阶段交付记录，append-only：完成的阶段打 ✅，进行�
   对 `pi-durable` 私有字段的反射依赖）；`scripts/record-check.mts` 补齐默认 `observe` → `--mode auto` 与 `unavailable` 三态；
   `learnloop rhythm` 新增推送响应率、到期复习按时率与 `learning → done` 平均天数统计；修复 `plan.ts` `arch` 线被过滤、`daemon --mode`
   锁前改库、飞书 `sentCards` 无界缓存与 `auto` 模式污染影子日志四项审计缺陷
+- **M10 🚧** 话题并发、陪学持久化与 `InterestDoc` 盲区闭环（工程落地完成，随 M7/M8/M9 真实飞书观察窗口一并收官）：
+  `daemon.ts` 按 `threadKey` 拆出 `threadChains` 分片并发与同步去重，URL/文档摄取改为 `runAsyncIngest` + `inFlightJobs` 异步回执（不阻塞其他话题与卡片按钮）；
+  `TutorDoc`（保持 v1 兼容）新增 `active` 持久化多轮陪学 `history`（上限 24）与渐进摘要，daemon 重启后懒恢复并校 TTL；
+  新增 `InterestDoc`（`ALL_DOCS` 增至 7 份，单写者代理与 `openSnapshot` 同步支持），检验失败/陪学追问自动记入盲区信号、通过自动消解，接入 `planDay` / `planFragment` / `status` / `next` / `rhythm` 排序与视图
+- **M11 🚧** 深度多模态摄取、候选策展与手写推导 OCR 批改（工程落地完成，随 M7/M8/M9 真实飞书观察窗口一并收官）：
+  `voice.ts` 新增 DeepSeek `/v1/files` 文档解析（`parseDocumentFile`，本地 `.md`/`.txt` 零网络直读）与 `/v1/tools/ocr` + 可选视觉回退（`ocrImage` + 标注清理）；
+  `ingest.ts` 注入既有原子图谱目录并支持 Kahn DAG 环/悬空依赖校验，新增 `ingestDocument`；飞书通道支持下载 `file` / `image` 消息并在出错时明确回复；
+  新增 `learnloop ingest`、`learnloop candidates list|show|check|promote`（含 `ROWS` 生成保护与 `--to-rows`）与 `learnloop check --image` / `--answer-file`（OCR 失败或空文本落三态 `unavailable`，飞书拍照答推导题不误关在途题目）
+- **可选视图层 🚧** 本地莫兰迪 Web 工作台、跨平台桌面封装与 Obsidian 只读投影收编（工程落地完成，单测与端到端验证通过）：
+  `packages/durable/src/snapshot.ts` 新增 `replayMasteryAsOfDate` / `masteryAsOf` / `rootEntryIds` 历史回放；
+  新增零依赖本地 Web 工作台 `learnloop web`（`127.0.0.1`、只读快照看板、SVG 依赖图 + 历史时间轴滑块、非 `done` 防剧透、保存即验 `fs.watch` + SSE、显式 `record=true` 经单写者写库、Host/Origin/Content-Type CSRF 防护）与跨平台 Windows/macOS Electron 桌面封装 `apps/desktop/`；
+  收编 Obsidian 只读投影引擎 `packages/agent/src/obsidian.ts` 与 `learnloop export --vault`（`scripts/export-obsidian.ts` 退化为薄包装，保留用户手写块、`done` 讲义门禁、`.base` + JSON Canvas 1.0、`--dry-run` / `--prune`）
