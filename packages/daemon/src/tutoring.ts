@@ -6,7 +6,13 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Atom, Graph } from "@learnloop/core";
-import type { OutboundCard, Workspace } from "@learnloop/durable";
+import {
+  TUTOR_HISTORY_LIMIT,
+  type OutboundCard,
+  type TutorSessionState,
+  type TutorTurn,
+  type Workspace,
+} from "@learnloop/durable";
 import {
   buildMasteryLine,
   condenseHistory,
@@ -38,6 +44,8 @@ export const THIS_TOPIC = new Set([
 
 /** 多久之内答过的题还算「刚才」：陪学开场会提到他当时怎么答的。 */
 const RECENT_ANSWER_MS = 2 * 3_600_000;
+/** 持久化在 TutorDoc 中的进行中陪学会话有效期（默认 24 小时）。 */
+export const TUTOR_SESSION_TTL_MS = 24 * 3_600_000;
 
 const normalize = (s: string): string => s.toLowerCase().replace(/[^\p{Script=Han}a-z0-9]+/gu, "");
 
@@ -89,6 +97,8 @@ export type TutoringDeps = {
     onDelta?: (accumulated: string) => void,
   ) => Promise<string>;
   readonly nowMs: () => number;
+  /** 进行中陪学会话的 TTL（毫秒），默认 24 小时 */
+  readonly sessionTtlMs?: number;
   readonly lastInboundId: ReadonlyMap<string, string>;
   /** 话题上若有未了结的题，收掉它并返回 true */
   readonly closeOpenAsk: (threadKey: string) => Promise<boolean>;
@@ -100,11 +110,25 @@ export type TutoringDeps = {
 
 export type TutoringRuntime = {
   active(threadKey: string): Promise<Tutoring | undefined>;
-  clear(threadKey: string): void;
+  clear(threadKey: string): Promise<void>;
   resolveAtom(threadKey: string, topic: string | undefined): Promise<Atom | undefined>;
   study(threadKey: string, atom: Atom, question?: string, voice?: boolean): Promise<void>;
   followUp(threadKey: string, t: Tutoring, asked: string, voice: boolean): Promise<void>;
 };
+
+function toSessionState(t: Tutoring): TutorSessionState {
+  const history: TutorTurn[] = t.history
+    .filter((m): m is TutorTurn => m.role === "user" || m.role === "assistant")
+    .slice(-TUTOR_HISTORY_LIMIT)
+    .map((m) => ({ role: m.role, content: m.content }));
+  return {
+    atomId: t.atom.id,
+    startedAt: t.startedAt,
+    history,
+    ...(t.summary.summary === undefined ? {} : { summary: t.summary.summary }),
+    summarizedCount: t.summary.summarizedCount,
+  };
+}
 
 export function createTutoring(deps: TutoringDeps): TutoringRuntime {
   const {
@@ -123,19 +147,57 @@ export function createTutoring(deps: TutoringDeps): TutoringRuntime {
     speakText,
     log,
   } = deps;
+  const sessionTtlMs = deps.sessionTtlMs ?? TUTOR_SESSION_TTL_MS;
 
   const sessions = new Map<string, Tutoring>();
 
-  /** 这个话题上还在进行的陪学。之后又出过题（比如主动推送）的话，它已经过去了。 */
+  async function clear(threadKey: string): Promise<void> {
+    sessions.delete(threadKey);
+    await workspace.setTutorSession(threadKey, undefined);
+  }
+
+  /** 这个话题上还在进行的陪学。内存未命中时从 TutorDoc 懒恢复；超时或之后又出过题则自动作废。 */
   async function active(threadKey: string): Promise<Tutoring | undefined> {
-    const t = sessions.get(threadKey);
-    if (t === undefined) return undefined;
-    const askedAt = (await workspace.tutorMemory())[threadKey]?.askedAt;
-    if (askedAt !== undefined && Date.parse(askedAt) > t.startedAt) {
-      sessions.delete(threadKey);
+    const memory = (await workspace.tutorMemory())[threadKey];
+    const askedAt = memory?.askedAt;
+    const askedMs = askedAt !== undefined && askedAt !== "" ? Date.parse(askedAt) : Number.NaN;
+    const now = nowMs();
+
+    const cached = sessions.get(threadKey);
+    if (cached !== undefined) {
+      if ((Number.isFinite(askedMs) && askedMs > cached.startedAt) || now - cached.startedAt > sessionTtlMs) {
+        sessions.delete(threadKey);
+        if (memory?.active !== undefined) await workspace.setTutorSession(threadKey, undefined);
+        return undefined;
+      }
+      return cached;
+    }
+
+    const persisted = memory?.active;
+    if (persisted === undefined) return undefined;
+    if ((Number.isFinite(askedMs) && askedMs > persisted.startedAt) || now - persisted.startedAt > sessionTtlMs) {
+      await workspace.setTutorSession(threadKey, undefined);
       return undefined;
     }
-    return t;
+    const atom = graph.atoms.get(persisted.atomId);
+    if (atom === undefined) {
+      await workspace.setTutorSession(threadKey, undefined);
+      return undefined;
+    }
+    const restored: Tutoring = {
+      atom,
+      startedAt: persisted.startedAt,
+      history: persisted.history.slice(-TUTOR_HISTORY_LIMIT).map((turn) => ({
+        role: turn.role,
+        content: turn.content,
+      })),
+      summary: {
+        summary: persisted.summary,
+        summarizedCount: persisted.summarizedCount,
+      },
+    };
+    sessions.set(threadKey, restored);
+    return restored;
   }
 
   /** 最近的作答还站得住吗：陪学的上下文里要带「他刚才是怎么答的」。 */
@@ -161,7 +223,8 @@ export function createTutoring(deps: TutoringDeps): TutoringRuntime {
    *  话题认不出来但这个话题上刚有过题，多半是在追问它。都认不出来返回 undefined。 */
   async function resolveAtom(threadKey: string, topic: string | undefined): Promise<Atom | undefined> {
     const asked = (await workspace.tutorMemory())[threadKey];
-    const last = asked === undefined ? undefined : graph.atoms.get(asked.atomId);
+    // askedAt === "" 表示仅由直接讲解写入了 TutorDoc，之前并没有出过题
+    const last = asked === undefined || asked.askedAt === "" ? undefined : graph.atoms.get(asked.atomId);
     if (topic === undefined || THIS_TOPIC.has(topic)) return last;
     return findAtom(graph, topic) ?? last;
   }
@@ -217,14 +280,29 @@ export function createTutoring(deps: TutoringDeps): TutoringRuntime {
       else await say(threadKey, msg);
       return;
     }
-    sessions.set(threadKey, {
+    const now = nowMs();
+    const session: Tutoring = {
       atom,
-      startedAt: nowMs(),
+      startedAt: now,
       history: [
         { role: "user", content: question ?? "给我讲讲这块。" },
         { role: "assistant", content: text },
       ],
       summary: EMPTY_SUMMARY,
+    };
+    sessions.set(threadKey, session);
+    await workspace.setTutorSession(threadKey, toSessionState(session));
+    const trimmedQuestion = question?.trim();
+    await workspace.recordInterestSignal({
+      at: new Date(now).toISOString(),
+      source: "tutor",
+      summary:
+        trimmedQuestion !== undefined && trimmedQuestion !== ""
+          ? `${atom.title}：${trimmedQuestion.slice(0, 120)}`
+          : `请求讲解：${atom.title}`,
+      relatedAtomId: atom.id,
+      tags: atom.tags,
+      weightDelta: 1,
     });
     const finalCard: OutboundCard = {
       title: cardTitle,
@@ -286,7 +364,26 @@ export function createTutoring(deps: TutoringDeps): TutoringRuntime {
       return;
     }
     const turns: LlmMessage[] = [...t.history, { role: "user", content: asked }, { role: "assistant", content: reply }];
-    t.history = turns.length > 24 ? turns.slice(-24) : turns;
+    if (turns.length > TUTOR_HISTORY_LIMIT) {
+      const dropped = turns.length - TUTOR_HISTORY_LIMIT;
+      t.history = turns.slice(-TUTOR_HISTORY_LIMIT);
+      t.summary = {
+        summary: t.summary.summary,
+        summarizedCount: Math.max(0, t.summary.summarizedCount - dropped),
+      };
+    } else {
+      t.history = turns;
+    }
+    await workspace.setTutorSession(threadKey, toSessionState(t));
+    const trimmedAsked = asked.trim();
+    await workspace.recordInterestSignal({
+      at: new Date(nowMs()).toISOString(),
+      source: "tutor",
+      summary: trimmedAsked === "" ? `追问：${t.atom.title}` : `${t.atom.title}：${trimmedAsked.slice(0, 120)}`,
+      relatedAtomId: t.atom.id,
+      tags: t.atom.tags,
+      weightDelta: 1,
+    });
     const finalCard: OutboundCard = {
       title: cardTitle,
       subtitle: cardSubtitle,
@@ -307,9 +404,7 @@ export function createTutoring(deps: TutoringDeps): TutoringRuntime {
 
   return {
     active,
-    clear: (threadKey) => {
-      sessions.delete(threadKey);
-    },
+    clear,
     resolveAtom,
     study,
     followUp,

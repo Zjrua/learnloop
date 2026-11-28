@@ -11,7 +11,7 @@
  */
 
 import { localDate, readyAtoms, type Atom, type Graph, type MasteryState } from "@learnloop/core";
-import type { MasteryValue } from "@learnloop/durable";
+import type { InterestValue, MasteryValue } from "@learnloop/durable";
 import { scheduleOf, type ReviewSchedule } from "./review.ts";
 
 /** 四线记录表的列序（progress.md 的表头顺序，与线 tag 名有一处不同：llm-arch vs arch） */
@@ -49,7 +49,39 @@ export type PlanInput = {
   readonly today?: string;
   /** 显式指定今日线（--lines），优先于自动推导 */
   readonly lines?: readonly string[];
+  /** 兴趣/盲区信号（InterestDoc）：可选；传入时优先推荐未解决盲区及高权重标签对应的原子 */
+  readonly interest?: InterestValue;
 };
+
+/** 收集未解决盲区信号直接关联的原子的 id 集合。 */
+function openWeakAtomIds(interest: InterestValue | undefined): Set<string> {
+  const out = new Set<string>();
+  if (interest === undefined) return out;
+  for (const sig of interest.weaknessSignals) {
+    if (sig.status === "open" && sig.relatedAtomId !== undefined) {
+      out.add(sig.relatedAtomId);
+    }
+  }
+  return out;
+}
+
+/** 原子命中的正向兴趣/盲区标签总权重。 */
+function interestTagScore(atom: Atom, interest: InterestValue | undefined): number {
+  if (interest === undefined) return 0;
+  let score = 0;
+  for (const tag of atom.tags) {
+    const w = interest.tagWeights[tag]?.weight;
+    if (w !== undefined && w > 0) score += w;
+  }
+  return score;
+}
+
+/** interest 是否包含任何有效的盲区或正权重标签（无信号时保持原排序完全不变）。 */
+function hasActiveInterest(interest: InterestValue | undefined, openWeak: ReadonlySet<string>): boolean {
+  if (interest === undefined) return false;
+  if (openWeak.size > 0) return true;
+  return Object.values(interest.tagWeights).some((w) => w.weight > 0);
+}
 
 const dayDiff = (a: string, b: string): number =>
   Math.round((Date.parse(a) - Date.parse(b)) / 86_400_000);
@@ -122,11 +154,30 @@ export function planDay(input: PlanInput): DailyPlan {
     }
   }
 
-  const suggested: LinePlan[] = picked.map((line) => ({
-    line,
-    ready: (readyByLine.get(line) ?? []).slice(0, 2),
-    due: dueByLine.get(line) ?? [],
-  }));
+  const openWeak = openWeakAtomIds(input.interest);
+  const boostInterest = hasActiveInterest(input.interest, openWeak);
+  const rankByInterest = (a: Atom, b: Atom): number => {
+    const wa = openWeak.has(a.id) ? 1 : 0;
+    const wb = openWeak.has(b.id) ? 1 : 0;
+    if (wa !== wb) return wb - wa;
+    const sa = interestTagScore(a, input.interest);
+    const sb = interestTagScore(b, input.interest);
+    return sb - sa;
+  };
+
+  const suggested: LinePlan[] = picked.map((line) => {
+    const lineReady = [...(readyByLine.get(line) ?? [])];
+    const lineDue = [...(dueByLine.get(line) ?? [])];
+    if (boostInterest) {
+      lineReady.sort(rankByInterest);
+      lineDue.sort((a, b) => rankByInterest(a.atom, b.atom));
+    }
+    return {
+      line,
+      ready: lineReady.slice(0, 2),
+      due: lineDue,
+    };
+  });
 
   const otherDue = [...dueByLine.entries()]
     .filter(([line]) => !picked.includes(line))
@@ -201,5 +252,25 @@ export function planFragment(input: PlanInput & { readonly minutes: number }): F
 
   due.sort((a, b) => a.dueInDays - b.dueInDays);
   ready.sort((a, b) => a.atom.estimateMin - b.atom.estimateMin);
-  return { minutes: input.minutes, items: [...due, ...learning, ...ready].slice(0, cap) };
+  const combined: FragmentItem[] = [...due, ...learning, ...ready];
+
+  const openWeak = openWeakAtomIds(input.interest);
+  if (hasActiveInterest(input.interest, openWeak)) {
+    const tierOf = (item: FragmentItem): number =>
+      item.why === "due" ? 0 : item.why === "learning" ? 1 : 2;
+    combined.sort((a, b) => {
+      const wa = openWeak.has(a.atom.id) ? 1 : 0;
+      const wb = openWeak.has(b.atom.id) ? 1 : 0;
+      if (wa !== wb) return wb - wa;
+      const ta = tierOf(a);
+      const tb = tierOf(b);
+      if (ta !== tb) return ta - tb;
+      const sa = interestTagScore(a.atom, input.interest);
+      const sb = interestTagScore(b.atom, input.interest);
+      if (sa !== sb) return sb - sa;
+      return 0;
+    });
+  }
+
+  return { minutes: input.minutes, items: combined.slice(0, cap) };
 }

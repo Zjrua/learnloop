@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { buildGraph, deriveStates, type Atom, type Graph, type MasteryState } from "@learnloop/core";
-import type { AtomMastery, MasteryValue } from "@learnloop/durable";
+import type { AtomMastery, InterestValue, MasteryValue } from "@learnloop/durable";
+import { defaultInterest } from "@learnloop/durable";
 import { planDay } from "../src/plan.ts";
 
 /** 最小原子工厂：首个 tag 即线名（与 gen-atoms 约定一致） */
@@ -122,5 +123,35 @@ describe("planDay", () => {
     const archPlan = plan.suggested.find((p) => p.line === "arch");
     // arch 有到期项即可被补线选中
     expect(archPlan?.due.map((d) => d.atom.id)).toEqual(["ka/arch-a"]);
+  });
+
+  it("传入空 interest 时与不传保持完全一致；有未解决盲区或高权重标签时优先排前", () => {
+    const ml1: Atom = { ...atom("ml-1", "ml"), tags: ["ml", "linear"] };
+    const ml2: Atom = { ...atom("ml-2", "ml"), tags: ["ml", "attention"] };
+    const ml3: Atom = { ...atom("ml-3", "ml"), tags: ["ml", "loss"] };
+    const { graph, states } = setup([ml1, ml2, ml3]);
+
+    const base = planDay({ graph, states, mastery: {}, today: "2026-10-15" });
+    const withEmpty = planDay({ graph, states, mastery: {}, today: "2026-10-15", interest: defaultInterest() });
+    expect(withEmpty.suggested[0]?.ready.map((a) => a.id)).toEqual(base.suggested[0]?.ready.map((a) => a.id));
+    expect(base.suggested[0]?.ready.map((a) => a.id)).toEqual(["ka/ml-1", "ka/ml-2"]);
+
+    const interest: InterestValue = {
+      tagWeights: { attention: { weight: 3, updatedAt: "2026-10-15T00:00:00Z" } },
+      weaknessSignals: [
+        {
+          id: "sig-1",
+          at: "2026-10-15T00:00:00Z",
+          source: "check-fail",
+          summary: "ml-3 未通过",
+          relatedAtomId: "ka/ml-3",
+          tags: ["ml", "loss"],
+          status: "open",
+        },
+      ],
+    };
+    const boosted = planDay({ graph, states, mastery: {}, today: "2026-10-15", interest });
+    // ml-3 命中未解决盲区排第一，ml-2 命中高权重 tag attention 排第二
+    expect(boosted.suggested[0]?.ready.map((a) => a.id)).toEqual(["ka/ml-3", "ka/ml-2"]);
   });
 });

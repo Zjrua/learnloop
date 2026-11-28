@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { buildGraph, deriveStates, parseAtom, type Atom } from "@learnloop/core";
-import type { AtomMastery, MasteryValue, UnjudgedValue } from "@learnloop/durable";
+import type { AtomMastery, InterestValue, MasteryValue, UnjudgedValue } from "@learnloop/durable";
 import { defaultRhythm } from "@learnloop/durable";
 import {
+  formatInterestLines,
   formatRhythmMetrics,
   healthOf,
   historyLines,
+  interestSummary,
   needsMe,
   rhythmMetrics,
   unjudgedItems,
@@ -214,5 +216,78 @@ describe("rhythmMetrics（运行指标）", () => {
     expect(formatted).toContain("50%（2/4 已答");
     expect(formatted).toContain("67%（2/3 未逾期，1 个到期）");
     expect(formatted).toContain("平均 2 天（基于 2 个闭环转 done 原子）");
+  });
+});
+
+describe("interestSummary / formatInterestLines（盲区与薄弱标签渲染）", () => {
+  const sampleInterest: InterestValue = {
+    tagWeights: {
+      ml: { weight: 2, updatedAt: "2026-11-22T01:00:00Z" },
+      agent: { weight: 5, updatedAt: "2026-11-23T02:00:00Z" },
+      zero: { weight: 0, updatedAt: "2026-11-23T03:00:00Z" },
+    },
+    weaknessSignals: [
+      {
+        id: "s1",
+        at: "2026-11-22T01:00:00Z",
+        source: "check-fail",
+        summary: "缺少工具协议细节",
+        relatedAtomId: "ka/agent-a",
+        tags: ["agent"],
+        status: "open",
+      },
+      {
+        id: "s2",
+        at: "2026-11-23T05:00:00Z",
+        source: "tutor",
+        summary: "追问反向传播",
+        relatedAtomId: "ka/ml-a",
+        tags: ["ml"],
+        status: "open",
+      },
+      {
+        id: "s3",
+        at: "2026-11-23T06:00:00Z",
+        source: "check-fail",
+        summary: "已掌握的旧盲区",
+        relatedAtomId: "ka/arch-a",
+        tags: ["arch"],
+        status: "resolved",
+      },
+    ],
+  };
+
+  it("未传 interest 时向后兼容：needsMe 返回空数组，formatInterestLines 返回空行", () => {
+    const me = needsMe({ graph, states, mastery, unjudged, today: TODAY });
+    expect(me.weaknesses).toEqual([]);
+    expect(me.topWeakTags).toEqual([]);
+    expect(formatInterestLines(undefined)).toEqual([]);
+  });
+
+  it("只展示未解决盲区（按时间倒序）与正权重标签（按权重降序），并可选附带到 rhythmMetrics 输出", () => {
+    const sum = interestSummary(sampleInterest);
+    expect(sum.openSignals.map((s) => s.id)).toEqual(["s2", "s1"]);
+    expect(sum.topTags).toEqual([
+      ["agent", 5],
+      ["ml", 2],
+    ]);
+
+    const me = needsMe({ graph, states, mastery, unjudged, today: TODAY, interest: sampleInterest });
+    expect(me.weaknesses.map((s) => s.id)).toEqual(["s2", "s1"]);
+    expect(me.topWeakTags).toEqual([
+      ["agent", 5],
+      ["ml", 2],
+    ]);
+
+    const lines = formatInterestLines(sampleInterest).join("\n");
+    expect(lines).toContain("agent(5) · ml(2)");
+    expect(lines).toContain("待巩固盲区 (2)");
+    expect(lines).toContain("[ml-a] 追问反向传播（tutor）");
+    expect(lines).toContain("[agent-a] 缺少工具协议细节（check-fail）");
+    expect(lines).not.toContain("已掌握的旧盲区");
+
+    const metricsWithInterest = formatRhythmMetrics(rhythmMetrics({}, defaultRhythm(), now), sampleInterest);
+    expect(metricsWithInterest.length).toBeGreaterThan(3);
+    expect(metricsWithInterest.join("\n")).toContain("agent(5)");
   });
 });

@@ -17,10 +17,12 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { createModels } from "@earendil-works/pi-ai/models";
 import { deriveStates, localDate, type Atom, type Graph } from "@learnloop/core";
 import {
+  RhythmDoc,
   ThreadRouteDoc,
   Workspace,
   acquireDaemonLock,
   startWriteBridge,
+  type InterestValue,
   type MasteryValue,
   type ProactiveMode,
   type UnjudgedValue,
@@ -119,6 +121,8 @@ export type DaemonOptions = {
   readonly setRetryTimer?: (callback: () => void, delayMs: number) => () => void;
   /** 一道题等回答的时限，默认 30 分钟 */
   readonly ttlMs?: number;
+  /** 进行中多轮陪学会话的有效期（毫秒），默认 24 小时 */
+  readonly tutorSessionTtlMs?: number;
   /** 主动触达发到哪个话题。不传表示还不知道：学生第一次从通道发来「主场」会话的消息后记住 */
   readonly defaultThreadKey?: string;
   /** 启动时设置的主动触达模式（拿锁后写入，避免绕过锁改库） */
@@ -130,18 +134,46 @@ export type DaemonOptions = {
 
 export type Daemon = {
   readonly workspace: Workspace;
-  /** 一条外部消息进来。调用之间是串行的：后一条等前一条处理完 */
+  /** 一条外部消息进来。同一 threadKey 严格串行，不同 threadKey 可并发处理 */
   inbound(msg: InboundMessage): Promise<void>;
   /** 把发件箱里没送出去的都送掉 */
   flush(): Promise<void>;
-  /** 等当前在跑的任务都跑完（睡下的不算） */
+  /** 等当前在跑的 durable 任务与后台异步任务都安静下来（睡下的不算） */
   idle(): Promise<void>;
   close(): Promise<void>;
 };
 
-/** 下一个到期的碎片检验：纯从证据链推（到期 = lastPassedAt + 间隔），最早的到期时刻在前。 */
-export function nextDue(mastery: MasteryValue, graph: Graph, now: Date): { at: number; atomId: string; reason: string } | undefined {
-  let best: { at: number; atomId: string; reason: string } | undefined;
+/** 收集未解决盲区信号关联的原子 id。 */
+function openWeakAtomIds(interest: InterestValue | undefined): Set<string> {
+  const out = new Set<string>();
+  if (interest === undefined) return out;
+  for (const sig of interest.weaknessSignals) {
+    if (sig.status === "open" && sig.relatedAtomId !== undefined) out.add(sig.relatedAtomId);
+  }
+  return out;
+}
+
+function interestTagScore(atom: Atom, interest: InterestValue | undefined): number {
+  if (interest === undefined) return 0;
+  let score = 0;
+  for (const tag of atom.tags) {
+    const w = interest.tagWeights[tag]?.weight;
+    if (w !== undefined && w > 0) score += w;
+  }
+  return score;
+}
+
+/** 下一个到期的碎片检验：纯从证据链推（到期 = lastPassedAt + 间隔），最早的到期时刻在前；
+ *  若同时有多个已逾期候选且传入 interest，则优先推送命中未解决盲区或高权重标签的原子。 */
+export function nextDue(
+  mastery: MasteryValue,
+  graph: Graph,
+  now: Date,
+  interest?: InterestValue,
+): { at: number; atomId: string; reason: string } | undefined {
+  const nowMs = now.getTime();
+  const openWeak = openWeakAtomIds(interest);
+  let best: { at: number; atomId: string; reason: string; weak: number; tagScore: number } | undefined;
   for (const [atomId, record] of Object.entries(mastery)) {
     const atom = graph.atoms.get(atomId);
     if (atom === undefined || !answerableInFragment(atom) || record.lastPassedAt === undefined) continue;
@@ -150,15 +182,50 @@ export function nextDue(mastery: MasteryValue, graph: Graph, now: Date): { at: n
     const at = Date.parse(record.lastPassedAt) + s.intervalDays * DAY_MS;
     // 日期写坏了（解析不出时间）的记录不参与调度，否则睡到 NaN 会把调度器带偏
     if (!Number.isFinite(at)) continue;
-    if (best === undefined || at < best.at) {
-      best = {
-        at,
-        atomId,
-        reason: s.dueInDays <= 0 ? `到期复习，已逾期 ${Math.abs(s.dueInDays)} 天` : `还有 ${s.dueInDays} 天到期`,
-      };
+    const cand = {
+      at,
+      atomId,
+      reason: s.dueInDays <= 0 ? `到期复习，已逾期 ${Math.abs(s.dueInDays)} 天` : `还有 ${s.dueInDays} 天到期`,
+      weak: openWeak.has(atomId) ? 1 : 0,
+      tagScore: interestTagScore(atom, interest),
+    };
+    if (best === undefined) {
+      best = cand;
+      continue;
+    }
+    const candDue = cand.at <= nowMs;
+    const bestDue = best.at <= nowMs;
+    if (candDue && !bestDue) {
+      best = cand;
+    } else if (candDue && bestDue) {
+      if (
+        cand.weak > best.weak ||
+        (cand.weak === best.weak && cand.tagScore > best.tagScore) ||
+        (cand.weak === best.weak && cand.tagScore === best.tagScore && cand.at < best.at)
+      ) {
+        best = cand;
+      }
+    } else if (!candDue && !bestDue && cand.at < best.at) {
+      best = cand;
     }
   }
-  return best;
+  return best === undefined ? undefined : { at: best.at, atomId: best.atomId, reason: best.reason };
+}
+
+/** 从普通问答文本里保守匹配是否直接提到了某个知识点（避免单字误命中）。 */
+function matchChatAtom(graph: Graph, text: string): Atom | undefined {
+  const trimmed = text.trim();
+  if (trimmed === "") return undefined;
+  const key = trimmed.toLowerCase().replace(/[^\p{Script=Han}a-z0-9]+/gu, "");
+  if (key.length < 2) return undefined;
+  const atoms = [...graph.atoms.values()];
+  return (
+    atoms.find((a) => a.id === trimmed || a.id === `ka/${trimmed}`) ??
+    atoms.find((a) => {
+      const title = a.title.toLowerCase().replace(/[^\p{Script=Han}a-z0-9]+/gu, "");
+      return title.length >= 2 && key.includes(title);
+    })
+  );
 }
 
 const directOf = (mastery: MasteryValue): Map<string, "done" | "learning"> => {
@@ -169,8 +236,14 @@ const directOf = (mastery: MasteryValue): Map<string, "done" | "learning"> => {
 
 const id = (atomId: string): string => atomId.replace("ka/", "");
 
-function composePlan(graph: Graph, mastery: MasteryValue, now: Date): string {
-  const plan = planDay({ graph, states: deriveStates(graph, directOf(mastery)), mastery, today: localDate(now) });
+function composePlan(graph: Graph, mastery: MasteryValue, now: Date, interest?: InterestValue): string {
+  const plan = planDay({
+    graph,
+    states: deriveStates(graph, directOf(mastery)),
+    mastery,
+    today: localDate(now),
+    ...(interest === undefined ? {} : { interest }),
+  });
   const lines = [`📖 今日计划（${plan.today}）`];
   lines.push(`建议线: ${plan.suggested.length > 0 ? plan.suggested.map((p) => p.line).join(", ") : "无"}`);
   for (const p of plan.suggested) {
@@ -184,11 +257,23 @@ function composePlan(graph: Graph, mastery: MasteryValue, now: Date): string {
   return lines.join("\n");
 }
 
-function composeStatus(graph: Graph, mastery: MasteryValue, unjudged: UnjudgedValue, now: Date): string {
+function composeStatus(
+  graph: Graph,
+  mastery: MasteryValue,
+  unjudged: UnjudgedValue,
+  now: Date,
+  interest?: InterestValue,
+): string {
   const states = deriveStates(graph, directOf(mastery));
   const counts = { done: 0, learning: 0, ready: 0, locked: 0 };
   for (const s of states.values()) counts[s] += 1;
-  const plan = planDay({ graph, states, mastery, today: localDate(now) });
+  const plan = planDay({
+    graph,
+    states,
+    mastery,
+    today: localDate(now),
+    ...(interest === undefined ? {} : { interest }),
+  });
   const due = Object.values(mastery).filter((record) => {
     const s = scheduleOf(record, now);
     return s !== undefined && s.dueInDays <= 0;
@@ -348,9 +433,37 @@ async function bootDaemon(
     log,
   });
 
+  /** 等指定任务集合跑完当前阶段（睡下、等待、结束的都不算）：只盯本话题动过的任务，避免跨话题阻塞。 */
+  async function waitTasksQuiet(taskIds: readonly TaskId[]): Promise<void> {
+    if (taskIds.length === 0) return;
+    // clock-allow: wall-clock timeout for async SQLite commits
+    const deadline = Date.now() + IDLE_TIMEOUT_MS;
+    for (;;) {
+      let busyKind: string | undefined;
+      for (const taskId of taskIds) {
+        const t = await harness.getTask(taskId, ctx);
+        if (t === undefined) continue;
+        const s = t.state.status;
+        if (s === "running" || s === "pending" || s === "completing") {
+          busyKind = `${t.kind}:${s}`;
+          break;
+        }
+      }
+      if (busyKind === undefined) return;
+      // clock-allow: wall-clock timeout for async SQLite commits
+      if (Date.now() > deadline) {
+        throw new Error(`daemon 的任务一直没有安静下来：${busyKind}`);
+      }
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  }
+
   /** 停掉一道题。它可能早就不在了（进程在它了结的那一步退出，绑定留了下来）：找得到才停。 */
   async function abortIfPresent(taskId: number): Promise<void> {
-    if ((await harness.getTask(taskId as TaskId, ctx)) !== undefined) await harness.abortTask(taskId as TaskId, ctx);
+    if ((await harness.getTask(taskId as TaskId, ctx)) !== undefined) {
+      await harness.abortTask(taskId as TaskId, ctx);
+      await waitTasksQuiet([taskId as TaskId]);
+    }
   }
 
   /** 那道题已经不在了，绑定却还指着它：清掉（只清仍指向它的）。 */
@@ -370,6 +483,7 @@ async function bootDaemon(
     tutorOpening: deps.tutorOpening,
     tutorFollowUp: deps.tutorFollowUp,
     nowMs,
+    ...(options.tutorSessionTtlMs === undefined ? {} : { sessionTtlMs: options.tutorSessionTtlMs }),
     lastInboundId,
     closeOpenAsk: async (threadKey) => {
       const open = (await workspace.threadRoutes())[threadKey];
@@ -390,7 +504,7 @@ async function bootDaemon(
     workspace,
     judge: deps.judge,
     ttlMs,
-    nextDue: (mastery, now) => nextDue(mastery, options.graph, now),
+    nextDue: (mastery, now, interest) => nextDue(mastery, options.graph, now, interest),
     flush: outbox.flush,
     log,
     wantsVoice: (threadKey) => voiceThreads.has(threadKey),
@@ -401,15 +515,53 @@ async function bootDaemon(
     },
   });
 
-  const createMicroCheck = (input: { threadKey: string; atom: Atom; proactive: boolean }): Promise<unknown> =>
+  const createMicroCheck = (input: { threadKey: string; atom: Atom; proactive: boolean }): Promise<TaskId> =>
     harness.commit(
       (tx) =>
         tx.createTask(MicroCheck, { ...input, ttlMs }, { ownership: { kind: "conversation" }, conversationId: rootId }),
       ctx,
     );
 
-  // ---- 入站 ----
+  // ---- 后台异步任务与入站 ----
+  const inFlightJobs = new Set<Promise<void>>();
+
+  /** 异步摄取管线：立刻发回执，后台执行耗时拆解并在完成后推送汇报。
+   *  URL 摄取与后续 M11 文档摄取复用同一入口，不阻塞当前话题及其他话题。 */
+  async function runAsyncIngest(threadKey: string, label: string, job: () => Promise<string>): Promise<void> {
+    await outbox.say(threadKey, `⏳ 已收到 ${label}，正在后台拆解，完成后通知你。`);
+    await outbox.flush().catch((e: unknown) => log(`发件箱投递出错：${(e as Error).message}`));
+    const p = (async () => {
+      let reply: string;
+      try {
+        reply = await job();
+      } catch (e) {
+        log(`后台摄取出错（${label}）：${describeError(e)}`);
+        reply = `🔗 摄取失败（${label}）：${(e as Error).message}`;
+      }
+      await outbox.say(threadKey, reply);
+      await outbox.flush().catch((e: unknown) => log(`发件箱投递出错：${(e as Error).message}`));
+    })()
+      .catch((e: unknown) => {
+        log(`后台摄取收尾出错（${label}）：${describeError(e)}`);
+      })
+      .finally(() => {
+        inFlightJobs.delete(p);
+      });
+    inFlightJobs.add(p);
+  }
+
   const seen: string[] = [];
+  const seenSet = new Set<string>();
+  const markSeen = (msgId: string): boolean => {
+    if (seenSet.has(msgId)) return false;
+    seenSet.add(msgId);
+    seen.push(msgId);
+    if (seen.length > SEEN_LIMIT) {
+      const removed = seen.splice(0, seen.length - SEEN_LIMIT);
+      for (const old of removed) seenSet.delete(old);
+    }
+    return true;
+  };
   const chatHistory = new Map<string, LlmMessage[]>();
 
   async function chatWorker(threadKey: string, text: string, viaVoice: boolean): Promise<string> {
@@ -447,18 +599,20 @@ async function bootDaemon(
   }
 
   /** 学生自己要一道题：按 5 分钟的碎片挑，刚学完的那块优先。同一话题上还有题在等就先撤掉它。 */
-  async function startMicro(threadKey: string): Promise<void> {
+  async function startMicro(threadKey: string): Promise<TaskId | undefined> {
     const open = (await workspace.threadRoutes())[threadKey];
     if (open !== undefined) await abortIfPresent(open.taskId);
     // 先记下来：出了题，这段陪学就结束了
     const tutored = (await tutoring.active(threadKey))?.atom;
-    tutoring.clear(threadKey);
+    await tutoring.clear(threadKey);
     const mastery = await workspace.mastery();
+    const interest = await workspace.interest();
     const states = deriveStates(options.graph, directOf(mastery));
     const plan = planFragment({
       graph: options.graph,
       states,
       mastery,
+      interest,
       minutes: MICRO_MINUTES,
       today: localDate(new Date(nowMs())),
     });
@@ -467,13 +621,13 @@ async function bootDaemon(
       tutored !== undefined && answerableInFragment(tutored) && states.get(tutored.id) !== "locked" ? tutored : plan.items[0]?.atom;
     if (atom === undefined) {
       await outbox.say(threadKey, "眼下没有适合碎片时间做的检验。在电脑前用 learnloop plan 看今天的计划，或丢个链接给我拆成候选原子。");
-      return;
+      return undefined;
     }
-    await createMicroCheck({ threadKey, atom, proactive: false });
+    return createMicroCheck({ threadKey, atom, proactive: false });
   }
 
   async function stopAsk(threadKey: string): Promise<void> {
-    tutoring.clear(threadKey);
+    await tutoring.clear(threadKey);
     const open = (await workspace.threadRoutes())[threadKey];
     if (open === undefined) {
       await outbox.say(threadKey, "现在没有在等的题。回「来一题」随时开始。");
@@ -484,39 +638,54 @@ async function bootDaemon(
     await outbox.say(threadKey, "好，这道题先放着。");
   }
 
-  /** 路由并分派。返回「回答投给了哪道题」（没有则是 undefined）。 */
-  async function dispatch(threadKey: string, text: string, rerouted: boolean, viaVoice: boolean): Promise<TaskId | undefined> {
+  /** 路由并分派。返回本次动过的检验任务：answered 表示投递了回答的题，watch 表示收尾需要等它安静的题。 */
+  async function dispatch(
+    threadKey: string,
+    text: string,
+    rerouted: boolean,
+    viaVoice: boolean,
+  ): Promise<{ readonly answered?: TaskId; readonly watch?: TaskId }> {
     const open = (await workspace.threadRoutes())[threadKey];
     const decision = await route(deps.assessor, { text, hasAudio: false, asked: open !== undefined });
 
     if (decision.action === "attach") {
       const taskId = open!.taskId as TaskId;
       // 没有内容可投：什么都不做，题目继续等着
-      if (text === "") return taskId;
+      if (text === "") return { answered: taskId, watch: taskId };
       const result = await harness.signal(taskId, StudentAnswer, "answer", { text }, ctx);
       if (result === "closed" || result === "not_found") {
         // 那道题已经结束（比如刚好超时）：只清掉仍指向它的绑定，当作新消息重新路由
         await clearRoute(threadKey, open!.taskId);
         if (!rerouted) return dispatch(threadKey, text, true, viaVoice);
-        return undefined;
+        return {};
       }
       if (result === "duplicate") await outbox.say(threadKey, "这道题已经收到回答了，正在判。");
-      return taskId;
+      return { answered: taskId, watch: taskId };
     }
-    if (decision.action === "ignore") return undefined;
+    if (decision.action === "ignore") return {};
 
     const { intent } = decision;
     switch (intent.kind) {
-      case "micro":
-        await startMicro(threadKey);
-        break;
+      case "micro": {
+        const created = await startMicro(threadKey);
+        return created === undefined ? {} : { watch: created };
+      }
       case "plan":
-        await outbox.say(threadKey, composePlan(options.graph, await workspace.mastery(), new Date(nowMs())));
+        await outbox.say(
+          threadKey,
+          composePlan(options.graph, await workspace.mastery(), new Date(nowMs()), await workspace.interest()),
+        );
         break;
       case "status":
         await outbox.say(
           threadKey,
-          composeStatus(options.graph, await workspace.mastery(), await workspace.unjudged(), new Date(nowMs())),
+          composeStatus(
+            options.graph,
+            await workspace.mastery(),
+            await workspace.unjudged(),
+            new Date(nowMs()),
+            await workspace.interest(),
+          ),
         );
         break;
       case "stop":
@@ -551,19 +720,33 @@ async function bootDaemon(
       }
       case "chat": {
         const active = await tutoring.active(threadKey);
-        if (active === undefined) await sendChatReply(threadKey, text, viaVoice, viaVoice);
-        else await tutoring.followUp(threadKey, active, text, viaVoice);
+        if (active === undefined) {
+          const matched = matchChatAtom(options.graph, text);
+          if (matched !== undefined) {
+            await workspace.recordInterestSignal({
+              at: new Date(nowMs()).toISOString(),
+              source: "chat",
+              summary: text.trim().slice(0, 120),
+              relatedAtomId: matched.id,
+              tags: matched.tags,
+              weightDelta: 1,
+            });
+          }
+          await sendChatReply(threadKey, text, viaVoice, viaVoice);
+        } else {
+          await tutoring.followUp(threadKey, active, text, viaVoice);
+        }
         break;
       }
       case "ingest":
-        await outbox.say(threadKey, await deps.ingest(intent.url));
+        await runAsyncIngest(threadKey, intent.url, () => deps.ingest(intent.url));
         break;
     }
-    return undefined;
+    return {};
   }
 
   /** 卡片上的按钮：不花 token，直接分派。按钮的标识由 gradeCard / study 写在卡片上。 */
-  async function runButton(threadKey: string, button: NonNullable<InboundMessage["button"]>): Promise<void> {
+  async function runButton(threadKey: string, button: NonNullable<InboundMessage["button"]>): Promise<TaskId | undefined> {
     switch (button.id) {
       case "study":
       case "study_voice": {
@@ -573,39 +756,55 @@ async function bootDaemon(
         const target = atom ?? (await tutoring.resolveAtom(threadKey, undefined));
         if (target === undefined) await outbox.say(threadKey, "想学哪一块？回「讲解 <知识点名字>」；不知道名字就先回「来一题」。");
         else await tutoring.study(threadKey, target, undefined, button.id === "study_voice");
-        return;
+        return undefined;
       }
       case "again":
-        await startMicro(threadKey);
-        return;
+        return startMicro(threadKey);
       case "stop":
         await stopAsk(threadKey);
-        return;
+        return undefined;
       default:
         log(`不认识的按钮：${button.id}`);
+        return undefined;
     }
   }
 
-  /** 显式配置过的去向优先；否则学生第一次从「主场」会话发来消息时记住它。 */
+  /** 显式配置过的去向优先；否则学生第一次从「主场」会话发来消息时原子记住它。 */
   async function rememberHome(threadKey: string): Promise<void> {
     if (home0 !== "" || threadKey === "") return;
-    if ((await workspace.rhythm()).homeThreadKey !== undefined) return;
-    await workspace.setRhythm({ homeThreadKey: threadKey });
-    log(`记住主动触达的去处：${threadKey}`);
+    const remembered = await harness.commit(async (tx) => {
+      const r = await tx.doc(RhythmDoc);
+      if (r.homeThreadKey !== undefined) return false;
+      r.homeThreadKey = threadKey;
+      return true;
+    }, ctx);
+    if (remembered) log(`记住主动触达的去处：${threadKey}`);
   }
 
-  /** 等当前在跑的任务跑完（睡下、等待、结束的都不算）。调度器永远活着，所以不能用 waitForIdle。 */
+  /** 等当前在跑的 durable 任务与后台异步任务全部跑完（睡下、等待、结束的都不算）。调度器永远活着，所以不能用 waitForIdle。 */
   async function idle(): Promise<void> {
     // 按真实时间设上限：任务的每次提交都要落盘，假钟在 idle 期间不会推进，这里必须用墙钟
     // clock-allow: wall-clock timeout for async SQLite commits
     const deadline = Date.now() + IDLE_TIMEOUT_MS;
     for (;;) {
+      if (inFlightJobs.size > 0) {
+        // clock-allow: wall-clock timeout for in-flight background jobs
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          throw new Error(`daemon 的后台任务一直没有完成（剩余 ${inFlightJobs.size} 个）`);
+        }
+        await Promise.race([
+          Promise.all([...inFlightJobs]),
+          new Promise<void>((r) => setTimeout(r, Math.min(remaining, 50))),
+        ]);
+        continue;
+      }
       const page = await harness.commit((tx) => tx.scanTasks({}, 100, undefined), ctx);
       const busy = page.items.filter((t) => {
         const s = t.state.status;
         return s === "running" || s === "pending" || s === "completing";
       });
-      if (busy.length === 0) return;
+      if (busy.length === 0 && inFlightJobs.size === 0) return;
       // clock-allow: wall-clock timeout for async SQLite commits
       if (Date.now() > deadline) {
         throw new Error(`daemon 的任务一直没有安静下来：${busy.map((t) => `${t.kind}:${t.state.status}`).join(", ")}`);
@@ -615,22 +814,20 @@ async function bootDaemon(
   }
 
   async function inbound(msg: InboundMessage): Promise<void> {
-    if (seen.includes(msg.id)) return;
-    seen.push(msg.id);
-    if (seen.length > SEEN_LIMIT) seen.splice(0, seen.length - SEEN_LIMIT);
     // 学生第一次从「主场」会话发来消息：记住它，主动触达以后发到这里
     if (msg.home === true) await rememberHome(msg.threadKey);
 
-    // 点按钮和发消息走同一条路（去重、串行、收尾都一样），只是不用过 Router
+    // 点按钮和发消息走同一条路（去重、按话题串行、收尾都一样），只是不用过 Router
     if (msg.button !== undefined) {
       voiceThreads.delete(msg.threadKey);
+      let watch: TaskId | undefined;
       try {
-        await runButton(msg.threadKey, msg.button);
+        watch = await runButton(msg.threadKey, msg.button);
       } catch (e) {
         log(`处理按钮出错：${describeError(e)}`);
         await outbox.say(msg.threadKey, `点这个按钮时出了点问题：${(e as Error).message}`);
       }
-      await finish();
+      await finish(watch === undefined ? [] : [watch]);
       return;
     }
 
@@ -667,8 +864,13 @@ async function bootDaemon(
 
     // 转写出来的文字按普通文字消息路由：有题在等就是回答，否则可以是「停」「来一题」这样的命令，也可以是问答
     let answered: TaskId | undefined;
+    let watch: TaskId | undefined;
     try {
-      if (!skip) answered = await dispatch(msg.threadKey, text, false, msg.audio !== undefined);
+      if (!skip) {
+        const res = await dispatch(msg.threadKey, text, false, msg.audio !== undefined);
+        answered = res.answered;
+        watch = res.watch;
+      }
     } catch (e) {
       log(`处理消息出错：${(e as Error).message}`);
       await outbox.say(msg.threadKey, `处理这条消息时出了点问题：${(e as Error).message}`);
@@ -681,34 +883,40 @@ async function bootDaemon(
           await outbox.say(msg.threadKey, "你来晚了一步：这道题刚好过期，回答没有被判定。回「来一题」再答一次。");
         }
       }
-      await finish();
+      await finish(watch === undefined ? [] : [watch]);
       await stopTyping?.();
     }
   }
 
-  /** 一条消息处理完的收尾：等任务安静下来，再把回复送出去。不管上面顺不顺利都要走到这里。 */
-  async function finish(): Promise<void> {
+  /** 一条消息处理完的收尾：只等本话题动过的任务安静，再把回复送出去。不管上面顺不顺利都要走到这里。 */
+  async function finish(taskIds: readonly TaskId[] = []): Promise<void> {
     try {
-      await idle();
+      await waitTasksQuiet(taskIds);
     } catch (e) {
       log(`${(e as Error).message}`);
     }
     await outbox.flush().catch((e: unknown) => log(`发件箱投递出错：${(e as Error).message}`));
   }
 
-  // 入站串行处理：两条消息几乎同时到（聊天通道里很常见）时，后一条等前一条处理完再走，
-  // 免得两个回答抢同一道题，或者两条回复挤在一起送丢一条。
-  let chain: Promise<void> = Promise.resolve();
+  // 按 threadKey 分片串行：同一话题严格 FIFO（防抢题、防上下文竞态），不同话题互不阻塞；
+  // 消息 id 去重同步发生在入队前，连点两次立即拦截。
+  const threadChains = new Map<string, Promise<void>>();
   const enqueue = (msg: InboundMessage): Promise<void> => {
-    const run = chain
+    if (!markSeen(msg.id)) return Promise.resolve();
+    const key = msg.threadKey;
+    const prev = threadChains.get(key) ?? Promise.resolve();
+    const run = prev
       .then(() => inbound(msg))
       .catch((e: unknown) => {
         // 走到这里的只会是会话坏了之类的致命错误（处理消息时的普通错误在 inbound 里已经回给学生了）。
         // 记下来，不让它变成没人处理的 rejection；进程退不退由 onSessionFailed 的接线决定。
         log(`处理消息时出错：${describeError(e)}`);
       });
-    chain = run;
-    return run;
+    const tracked = run.finally(() => {
+      if (threadChains.get(key) === tracked) threadChains.delete(key);
+    });
+    threadChains.set(key, tracked);
+    return tracked;
   };
 
   // ---- 启动 ----

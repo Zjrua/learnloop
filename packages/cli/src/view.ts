@@ -1,7 +1,15 @@
 /** status / plan / history 的纯计算与文本组装：不碰 IO，便于单测。 */
 
 import type { Atom, Graph, MasteryState } from "@learnloop/core";
-import type { AtomMastery, MasteryValue, RhythmValue, UnjudgedEntry, UnjudgedValue } from "@learnloop/durable";
+import type {
+  AtomMastery,
+  InterestValue,
+  MasteryValue,
+  RhythmValue,
+  UnjudgedEntry,
+  UnjudgedValue,
+  WeaknessSignal,
+} from "@learnloop/durable";
 import { LINE_PRIORITY, type PlanInput, lineOf, planDay, scheduleOf } from "@learnloop/agent";
 import { id } from "./shared.ts";
 
@@ -30,7 +38,7 @@ export function unjudgedItems(unjudged: UnjudgedValue): UnjudgedItem[] {
 export const unjudgedLine = ({ atomId, entry }: UnjudgedItem): string =>
   `${id({ id: atomId })}  ${entry.check}  ${entry.at}  ${entry.reason}`;
 
-/** 「需要我做什么」的三项。 */
+/** 「需要我做什么」的三项（可选附带盲区信号与高频标签）。 */
 export type NeedsMe = {
   /** 今日计划建议的线（≤2 条） */
   readonly planLines: readonly string[];
@@ -38,7 +46,53 @@ export type NeedsMe = {
   readonly dueByLine: readonly (readonly [line: string, count: number])[];
   readonly dueCount: number;
   readonly unjudged: readonly UnjudgedItem[];
+  /** 未解决的盲区信号（按时间倒序；未传 interest 时为空数组） */
+  readonly weaknesses: readonly WeaknessSignal[];
+  /** 权重 > 0 的高频关注/薄弱标签（按权重降序；未传 interest 时为空数组） */
+  readonly topWeakTags: readonly (readonly [tag: string, weight: number])[];
 };
+
+export type InterestSummary = {
+  /** 未解决的盲区信号（按时间倒序，最近的在前） */
+  readonly openSignals: readonly WeaknessSignal[];
+  /** 权重 > 0 的标签按权重降序 */
+  readonly topTags: readonly (readonly [tag: string, weight: number])[];
+};
+
+export function interestSummary(interest: InterestValue | undefined, maxTags = 5): InterestSummary {
+  if (interest === undefined) return { openSignals: [], topTags: [] };
+  const openSignals = interest.weaknessSignals
+    .filter((s) => s.status === "open")
+    .sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
+  const topTags = Object.entries(interest.tagWeights)
+    .filter(([, v]) => v.weight > 0)
+    .sort(([, a], [, b]) =>
+      b.weight !== a.weight ? b.weight - a.weight : a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0,
+    )
+    .slice(0, maxTags)
+    .map(([tag, v]) => [tag, v.weight] as const);
+  return { openSignals, topTags };
+}
+
+export function formatInterestLines(
+  interest: InterestValue | undefined,
+  options: { readonly maxSignals?: number; readonly maxTags?: number } = {},
+): string[] {
+  const { openSignals, topTags } = interestSummary(interest, options.maxTags ?? 5);
+  const maxSignals = options.maxSignals ?? 5;
+  const lines: string[] = [];
+  if (topTags.length > 0) {
+    lines.push(`  高频薄弱标签:     ${topTags.map(([tag, w]) => `${tag}(${w})`).join(" · ")}`);
+  }
+  if (openSignals.length > 0) {
+    lines.push(`  待巩固盲区 (${openSignals.length}):`);
+    for (const sig of openSignals.slice(0, maxSignals)) {
+      const target = sig.relatedAtomId === undefined ? "" : `[${id({ id: sig.relatedAtomId })}] `;
+      lines.push(`    - ${target}${sig.summary}（${sig.source}）`);
+    }
+  }
+  return lines;
+}
 
 export function needsMe(input: PlanInput & { readonly unjudged: UnjudgedValue }): NeedsMe {
   const plan = planDay(input);
@@ -51,11 +105,14 @@ export function needsMe(input: PlanInput & { readonly unjudged: UnjudgedValue })
     ...priority,
     ...[...counts.keys()].filter((line) => !priority.includes(line)).sort(),
   ];
+  const interest = interestSummary(input.interest);
   return {
     planLines: plan.suggested.map((p) => p.line),
     dueByLine: order.filter((line) => counts.has(line)).map((line) => [line, counts.get(line) ?? 0] as const),
     dueCount: due.length,
     unjudged: unjudgedItems(input.unjudged),
+    weaknesses: interest.openSignals,
+    topWeakTags: interest.topTags,
   };
 }
 
@@ -193,7 +250,7 @@ export function rhythmMetrics(mastery: MasteryValue, rhythm: RhythmValue, now = 
 
 const pct = (rate: number): string => `${Math.round(rate * 100)}%`;
 
-export function formatRhythmMetrics(m: RhythmMetrics): string[] {
+export function formatRhythmMetrics(m: RhythmMetrics, interest?: InterestValue): string[] {
   const pushLine =
     m.pushResponseRate === undefined
       ? "  推送响应率:       暂无（尚无已送达并结清的主动推送）"
@@ -206,5 +263,5 @@ export function formatRhythmMetrics(m: RhythmMetrics): string[] {
     m.avgDaysToDone === undefined
       ? "  learning → done:  暂无（尚无经 ≥2 次跨天检验转 done 的原子）"
       : `  learning → done:  平均 ${m.avgDaysToDone} 天（基于 ${m.doneSamples} 个闭环转 done 原子）`;
-  return [pushLine, reviewLine, doneLine];
+  return [pushLine, reviewLine, doneLine, ...formatInterestLines(interest)];
 }

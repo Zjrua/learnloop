@@ -7,6 +7,7 @@ import { createSession } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { buildGraph, parseAtom } from "@learnloop/core";
 import {
+  InterestDoc,
   OutboxDoc,
   RhythmDoc,
   ThreadRouteDoc,
@@ -345,12 +346,225 @@ describe("daemon：学生主动来（不受门禁约束）", () => {
     expect(await daemon.workspace.threadRoutes()).toEqual({});
   });
 
-  it("链接交给摄取；其余交给问答", async () => {
+  it("链接交给异步摄取（先回执、完成后汇报）；其余交给问答", async () => {
     const { open, channel } = await fixture();
     const daemon = await open();
     await daemon.inbound(msg("m1", "https://example.com/p/1"));
+    await daemon.idle();
     await daemon.inbound(msg("m2", "哈希表为什么平均 O(1)"));
-    expect(channel.texts()).toEqual(["已拆解 https://example.com/p/1", expect.stringContaining("答：哈希表为什么平均 O(1)")]);
+    expect(channel.texts()).toEqual([
+      expect.stringContaining("正在后台拆解"),
+      "已拆解 https://example.com/p/1",
+      expect.stringContaining("答：哈希表为什么平均 O(1)"),
+    ]);
+  });
+});
+
+describe("daemon：M10a 话题分片并发与异步摄取", () => {
+  it("线程 A 的慢摄取立刻回执，且不阻塞线程 B、卡片按钮与线程 A 后续消息；idle() 确定性等待后台完成", async () => {
+    const { dir, db, clock, channel } = await fixture();
+    let releaseIngest: (v: string) => void = () => {};
+    let ingestEntered: () => void = () => {};
+    const ingestStarted = new Promise<void>((r) => {
+      ingestEntered = r;
+    });
+
+    const daemon = await startDaemon({
+      db,
+      atomsDir: dir,
+      graph,
+      channel,
+      llm: LLM,
+      now: clock.now,
+      setTimer: clock.setTimer,
+      ttlMs: TTL,
+      defaultThreadKey: THREAD,
+      overrides: {
+        judge: stubJudge,
+        chat: async (messages) => `答：${messages.at(-1)?.content ?? ""}`,
+        assessor: async (text) => ({ intent: text.includes("学") ? "learn" : "chat", reason: "stub" }),
+        ingest: async (url) => {
+          ingestEntered();
+          return new Promise<string>((resolve) => {
+            releaseIngest = resolve;
+          }).then((suffix) => `已拆解 ${url} ${suffix}`);
+        },
+        tutorOpening: async (atom) => `讲解 ${atom.title}`,
+        tutorFollowUp: async (atom, _h, asked) => `答疑 ${atom.title}：${asked}`,
+      },
+    });
+    daemons.push(daemon);
+
+    // 线程 A 发 URL：立刻收到回执，inbound 不阻塞等待慢摄取
+    await daemon.inbound({ id: "u1", threadKey: "thread:A", text: "https://example.com/slow" });
+    await ingestStarted;
+    expect(channel.sent).toHaveLength(1);
+    expect(channel.sent[0]).toMatchObject({ threadKey: "thread:A" });
+    expect(channel.sent[0]?.text).toContain("正在后台拆解");
+
+    // 慢摄取仍在后台执行时，线程 B 的消息与按钮点击、线程 A 的后续命令都立刻响应
+    await daemon.inbound({ id: "b1", threadKey: "thread:B", text: "状态" });
+    await daemon.inbound({
+      id: "b2",
+      threadKey: "thread:B",
+      text: "",
+      button: { id: "study", value: { act: "study", atom: "ka/learn-b" } },
+    });
+    await daemon.inbound({ id: "a2", threadKey: "thread:A", text: "计划" });
+
+    expect(channel.sent.filter((m) => m.threadKey === "thread:B").map((m) => m.text)).toEqual([
+      expect.stringContaining("2 原子"),
+      expect.stringContaining("讲解 学习 B"),
+    ]);
+    expect(channel.sent.filter((m) => m.threadKey === "thread:A").map((m) => m.text)).toEqual([
+      expect.stringContaining("正在后台拆解"),
+      expect.stringContaining("今日计划"),
+    ]);
+
+    // 释放慢摄取后，idle() 等后台任务完成并投递最终汇报
+    releaseIngest("OK");
+    await daemon.idle();
+    expect(channel.sent.filter((m) => m.threadKey === "thread:A").map((m) => m.text)).toEqual([
+      expect.stringContaining("正在后台拆解"),
+      expect.stringContaining("今日计划"),
+      "已拆解 https://example.com/slow OK",
+    ]);
+  });
+
+  it("后台摄取抛错时不会未捕获异常，而是异步通知失败原因", async () => {
+    const { dir, db, clock, channel } = await fixture();
+    const daemon = await startDaemon({
+      db,
+      atomsDir: dir,
+      graph,
+      channel,
+      llm: LLM,
+      now: clock.now,
+      setTimer: clock.setTimer,
+      ttlMs: TTL,
+      defaultThreadKey: THREAD,
+      overrides: {
+        judge: stubJudge,
+        chat: async () => "ok",
+        assessor: async () => ({ intent: "chat", reason: "stub" }),
+        ingest: async () => {
+          throw new Error("fetch timeout");
+        },
+      },
+    });
+    daemons.push(daemon);
+
+    await daemon.inbound(msg("err1", "https://example.com/bad"));
+    await daemon.idle();
+    expect(channel.texts()).toEqual([
+      expect.stringContaining("正在后台拆解"),
+      expect.stringContaining("摄取失败（https://example.com/bad）：fetch timeout"),
+    ]);
+  });
+
+  it("不同 threadKey 并发执行互不阻塞，同一 threadKey 严格 FIFO，重复 msg.id 在入队时同步去重", async () => {
+    const { dir, db, clock, channel } = await fixture();
+    const order: string[] = [];
+    let enteredSlowA: () => void = () => {};
+    let releaseSlowA: () => void = () => {};
+    const slowAStarted = new Promise<void>((r) => {
+      enteredSlowA = r;
+    });
+
+    const daemon = await startDaemon({
+      db,
+      atomsDir: dir,
+      graph,
+      channel,
+      llm: LLM,
+      now: clock.now,
+      setTimer: clock.setTimer,
+      ttlMs: TTL,
+      defaultThreadKey: THREAD,
+      overrides: {
+        judge: stubJudge,
+        assessor: async () => ({ intent: "chat", reason: "stub" }),
+        chat: async (messages) => {
+          const content = messages.at(-1)?.content ?? "";
+          order.push(`start:${content}`);
+          if (content === "slow-A") {
+            enteredSlowA();
+            await new Promise<void>((r) => {
+              releaseSlowA = r;
+            });
+          }
+          order.push(`end:${content}`);
+          return `答：${content}`;
+        },
+      },
+    });
+    daemons.push(daemon);
+
+    const pA1 = daemon.inbound({ id: "a1", threadKey: "thread:A", text: "slow-A" });
+    // 同 id 重复消息在第一条尚未完成前就被同步拦截
+    const pA1Dup = daemon.inbound({ id: "a1", threadKey: "thread:A", text: "slow-A" });
+    const pA2 = daemon.inbound({ id: "a2", threadKey: "thread:A", text: "second-A" });
+    await slowAStarted;
+
+    // 线程 B 不受线程 A 阻塞，立即完成；此时线程 A 的 second-A 尚未开始（同线程严格 FIFO）
+    await daemon.inbound({ id: "b1", threadKey: "thread:B", text: "fast-B" });
+    expect(order).toEqual(["start:slow-A", "start:fast-B", "end:fast-B"]);
+
+    releaseSlowA();
+    await Promise.all([pA1, pA1Dup, pA2]);
+    expect(order).toEqual([
+      "start:slow-A",
+      "start:fast-B",
+      "end:fast-B",
+      "end:slow-A",
+      "start:second-A",
+      "end:second-A",
+    ]);
+  });
+
+  it("线程 A 的慢判分任务不阻塞线程 B 的消息与按钮", async () => {
+    const { dir, db, clock, channel } = await fixture();
+    let enteredJudge: () => void = () => {};
+    let releaseJudge: () => void = () => {};
+    const judgeStarted = new Promise<void>((r) => {
+      enteredJudge = r;
+    });
+
+    const daemon = await startDaemon({
+      db,
+      atomsDir: dir,
+      graph,
+      channel,
+      llm: LLM,
+      now: clock.now,
+      setTimer: clock.setTimer,
+      ttlMs: TTL,
+      defaultThreadKey: THREAD,
+      overrides: {
+        judge: async () => {
+          enteredJudge();
+          await new Promise<void>((r) => {
+            releaseJudge = r;
+          });
+          return { verdict: "pass", feedback: "很好" };
+        },
+        chat: async (messages) => `答：${messages.at(-1)?.content ?? ""}`,
+        assessor: async () => ({ intent: "chat", reason: "stub" }),
+      },
+    });
+    daemons.push(daemon);
+
+    await daemon.inbound({ id: "qA", threadKey: "thread:A", text: "来一题" });
+    const pGrade = daemon.inbound({ id: "ansA", threadKey: "thread:A", text: "我的回答" });
+    await judgeStarted;
+
+    // 线程 A 正在判分中：线程 B 的状态查询仍可立即返回
+    await daemon.inbound({ id: "stB", threadKey: "thread:B", text: "状态" });
+    expect(channel.sent.some((m) => m.threadKey === "thread:B" && m.text.includes("2 原子"))).toBe(true);
+
+    releaseJudge();
+    await pGrade;
+    expect(channel.sent.some((m) => m.threadKey === "thread:A" && m.text.includes("回答正确"))).toBe(true);
   });
 });
 
@@ -865,6 +1079,7 @@ describe("daemon 与终端里的命令共用一个库（单写者代理）", () 
     expect((await plain.session.snapshot(OutboxDoc, BACKGROUND_CONTEXT))).toBeDefined();
     expect((await plain.session.snapshot(UnjudgedDoc, BACKGROUND_CONTEXT))).toBeDefined();
     expect((await plain.session.snapshot(TutorDoc, BACKGROUND_CONTEXT))).toBeDefined();
+    expect((await plain.session.snapshot(InterestDoc, BACKGROUND_CONTEXT))).toBeDefined();
     await plain.close();
   });
 

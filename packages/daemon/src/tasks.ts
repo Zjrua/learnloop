@@ -20,9 +20,11 @@ import {
   cardAsText,
   commitAsked,
   commitEvidence,
+  commitInterestSignal,
   commitOutbox,
   commitSettled,
   commitUnjudged,
+  type InterestValue,
   type MasteryValue,
   type OutboundCard,
   type PushRecord,
@@ -48,7 +50,7 @@ export type Host = {
   /** 一道题等回答的时限（毫秒） */
   readonly ttlMs: number;
   /** 下一个到期的碎片检验（at 已过去 = 已逾期）；没有则 undefined */
-  nextDue(mastery: MasteryValue, now: Date): DueCandidate | undefined;
+  nextDue(mastery: MasteryValue, now: Date, interest?: InterestValue): DueCandidate | undefined;
   /** 发件箱里可能有了新东西，送出去 */
   flush(): Promise<void>;
   /** 阶段日志（daemon 打到 stderr） */
@@ -310,6 +312,17 @@ export const MicroCheck = defineTask<MicroCheckInput, MicroState, MicroResult>({
               outcome.detail.slice(0, 200),
               at,
             );
+            if (outcome.verdict === "fail") {
+              const detail = outcome.detail.trim().slice(0, 120);
+              await commitInterestSignal(tx, {
+                at: createdAt,
+                source: "check-fail",
+                summary: detail === "" ? `${atom.title}：检验未通过` : `${atom.title}：${detail}`,
+                relatedAtomId: atom.id,
+                tags: atom.tags,
+                weightDelta: 2,
+              });
+            }
           }
           const card = gradeCard(outcome, atom.id, atom.title);
           const voice = host.wantsVoice?.(threadKey) === true;
@@ -370,7 +383,7 @@ export const Scheduler = defineTask<SchedulerInput, SchedulerState, null>({
     // 算出下一个该找人的时刻，睡到那时：min(最近的到期时刻, 一段固定间隔)。
     plan: async (_task, runtime, context) => {
       const host = requireHost();
-      const next = host.nextDue(await host.workspace.mastery(), new Date(runtime.now()));
+      const next = host.nextDue(await host.workspace.mastery(), new Date(runtime.now()), await host.workspace.interest());
       const until = Math.min(next?.at ?? Number.POSITIVE_INFINITY, runtime.now() + RECHECK_MS);
       host.log(`scheduler: 下一个到期 ${next === undefined ? "无" : `${next.atomId}（${new Date(next.at).toISOString()}）`}，睡到 ${new Date(until).toISOString()}`);
       await runtime.commit(
@@ -406,7 +419,7 @@ export const Scheduler = defineTask<SchedulerInput, SchedulerState, null>({
         );
 
       // 醒来时重新算一遍：证据可能在这期间变了
-      const next = host.nextDue(await host.workspace.mastery(), now);
+      const next = host.nextDue(await host.workspace.mastery(), now, await host.workspace.interest());
       const atom = atomId === "" ? undefined : host.graph.atoms.get(atomId);
       if (next === undefined || next.atomId !== atomId || next.at > nowMs || atom === undefined) {
         await runtime.commit(() => backToPlan, context);
