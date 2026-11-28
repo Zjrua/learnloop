@@ -6,7 +6,7 @@
 
 import { dirname, join } from "node:path";
 import type { Atom } from "@learnloop/core";
-import type { Workspace } from "@learnloop/durable";
+import type { WorkspaceClient } from "@learnloop/durable";
 import type { LlmConfig } from "./llm.ts";
 import { chat } from "./llm.ts";
 
@@ -60,7 +60,7 @@ async function summarize(
 
 export async function settleAtom(
   atom: Atom,
-  workspace: Workspace,
+  workspace: Pick<WorkspaceClient, "mastery">,
   llm: LlmConfig,
   contentDir: string,
 ): Promise<SettleResult> {

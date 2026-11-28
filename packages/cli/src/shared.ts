@@ -1,7 +1,6 @@
 /** 各命令共用的东西：上下文、参数小工具、只读 / 可写两种打开方式、LLM 配置。 */
 
 import { existsSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { type Atom, deriveStates, type Graph, type MasteryState } from "@learnloop/core";
 import {
@@ -9,12 +8,11 @@ import {
   type MasteryValue,
   type RhythmValue,
   type UnjudgedValue,
-  Workspace,
+  type WorkspaceClient,
   openSnapshot,
+  openWritableWorkspace,
 } from "@learnloop/durable";
 import { type LlmConfig, loadEnvFile, loadLlmConfig } from "@learnloop/agent";
-import { createSession } from "@earendil-works/pi-durable";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 
 /** index.ts 解析完全局参数后交给各命令的东西。rest 是命令之后的原始参数。 */
 export type CliContext = {
@@ -93,11 +91,9 @@ export async function readState(ctx: CliContext): Promise<ReadState> {
   }
 }
 
-/** 写命令用：可写工作区。调用方负责 close()。 */
-export async function openWritable(ctx: CliContext): Promise<Workspace> {
-  const { openNodeSqliteStorage } = await import("@earendil-works/pi-durable/storage/sqlite/node");
-  await mkdir(join(ctx.db, ".."), { recursive: true });
-  return Workspace.open(createSession(await openNodeSqliteStorage(ctx.db)), BACKGROUND_CONTEXT);
+/** 写命令用：可写工作区（若 daemon 正在运行则经本机单写者代理转发，否则直开 SQLite）。调用方负责 close()。 */
+export async function openWritable(ctx: CliContext): Promise<WorkspaceClient> {
+  return openWritableWorkspace(ctx.db);
 }
 
 /** study / check / settle 的 LLM 配置。

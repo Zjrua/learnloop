@@ -430,7 +430,8 @@ export const Scheduler = defineTask<SchedulerInput, SchedulerState, null>({
         const until = Date.parse(open.askedAt) + ttlMs + SETTLE_GRACE_MS;
         if (until > nowMs) {
           host.log(`scheduler: ${threadKey} 上还有一道题在等回答，不推；${new Date(until).toISOString()} 再看`);
-          await observe(`不推：这个会话上已有一道题在等回答`, until);
+          if (rhythm.mode === "observe") await observe(`不推：这个会话上已有一道题在等回答`, until);
+          else await sleepUntil(until);
           return;
         }
       }

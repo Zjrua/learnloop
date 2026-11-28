@@ -13,13 +13,18 @@ import { dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { Harness, createRegistry } from "@earendil-works/pi-durable";
 import type { Storage, TaskId } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { deriveStates, localDate, type Atom, type Graph } from "@learnloop/core";
 import {
   ThreadRouteDoc,
   Workspace,
+  acquireDaemonLock,
+  startWriteBridge,
   type MasteryValue,
+  type ProactiveMode,
   type UnjudgedValue,
+  type WriteBridge,
 } from "@learnloop/durable";
 import {
   answerableInFragment,
@@ -49,7 +54,6 @@ import { describeError } from "./errors.ts";
 import { ingestReply, ingestUrl } from "./ingest.ts";
 import { createOutbox, MAX_SEND_ATTEMPTS } from "./outbox.ts";
 import { route, type Assessor } from "./router.ts";
-import { acquireDaemonLock, openSharedStorage } from "./shared-db.ts";
 import {
   LoopTasks,
   SCHEDULER,
@@ -117,6 +121,8 @@ export type DaemonOptions = {
   readonly ttlMs?: number;
   /** 主动触达发到哪个话题。不传表示还不知道：学生第一次从通道发来「主场」会话的消息后记住 */
   readonly defaultThreadKey?: string;
+  /** 启动时设置的主动触达模式（拿锁后写入，避免绕过锁改库） */
+  readonly initialMode?: ProactiveMode;
   readonly onLog?: (line: string) => void;
   /** 会话报废了：存储层拒绝了某次提交，这个进程不能再读写库。接线的一方据此收尾退出 */
   readonly onSessionFailed?: (error: unknown) => void;
@@ -229,20 +235,18 @@ function makeDeps(options: DaemonOptions, nowMs: () => number): DaemonDeps {
 export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   const ctx = BACKGROUND_CONTEXT;
   if (options.storage === undefined) await mkdir(dirname(options.db), { recursive: true });
-  // 同一个库同一时刻只能有一个 daemon，用库旁边的锁文件认 PID。测试里传入现成的存储，不认领。
+  // 同一个库同一时刻只能有一个 daemon，用库旁边的锁文件认 PID；运行期间对 CLI 开放 127.0.0.1 单写者代理。
+  // 测试里传入现成的内存存储，不认领锁文件也不开本地端口。
   const lock = options.storage === undefined ? await acquireDaemonLock(options.db) : undefined;
   const registry = createRegistry();
   registry.install(LoopTasks);
   let harness: Harness;
   try {
     harness = await Harness.open(
-      options.storage ?? (await openSharedStorage(options.db)),
+      options.storage ?? (await openNodeSqliteStorage(options.db)),
       {
         models: createModels(),
         registry,
-        // 这个库不是 daemon 独占的：终端里的 learnloop 命令也在写它。读过的文档用完即丢，下次读回库里取——
-        // 否则 daemon 拿旧证据链判分再写回，会盖掉终端里刚记的证据（见 shared-db.ts）
-        settings: { documentRetentionMs: 0 },
         ...(options.now === undefined ? {} : { now: options.now }),
         ...(options.setTimer === undefined ? {} : { setTimer: options.setTimer }),
       },
@@ -252,12 +256,18 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     await lock?.release();
     throw e;
   }
+  let bridge: WriteBridge | undefined;
   try {
-    const daemon = await bootDaemon(options, harness, ctx);
+    const daemon = await bootDaemon(options, harness, ctx, async (workspace) => {
+      if (lock === undefined) return;
+      bridge = await startWriteBridge(workspace);
+      await lock.update({ port: bridge.port, token: bridge.token });
+    });
     return {
       ...daemon,
       close: async () => {
         try {
+          await bridge?.close();
           await daemon.close();
         } finally {
           await lock?.release();
@@ -265,6 +275,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       },
     };
   } catch (e) {
+    await bridge?.close().catch(() => {});
     await harness.close(ctx).catch(() => {});
     await lock?.release();
     throw e;
@@ -285,7 +296,12 @@ const VOICE_NOTE = [
 ].join("\n");
 
 /** Harness 开好之后的接线：工作区、发件箱、陪学、入站、启动。 */
-async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context): Promise<Daemon> {
+async function bootDaemon(
+  options: DaemonOptions,
+  harness: Harness,
+  ctx: Context,
+  onWorkspaceReady?: (workspace: Workspace) => Promise<void>,
+): Promise<Daemon> {
   const ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
   /** 主动触达的去向：显式配置的会话；空串表示还不知道，等学生第一次发来消息时记住 */
   const home0 = options.defaultThreadKey ?? "";
@@ -301,8 +317,11 @@ async function bootDaemon(options: DaemonOptions, harness: Harness, ctx: Context
     });
 
   const workspace = await Workspace.open(harness, ctx);
-  // learnloop 自己的文档一次建齐：之后终端里的命令只会改已有的文档，不会抢在 daemon 前面占用 id（见 ALL_DOCS）
+  // learnloop 自己的文档一次建齐，并在开启任务调度前把本地写代理就位
   await workspace.ensureDocs();
+  // 显式指定的启动模式在拿锁之后写入，确保不绕过单实例锁改活库
+  if (options.initialMode !== undefined) await workspace.setRhythm({ mode: options.initialMode });
+  await onWorkspaceReady?.(workspace);
   // 会话一旦报废（存储层拒绝了某次提交），这个进程就不能再用了：说出来，交给接线的对方决定怎么退
   void harness.closed.then((end) => {
     if (end.kind !== "failed") return;

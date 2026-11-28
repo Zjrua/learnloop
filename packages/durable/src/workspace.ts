@@ -328,8 +328,37 @@ export async function commitOutbox(tx: Tx, item: OutboxItem): Promise<void> {
   (await tx.doc(OutboxDoc)).items.push(item);
 }
 
+export type RhythmPatch = Partial<
+  Pick<RhythmValue, "mode" | "quietHours" | "dailyCap" | "backoffHours" | "homeThreadKey">
+>;
+
+export type RemoveEvidenceResult = {
+  readonly before: number;
+  readonly after: number;
+  readonly state: "learning" | "done";
+};
+
+/** 读写工作区的统一最小接口：本地 Workspace 与经 daemon 转发的远程客户端共用同一契约。 */
+export type WorkspaceClient = {
+  mastery(): Promise<MasteryValue>;
+  unjudged(): Promise<UnjudgedValue>;
+  rhythm(): Promise<RhythmValue>;
+  setRhythm(patch: RhythmPatch): Promise<void>;
+  recordEvidence(atomId: string, check: CheckType, passed: boolean, note?: string, at?: string): Promise<void>;
+  recordUnjudged(atomId: string, check: string, reason: UnavailableReason, detail: string, at?: string): Promise<void>;
+  removeEvidence(atomId: string, at: string, forcedState?: "learning" | "done"): Promise<RemoveEvidenceResult | undefined>;
+  setState(atomId: string, state: "learning" | "done"): Promise<void>;
+  newConversation(): Promise<ConversationId>;
+  appendEntry(
+    conversationId: ConversationId,
+    kind: string,
+    model: ReadonlyArray<{ role: string; content: string }>,
+  ): Promise<EntryId>;
+  close(): Promise<void>;
+};
+
 /** LearnLoop 工作区：持有一个 durable Session 和根会话。 */
-export class Workspace {
+export class Workspace implements WorkspaceClient {
   readonly session: Session;
   readonly rootConversationId: ConversationId;
   #ctx: Context;
@@ -375,9 +404,7 @@ export class Workspace {
   }
 
   /** 改节奏设置（模式、免打扰时段、每日上限、退避时长、主动触达的去向）。 */
-  async setRhythm(
-    patch: Partial<Pick<RhythmValue, "mode" | "quietHours" | "dailyCap" | "backoffHours" | "homeThreadKey">>,
-  ): Promise<void> {
+  async setRhythm(patch: RhythmPatch): Promise<void> {
     await this.session.commit(async (tx) => {
       const r = await tx.doc(RhythmDoc);
       if (patch.mode !== undefined) r.mode = patch.mode;
@@ -416,6 +443,31 @@ export class Workspace {
     at?: string,
   ): Promise<void> {
     await this.session.commit((tx) => commitUnjudged(tx, atomId, check, reason, detail, at), this.#ctx);
+  }
+
+  /** 删除指定日期的误写证据并重算 lastPassedAt；默认保持原状态（防历史导入被误降级）。 */
+  async removeEvidence(
+    atomId: string,
+    at: string,
+    forcedState?: "learning" | "done",
+  ): Promise<RemoveEvidenceResult | undefined> {
+    return this.session.commit(async (tx) => {
+      const m = await tx.doc(MasteryDoc, this.rootConversationId);
+      const rec = m[atomId];
+      if (rec === undefined) return undefined;
+      const kept = rec.evidence.filter((e) => e.at !== at);
+      const state = forcedState ?? rec.state;
+      if (kept.length === rec.evidence.length) {
+        return { before: rec.evidence.length, after: kept.length, state };
+      }
+      const lastPass = [...kept].reverse().find((e) => e.passed);
+      m[atomId] = {
+        state,
+        evidence: kept,
+        ...(lastPass === undefined ? {} : { lastPassedAt: lastPass.at }),
+      };
+      return { before: rec.evidence.length, after: kept.length, state };
+    }, this.#ctx);
   }
 
   /** 显式改状态（如「重新学习中」回退 done→learning）。 */

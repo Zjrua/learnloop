@@ -2,7 +2,7 @@
 
 import { createInterface } from "node:readline/promises";
 import type { Atom, Verdict } from "@learnloop/core";
-import type { AtomMastery, Workspace } from "@learnloop/durable";
+import type { AtomMastery, WorkspaceClient } from "@learnloop/durable";
 import { condenseHistory, EMPTY_SUMMARY } from "./history.ts";
 import { type LlmConfig, type LlmMessage } from "./llm.ts";
 import { guideTurn, judge } from "./tutor.ts";
@@ -92,7 +92,7 @@ export type StudyInput = {
 /** study：多轮陪学对话。/hint 要提示，/check 退出并进入检验，/quit 直接退出。 */
 export async function studyCommand(
   atom: Atom,
-  workspace: Workspace,
+  workspace: WorkspaceClient,
   llm: LlmConfig,
   atomsDir: string,
   injectedInput?: StudyInput,
@@ -166,7 +166,7 @@ export async function studyCommand(
  * pass / fail 是真实判定：追加证据；推进到 done 时调 settle 收尾（沉淀教材）。 */
 export async function applyOutcome(
   atom: Atom,
-  workspace: Workspace,
+  workspace: WorkspaceClient,
   outcome: CheckOutcome,
   settle?: () => Promise<void>,
   at?: string,
@@ -194,7 +194,7 @@ export async function applyOutcome(
  * 返回判定三态；unavailable 表示判分器故障、没有落证据（见 applyOutcome）。 */
 export async function runCheckFlow(
   atom: Atom,
-  workspace: Workspace,
+  workspace: WorkspaceClient,
   llm: LlmConfig,
   atomsDir: string,
   input: StudyInput,
@@ -223,7 +223,7 @@ export async function runCheckFlow(
 }
 
 /** done 之后自动沉淀教材章节的那一步（LLM 不可用时静默降级）。 */
-function settleInto(atom: Atom, workspace: Workspace, llm: LlmConfig, atomsDir: string): () => Promise<void> {
+function settleInto(atom: Atom, workspace: WorkspaceClient, llm: LlmConfig, atomsDir: string): () => Promise<void> {
   return async () => {
     const { join } = await import("node:path");
     const { settleAtom } = await import("./settle.ts");
@@ -237,7 +237,7 @@ function settleInto(atom: Atom, workspace: Workspace, llm: LlmConfig, atomsDir: 
 /** 已有作答内容时直接检验并落库——语音转写之后走这里。与 runCheckFlow 的区别只在作答从哪来。 */
 export async function checkAnswered(
   atom: Atom,
-  workspace: Workspace,
+  workspace: WorkspaceClient,
   llm: LlmConfig,
   atomsDir: string,
   answer: string,

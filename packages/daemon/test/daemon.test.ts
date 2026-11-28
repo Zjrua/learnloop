@@ -13,6 +13,7 @@ import {
   TutorDoc,
   UnjudgedDoc,
   Workspace,
+  openWritableWorkspace,
   type OutboundCard,
   type OutboxItem,
   type RhythmValue,
@@ -830,24 +831,18 @@ describe("daemon：发件箱投递", () => {
   });
 });
 
-describe("daemon 与终端里的命令共用一个库", () => {
-  /** 让出事件循环：daemon 用完文档就丢（documentRetentionMs: 0），丢的动作在事件循环的空档里做 */
-  const breathe = async (): Promise<void> => {
-    for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
-  };
-
-  it("终端里学了习、记了证据：daemon 读到的是新的，它之后记的证据不盖掉终端里的", async () => {
+describe("daemon 与终端里的命令共用一个库（单写者代理）", () => {
+  it("终端里学了习、记了证据：经单写者代理写入，daemon 立刻看到且之后记证据不撞号、不覆盖", async () => {
     const { open, channel, db } = await fixture();
     const daemon = await open();
     await daemon.inbound(msg("s0", "状态")); // daemon 先读过一遍证据链
 
-    // 终端里的 learnloop study / check 是另一个进程：新建学习对话、追加 entry（各占一个 id）、记证据
-    const cli = await Workspace.open(createSession(await openNodeSqliteStorage(db)), BACKGROUND_CONTEXT);
+    // 终端里的 learnloop study / check 经 openWritableWorkspace 转发到 daemon 唯一会话
+    const cli = await openWritableWorkspace(db);
     const study = await cli.newConversation();
     await cli.appendEntry(study, "turn", [{ role: "user", content: "讲一下 A" }]);
     await cli.recordEvidence(A.id, "feynman", true, "终端里通过", "2026-10-15");
     await cli.close();
-    await breathe();
     expect((await daemon.workspace.mastery())[A.id]?.evidence.map((e) => e.note)).toEqual(["first", "终端里通过"]);
 
     // daemon 照常出题、判分：发的 id 不和终端里的会话撞，证据接在终端那条后面
@@ -856,7 +851,7 @@ describe("daemon 与终端里的命令共用一个库", () => {
     await daemon.inbound(msg("a1", "这是对的"));
     expect(channel.texts().at(-1)).toContain("回答正确");
 
-    const after = await Workspace.open(createSession(await openNodeSqliteStorage(db)), BACKGROUND_CONTEXT);
+    const after = await openWritableWorkspace(db);
     expect((await after.mastery())[A.id]?.evidence.map((e) => e.note)).toEqual(["first", "终端里通过", "很好"]);
     await after.close();
   });
@@ -1006,5 +1001,19 @@ describe("daemon：重启之后", () => {
     await clock.advance(15 * HOUR);
     await daemon.inbound(msg("p2", "计划"));
     expect(channel.texts().at(-1)).toContain("今日计划（2026-11-24）");
+  });
+
+  it("auto 模式下有题在等时：调度器静默让位，不污染 observed / shadow 影子日志", async () => {
+    const { open, clock } = await fixture();
+    const daemon = await open();
+    await daemon.workspace.setRhythm({ mode: "auto" });
+    await daemon.inbound(msg("q1", "来一题"));
+
+    await clock.advance(0);
+    await daemon.idle();
+
+    const r = await daemon.workspace.rhythm();
+    expect(r.observed).toEqual([]);
+    expect(r.shadow).toEqual([]);
   });
 });

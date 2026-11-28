@@ -320,6 +320,8 @@ export type FeishuChannel = {
 const TOKEN_SKEW_MS = 60_000;
 /** 记得住多少次点击（飞书会重推同一次点击） */
 const SEEN_CLICKS_LIMIT = 1000;
+/** 缓存多少张已发卡片（仅用于在用户点按钮时收起按钮，有界防长跑泄漏） */
+const SENT_CARDS_LIMIT = 500;
 
 /** 飞书接口的响应外壳：code 为 0 才算成功。 */
 type FeishuResponse = {
@@ -497,9 +499,18 @@ export function createFeishuChannel(
     return config.allowOpenId === undefined || openId === config.allowOpenId;
   }
 
-  // 发出去的卡片：按钮点回来时把这张卡片的按钮收掉。进程重启后就找不到了——那时只是不收按钮，功能照常。
+  // 发出去的卡片：按钮点回来时把这张卡片的按钮收掉。进程重启或超过上限淘汰后只是不收按钮，功能照常。
   const sentCards = new Map<string, OutboundCard>();
   const seenClicks = new Set<string>();
+
+  function rememberCard(messageId: string, card: OutboundCard): void {
+    sentCards.delete(messageId);
+    sentCards.set(messageId, card);
+    if (sentCards.size > SENT_CARDS_LIMIT) {
+      const oldest = sentCards.keys().next().value;
+      if (oldest !== undefined) sentCards.delete(oldest);
+    }
+  }
 
   function handleAction(event: unknown): Record<string, unknown> | undefined {
     const click = parseCardAction(event);
@@ -510,7 +521,10 @@ export function createFeishuChannel(
     const key = `${click.messageId}:${click.openId ?? ""}:${act}`;
     if (seenClicks.has(key)) return { toast: { type: "info", content: "已经在处理了…" } };
     seenClicks.add(key);
-    if (seenClicks.size > SEEN_CLICKS_LIMIT) seenClicks.clear();
+    if (seenClicks.size > SEEN_CLICKS_LIMIT) {
+      const oldest = seenClicks.values().next().value;
+      if (oldest !== undefined) seenClicks.delete(oldest);
+    }
     // 回到发这张卡片的话题上（value 里带着）；老卡片没带的话，就当它在这个单聊里
     const threadKey = typeof click.value.thread === "string" && click.value.thread !== "" ? click.value.thread : `feishu:chat:${click.chatId}`;
     if (!allowedOpenId(click.openId)) {
@@ -583,7 +597,7 @@ export function createFeishuChannel(
       const msg_type = card === undefined ? "text" : "interactive";
       const sent = await sendPayload(threadKey, msg_type, content, msg.replyTo);
       const messageId = sent.data?.message_id;
-      if (card !== undefined && typeof messageId === "string") sentCards.set(messageId, card);
+      if (card !== undefined && typeof messageId === "string") rememberCard(messageId, card);
     },
     sendAudio: async (threadKey, audio) => {
       const opus = await toOpus(audio);
@@ -677,7 +691,7 @@ export function createFeishuChannel(
               sequence: seq,
               uuid: randomUUID(),
             });
-            if (typeof messageId === "string") sentCards.set(messageId, finalCard);
+            if (typeof messageId === "string") rememberCard(messageId, finalCard);
           })
           .catch((e: unknown) => {
             log(`收尾流式卡片失败：${describeError(e)}`);

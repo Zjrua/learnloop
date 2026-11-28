@@ -1,102 +1,128 @@
+/** 单写者端到端集成测试：真实 daemon（SQLite + 本地写代理）运行期间，
+ *  CLI 经 openWritableWorkspace 并发写入证据、学习对话、节奏设置——零 id 撞号、零覆盖、立刻对 daemon 可见。 */
+
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { createSession, type Storage } from "@earendil-works/pi-durable";
-import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { acquireDaemonLock, nextIdInDb, sharingIds } from "../src/shared-db.ts";
+import { buildGraph, parseAtom } from "@learnloop/core";
+import { openWritableWorkspace, readActiveDaemonLock } from "@learnloop/durable";
+import { startDaemon, type Channel, type Daemon } from "../src/index.ts";
 
-const ctx = BACKGROUND_CONTEXT;
 const dirs: string[] = [];
-afterEach(() => {
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+const daemons: Daemon[] = [];
+
+afterEach(async () => {
+  for (const d of daemons.splice(0).reverse()) await d.close().catch(() => {});
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
-const tempDb = (): string => {
-  const dir = mkdtempSync(join(tmpdir(), "learnloop-share-"));
+
+const tempDb = (): { dir: string; db: string } => {
+  const dir = mkdtempSync(join(tmpdir(), "learnloop-single-writer-"));
   dirs.push(dir);
-  return join(dir, "loop.sqlite");
+  return { dir, db: join(dir, "loop.sqlite") };
 };
 
-/** 开一个「进程」：一个独立的存储 + 会话。同一个库文件开几个，就相当于几个进程同时开着它。 */
-async function processOn(db: string, shared: boolean): Promise<{ session: ReturnType<typeof createSession>; storage: Storage }> {
-  const raw = await openNodeSqliteStorage(db);
-  const storage = shared ? sharingIds(raw) : raw;
-  return { session: createSession(storage), storage: raw };
-}
-const conversations = async (storage: Storage): Promise<number> =>
-  (await storage.scanConversations({}, 100, undefined, ctx)).items.length;
-
-describe("共用一个库：id 计数器", () => {
-  it("nextIdInDb 认得出 pi-durable 的内部结构；新建记录后它会往前走（升级 pi-durable 后这里先红）", async () => {
-    const db = tempDb();
-    const { session, storage } = await processOn(db, false);
-    const before = await nextIdInDb(storage);
-    expect(before).toEqual(expect.any(Number));
-    await session.commit((tx) => tx.createConversation({ ownership: { kind: "ownerless" } }), ctx);
-    expect(await nextIdInDb(storage)).toBeGreaterThan(before as number);
-    await session.close(ctx);
-    // 不是 SQLite 存储：取不到就说取不到，不抛
-    expect(await nextIdInDb({} as Storage)).toBeUndefined();
-  });
-
-  it("另一个进程新建了记录之后，这边再发 id 不撞号", async () => {
-    const db = tempDb();
-    // 两个「进程」同时开着库：先都读过一遍（计数器此刻相同）
-    const daemon = await processOn(db, true);
-    const cli = await processOn(db, false);
-    expect(await conversations(daemon.storage)).toBe(0);
-
-    // 终端里：learnloop study 每次新建一个学习对话、追加 entry
-    for (let i = 0; i < 3; i++) {
-      await cli.session.commit((tx) => tx.createConversation({ ownership: { kind: "ownerless" } }), ctx);
-    }
-    // daemon：建一个新任务 / 会话
-    await daemon.session.commit((tx) => tx.createConversation({ ownership: { kind: "ownerless" } }), ctx);
-
-    const third = await processOn(db, false);
-    expect(await conversations(third.storage)).toBe(4);
-    await daemon.session.close(ctx);
-    await cli.session.close(ctx);
-    await third.session.close(ctx);
-  });
-
-  it("不包一层的话会撞号：pi-durable 把它当作致命错误，整个会话报废（这正是要包的原因）", async () => {
-    const db = tempDb();
-    const a = await processOn(db, false);
-    const b = await processOn(db, false);
-    await b.session.commit((tx) => tx.createConversation({ ownership: { kind: "ownerless" } }), ctx);
-    await expect(a.session.commit((tx) => tx.createConversation({ ownership: { kind: "ownerless" } }), ctx)).rejects.toThrow();
-    await expect(a.session.closed).resolves.toMatchObject({ kind: "failed" });
-    await b.session.close(ctx);
-  });
+const atomA = parseAtom({
+  id: "ka/sw-a",
+  title: "单写者 A",
+  kind: "concept",
+  tags: ["ml"],
+  estimateMin: 5,
+  check: { type: "quiz", prompt: "解释单写者", answer: "同一时刻仅由 daemon 写库" },
 });
+const atomB = parseAtom({
+  id: "ka/sw-b",
+  title: "单写者 B",
+  kind: "concept",
+  tags: ["ml"],
+  estimateMin: 5,
+  check: { type: "feynman", prompt: "解释事务" },
+});
+const graph = buildGraph([atomA, atomB]);
 
-describe("一个库一个 daemon（锁文件）", () => {
-  it("同一个库认领两次：第二次被挡下，并说清楚是谁占着；放掉之后就能再认领", async () => {
-    const db = tempDb();
-    const first = await acquireDaemonLock(db);
-    await expect(acquireDaemonLock(db)).rejects.toThrow(new RegExp(`另一个 daemon 正在用这个库（PID ${process.pid}`));
-    await first.release();
-    const second = await acquireDaemonLock(db);
-    await second.release();
-    // 放两次不报错，锁文件也没留下
-    await second.release();
-    await expect(acquireDaemonLock(db)).resolves.toBeDefined();
-  });
+function makeChannel(): { channel: Channel; texts: string[] } {
+  const texts: string[] = [];
+  return {
+    texts,
+    channel: {
+      name: "test",
+      send: async (_threadKey, msg) => {
+        texts.push(msg.text);
+      },
+    },
+  };
+}
 
-  it("持有者已经不在了，或锁文件坏了：直接接管", async () => {
-    const db = tempDb();
-    // 一个已经退出的进程的 PID
-    const gone = spawnSync(process.execPath, ["-e", ""], { cwd: fileURLToPath(new URL("../../", import.meta.url)) });
-    writeFileSync(`${db}.daemon.lock`, JSON.stringify({ pid: gone.pid, at: "2026-11-24T00:00:00.000Z" }), "utf8");
-    const taken = await acquireDaemonLock(db);
-    await taken.release();
+describe("daemon 单写者收口（CLI 写命令经本地代理转发）", () => {
+  it("daemon 运行期间，CLI 写证据/新建对话/改节奏全部走代理：无 id 撞号、无缓存覆盖、且立刻可见", async () => {
+    const { dir, db } = tempDb();
+    const ch = makeChannel();
+    const daemon = await startDaemon({
+      db,
+      atomsDir: dir,
+      graph,
+      channel: ch.channel,
+      llm: { baseUrl: "http://stub.local/v1", apiKey: "k", model: "m" },
+      defaultThreadKey: "cli:default",
+      overrides: {
+        judge: async () => ({ verdict: "pass", feedback: "很好" }),
+        assessor: async () => ({ intent: "chat", reason: "stub" }),
+        chat: async () => "ok",
+        ingest: async () => "ok",
+        tutorOpening: async () => "ok",
+        tutorFollowUp: async () => "ok",
+      },
+    });
+    daemons.push(daemon);
+    await daemon.idle();
 
-    writeFileSync(`${db}.daemon.lock`, "not json", "utf8");
-    const repaired = await acquireDaemonLock(db);
-    await repaired.release();
+    // 锁文件已包含本机写代理端口与 token
+    const lock = await readActiveDaemonLock(db);
+    expect(lock).toMatchObject({ pid: process.pid, port: expect.any(Number), token: expect.any(String) });
+
+    // CLI 经 openWritableWorkspace 转发写入（模拟 study + check + rhythm）
+    const cli = await openWritableWorkspace(db);
+    const conv1 = await cli.newConversation();
+    await cli.appendEntry(conv1, "turn", [{ role: "user", content: "什么是单写者" }]);
+    await cli.recordEvidence("ka/sw-b", "feynman", true, "CLI 记的第一条", "2026-11-20");
+    await cli.setRhythm({ dailyCap: 5 });
+    await cli.close();
+
+    // daemon 侧立刻看到 CLI 写入的证据与节奏，且自身继续创建 MicroCheck 任务不撞 id
+    expect((await daemon.workspace.mastery())["ka/sw-b"]?.evidence).toHaveLength(1);
+    expect((await daemon.workspace.rhythm()).dailyCap).toBe(5);
+
+    // CLI 刚记了 11-20 的通过证据（已到期），daemon 立刻感知并在「来一题」时优先抽考 ka/sw-b；
+    // 回答通过后证据接在 CLI 那条后面，跨天推进为 done（零 id 撞号、零缓存覆盖）
+    await daemon.inbound({ id: "m1", threadKey: "cli:default", text: "来一题", home: true });
+    await daemon.inbound({ id: "m2", threadKey: "cli:default", text: "我的回答", home: true });
+    const rec = (await daemon.workspace.mastery())["ka/sw-b"];
+    expect(rec?.state).toBe("done");
+    expect(rec?.evidence.map((e) => e.note)).toEqual(["CLI 记的第一条", "很好"]);
+
+    // 第二个 daemon 启动（哪怕带 initialMode）被单实例锁挡下，且不会绕过锁改写活库 mode
+    await expect(
+      startDaemon({
+        db,
+        atomsDir: dir,
+        graph,
+        channel: ch.channel,
+        llm: { baseUrl: "http://stub.local/v1", apiKey: "k", model: "m" },
+        initialMode: "auto",
+      }),
+    ).rejects.toThrow(/另一个 daemon 正在用这个库/);
+    expect((await daemon.workspace.rhythm()).mode).toBe("observe");
+
+    // 关闭 daemon 后，锁释放，CLI 直开 SQLite 读到全部持久化的记录
+    await daemon.close();
+    daemons.pop();
+    expect(await readActiveDaemonLock(db)).toBeUndefined();
+
+    const after = await openWritableWorkspace(db);
+    const m = await after.mastery();
+    expect(m["ka/sw-b"]?.state).toBe("done");
+    expect(m["ka/sw-b"]?.evidence.map((e) => e.note)).toEqual(["CLI 记的第一条", "很好"]);
+    await after.close();
   });
 });

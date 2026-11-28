@@ -1,7 +1,7 @@
 /** status / plan / history 的纯计算与文本组装：不碰 IO，便于单测。 */
 
 import type { Atom, Graph, MasteryState } from "@learnloop/core";
-import type { AtomMastery, UnjudgedEntry, UnjudgedValue } from "@learnloop/durable";
+import type { AtomMastery, MasteryValue, RhythmValue, UnjudgedEntry, UnjudgedValue } from "@learnloop/durable";
 import { LINE_PRIORITY, type PlanInput, lineOf, planDay, scheduleOf } from "@learnloop/agent";
 import { id } from "./shared.ts";
 
@@ -113,4 +113,98 @@ export function historyLines(atom: Atom, record: AtomMastery | undefined, now = 
     lines.push("", `复习: 第${schedule.stage + 1}轮 间隔${schedule.intervalDays}天 ease ${schedule.ease}，${when}`);
   }
   return lines;
+}
+
+/** `learnloop rhythm` 的转化与运行指标（为 observe → auto 切换提供客观依据）。 */
+export type RhythmMetrics = {
+  /** 已送达且已结清的主动推送里，学生实际作答的比例（不含 undelivered 与等回答中） */
+  readonly pushAnswered: number;
+  readonly pushSettled: number;
+  readonly pushResponseRate: number | undefined;
+  /** 已进入遗忘曲线复习队列的原子里，当前未逾期的比例 */
+  readonly reviewOnTime: number;
+  readonly reviewScheduled: number;
+  readonly reviewDue: number;
+  readonly reviewOnTimeRate: number | undefined;
+  /** learning → done 平均天数（仅统计经 ≥2 条证据跨天闭环转 done 的原子，排除单条历史导入） */
+  readonly avgDaysToDone: number | undefined;
+  readonly doneSamples: number;
+};
+
+export function rhythmMetrics(mastery: MasteryValue, rhythm: RhythmValue, now = new Date()): RhythmMetrics {
+  let pushAnswered = 0;
+  let pushSettled = 0;
+  for (const p of rhythm.pushes) {
+    if (p.outcome === "answered") {
+      pushAnswered += 1;
+      pushSettled += 1;
+    } else if (p.outcome === "ignored" || p.outcome === "stopped") {
+      pushSettled += 1;
+    }
+  }
+
+  let reviewScheduled = 0;
+  let reviewDue = 0;
+  const daysToDone: number[] = [];
+
+  for (const record of Object.values(mastery)) {
+    const s = scheduleOf(record, now);
+    if (s !== undefined) {
+      reviewScheduled += 1;
+      if (s.dueInDays <= 0) reviewDue += 1;
+    }
+
+    if (record.state !== "done" || record.evidence.length < 2) continue;
+    const firstAt = Date.parse(record.evidence[0]!.at);
+    if (!Number.isFinite(firstAt)) continue;
+    let doneAtStr: string | undefined;
+    for (let i = 1; i < record.evidence.length; i++) {
+      const prev = record.evidence[i - 1]!;
+      const curr = record.evidence[i]!;
+      if (prev.passed && curr.passed && prev.check === curr.check && prev.at !== curr.at) {
+        doneAtStr = curr.at;
+        break;
+      }
+    }
+    doneAtStr ??= record.lastPassedAt;
+    const doneAt = doneAtStr === undefined ? Number.NaN : Date.parse(doneAtStr);
+    if (!Number.isFinite(doneAt)) continue;
+    daysToDone.push(Math.max(0, Math.round((doneAt - firstAt) / DAY_MS)));
+  }
+
+  const reviewOnTime = reviewScheduled - reviewDue;
+  const avgDaysToDone =
+    daysToDone.length > 0
+      ? Math.round((daysToDone.reduce((a, b) => a + b, 0) / daysToDone.length) * 10) / 10
+      : undefined;
+
+  return {
+    pushAnswered,
+    pushSettled,
+    pushResponseRate: pushSettled > 0 ? pushAnswered / pushSettled : undefined,
+    reviewOnTime,
+    reviewScheduled,
+    reviewDue,
+    reviewOnTimeRate: reviewScheduled > 0 ? reviewOnTime / reviewScheduled : undefined,
+    avgDaysToDone,
+    doneSamples: daysToDone.length,
+  };
+}
+
+const pct = (rate: number): string => `${Math.round(rate * 100)}%`;
+
+export function formatRhythmMetrics(m: RhythmMetrics): string[] {
+  const pushLine =
+    m.pushResponseRate === undefined
+      ? "  推送响应率:       暂无（尚无已送达并结清的主动推送）"
+      : `  推送响应率:       ${pct(m.pushResponseRate)}（${m.pushAnswered}/${m.pushSettled} 已答，不含未送达）`;
+  const reviewLine =
+    m.reviewOnTimeRate === undefined
+      ? "  到期复习按时率:   暂无（尚无进入复习计划的原子）"
+      : `  到期复习按时率:   ${pct(m.reviewOnTimeRate)}（${m.reviewOnTime}/${m.reviewScheduled} 未逾期，${m.reviewDue} 个到期）`;
+  const doneLine =
+    m.avgDaysToDone === undefined
+      ? "  learning → done:  暂无（尚无经 ≥2 次跨天检验转 done 的原子）"
+      : `  learning → done:  平均 ${m.avgDaysToDone} 天（基于 ${m.doneSamples} 个闭环转 done 原子）`;
+  return [pushLine, reviewLine, doneLine];
 }

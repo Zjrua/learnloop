@@ -90,7 +90,7 @@ export function planDay(input: PlanInput): DailyPlan {
   const readyByLine = new Map<string, Atom[]>();
   for (const a of readyAtoms(input.graph, input.states)) {
     const line = lineOf(a);
-    if (!(PROGRESS_COLUMNS as readonly string[]).includes(line)) continue;
+    if (!(LINE_PRIORITY as readonly string[]).includes(line)) continue;
     const arr = readyByLine.get(line) ?? [];
     arr.push(a);
     readyByLine.set(line, arr);
@@ -99,12 +99,12 @@ export function planDay(input: PlanInput): DailyPlan {
   // 建议线：显式指定 > 延续昨日活跃 > 按优先级补足 2 条
   let picked: string[] = [];
   if (input.lines !== undefined && input.lines.length > 0) {
-    picked = [...input.lines];
+    picked = input.lines.map((l) => (l === "llm-arch" ? "arch" : l));
     reasons.push(`指定线：${picked.join(", ")}`);
   } else {
     const lastActive = lastActiveByLine(input.mastery, input.graph);
     const active = [...lastActive.entries()]
-      .filter(([line, at]) => (PROGRESS_COLUMNS as readonly string[]).includes(line) && dayDiff(today, at) <= 1)
+      .filter(([line, at]) => (LINE_PRIORITY as readonly string[]).includes(line) && dayDiff(today, at) <= 1)
       .sort(([, a], [, b]) => (a < b ? 1 : -1))
       .map(([line]) => line);
     if (active.length > 0) {
@@ -134,8 +134,8 @@ export function planDay(input: PlanInput): DailyPlan {
 
   // progress.md 四线记录表一行：未建议的线记 —（不补课不追赶）
   const cell = (line: string): string => {
-    if (!picked.includes(line)) return "—";
     const tag = line === "llm-arch" ? "arch" : line;
+    if (!picked.includes(tag)) return "—";
     const plan = suggested.find((p) => p.line === tag);
     if (plan === undefined) return "—";
     const items = [

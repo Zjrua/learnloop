@@ -58,12 +58,37 @@ describe("planDay", () => {
     expect(plan.suggested.map((p) => p.line)).toEqual(["agent", "eval"]);
   });
 
-  it("--lines 显式指定优先于自动推导", () => {
+  it("--lines 显式指定优先于自动推导（含 arch / llm-arch 别名与 progressRow 映射）", () => {
     const { graph, states } = setup([atom("ml-a", "ml"), atom("arch-a", "arch")]);
     const mastery: MasteryValue = { "ka/ml-a": rec("2026-10-15") };
     const plan = planDay({ graph, states, mastery, today: "2026-10-15", lines: ["arch"] });
     expect(plan.suggested.map((p) => p.line)).toEqual(["arch"]);
+    expect(plan.suggested[0]?.ready.map((a) => a.id)).toEqual(["ka/arch-a"]);
+    expect(plan.progressRow).toBe("| 2026-10-15 | — | arch-a | — | — |");
     expect(plan.reasons.join()).toContain("指定");
+
+    const byColName = planDay({ graph, states, mastery, today: "2026-10-15", lines: ["llm-arch"] });
+    expect(byColName.suggested[0]?.line).toBe("arch");
+    expect(byColName.suggested[0]?.ready.map((a) => a.id)).toEqual(["ka/arch-a"]);
+  });
+
+  it("arch 线支持自动按优先级补足、延续昨日活跃并输出 progressRow", () => {
+    const { graph, states } = setup([atom("arch-a", "arch"), atom("arch-b", "arch", ["arch-a"]), atom("ml-a", "ml")]);
+    // 无活跃线时补足 ml + arch
+    const fresh = planDay({ graph, states, mastery: {}, today: "2026-10-15" });
+    expect(fresh.suggested.map((p) => p.line)).toEqual(["ml", "arch"]);
+    expect(fresh.suggested[1]?.ready.map((a) => a.id)).toEqual(["ka/arch-a"]);
+    expect(fresh.progressRow).toBe("| 2026-10-15 | ml-a | arch-a | — | — |");
+
+    // 昨日活跃在 arch：今日优先延续 arch
+    const continued = planDay({
+      graph,
+      states: deriveStates(graph, new Map([["ka/arch-a", "done"]])),
+      mastery: { "ka/arch-a": rec("2026-10-14") },
+      today: "2026-10-15",
+    });
+    expect(continued.suggested[0]?.line).toBe("arch");
+    expect(continued.suggested[0]?.ready.map((a) => a.id)).toEqual(["ka/arch-b"]);
   });
 
   it("到期复习归属建议线；其他线的到期项进 otherDue（不占线额）", () => {

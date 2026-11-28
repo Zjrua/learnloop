@@ -1,7 +1,16 @@
 import { describe, expect, it } from "vitest";
 import { buildGraph, deriveStates, parseAtom, type Atom } from "@learnloop/core";
 import type { AtomMastery, MasteryValue, UnjudgedValue } from "@learnloop/durable";
-import { healthOf, historyLines, needsMe, unjudgedItems, unjudgedLine } from "../src/view.ts";
+import { defaultRhythm } from "@learnloop/durable";
+import {
+  formatRhythmMetrics,
+  healthOf,
+  historyLines,
+  needsMe,
+  rhythmMetrics,
+  unjudgedItems,
+  unjudgedLine,
+} from "../src/view.ts";
 
 const TODAY = "2026-11-23";
 const now = new Date(TODAY);
@@ -131,5 +140,79 @@ describe("historyLines（history <slug>）", () => {
     const lines = historyLines(atom("lc-a", ["lc"]), record, now);
     expect(lines.some((l) => l.startsWith("复习:"))).toBe(false);
     expect(lines.at(-1)).toMatch(/^2026-11-20\s+code-problem\s+❌ 未通过\s+exit 1 assert failed$/);
+  });
+});
+
+describe("rhythmMetrics（运行指标）", () => {
+  it("空数据：三项均返回 undefined 且格式化友好提示", () => {
+    const m = rhythmMetrics({}, defaultRhythm(), now);
+    expect(m.pushResponseRate).toBeUndefined();
+    expect(m.reviewOnTimeRate).toBeUndefined();
+    expect(m.avgDaysToDone).toBeUndefined();
+    const lines = formatRhythmMetrics(m).join("\n");
+    expect(lines).toContain("推送响应率");
+    expect(lines).toContain("到期复习按时率");
+    expect(lines).toContain("learning → done");
+  });
+
+  it("推送响应率排除 undelivered 与等回答中；按时率与 learning→done 平均天数排除单条导入", () => {
+    const mData: MasteryValue = {
+      // 单条历史导入（应被排除在 learning→done 天数样本外），且未逾期（间隔 1 天，今天刚过）
+      "ka/imported": {
+        state: "done",
+        evidence: [{ at: "2026-11-23", check: "quiz", passed: true, note: "imported" }],
+        lastPassedAt: "2026-11-23",
+      },
+      // 跨 3 天闭环转 done（11-18 fail → 11-20 pass → 11-21 pass → done），当前 11-23 间隔 3 天未逾期
+      "ka/closed-a": {
+        state: "done",
+        evidence: [
+          { at: "2026-11-18", check: "feynman", passed: false },
+          { at: "2026-11-20", check: "feynman", passed: true },
+          { at: "2026-11-21", check: "feynman", passed: true },
+        ],
+        lastPassedAt: "2026-11-21",
+      },
+      // 跨 1 天闭环转 done（11-10 pass → 11-11 pass），当前 11-23 已逾期
+      "ka/closed-b": {
+        state: "done",
+        evidence: [
+          { at: "2026-11-10", check: "feynman", passed: true },
+          { at: "2026-11-11", check: "feynman", passed: true },
+        ],
+        lastPassedAt: "2026-11-11",
+      },
+    };
+    const rData = {
+      ...defaultRhythm(),
+      pushes: [
+        { at: "2026-11-20T01:00:00Z", atomId: "ka/a", outcome: "answered" as const },
+        { at: "2026-11-21T01:00:00Z", atomId: "ka/b", outcome: "ignored" as const },
+        { at: "2026-11-21T05:00:00Z", atomId: "ka/c", outcome: "answered" as const },
+        { at: "2026-11-22T01:00:00Z", atomId: "ka/d", outcome: "stopped" as const },
+        // 未送达与等回答中不计入响应率分母
+        { at: "2026-11-22T02:00:00Z", atomId: "ka/e", outcome: "undelivered" as const },
+        { at: "2026-11-23T01:00:00Z", atomId: "ka/f" },
+      ],
+    };
+
+    const m = rhythmMetrics(mData, rData, now);
+    expect(m.pushAnswered).toBe(2);
+    expect(m.pushSettled).toBe(4);
+    expect(m.pushResponseRate).toBeCloseTo(0.5);
+
+    expect(m.reviewScheduled).toBe(3);
+    expect(m.reviewDue).toBe(1);
+    expect(m.reviewOnTime).toBe(2);
+    expect(m.reviewOnTimeRate).toBeCloseTo(2 / 3);
+
+    // closed-a = 3 天（11-18 → 11-21），closed-b = 1 天（11-10 → 11-11），平均 2 天；imported 不计入
+    expect(m.doneSamples).toBe(2);
+    expect(m.avgDaysToDone).toBe(2);
+
+    const formatted = formatRhythmMetrics(m).join("\n");
+    expect(formatted).toContain("50%（2/4 已答");
+    expect(formatted).toContain("67%（2/3 未逾期，1 个到期）");
+    expect(formatted).toContain("平均 2 天（基于 2 个闭环转 done 原子）");
   });
 });

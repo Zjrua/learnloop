@@ -8,22 +8,15 @@ import { readFile } from "node:fs/promises";
 import { createFeishuChannel, loadFeishuConfig, startDaemon, type Channel } from "@learnloop/daemon";
 import type { ProactiveMode } from "@learnloop/durable";
 import { loadVoiceConfig } from "@learnloop/agent";
-import { fail, loadLlm, openWritable, optionValue, type CliContext } from "../shared.ts";
+import { fail, loadLlm, optionValue, type CliContext } from "../shared.ts";
 
 export async function daemonCommand(ctx: CliContext): Promise<void> {
   const channelName = optionValue(ctx.rest, "--channel") ?? "cli";
   if (channelName !== "cli" && channelName !== "feishu") fail(`不认识的通道 ${channelName}（可用: cli、feishu）`);
 
   const mode = optionValue(ctx.rest, "--mode");
-  if (mode !== undefined) {
-    if (mode !== "observe" && mode !== "auto") fail("--mode 只能是 observe 或 auto");
-    const workspace = await openWritable(ctx);
-    try {
-      await workspace.setRhythm({ mode: mode as ProactiveMode });
-    } finally {
-      await workspace.close();
-    }
-  }
+  if (mode !== undefined && mode !== "observe" && mode !== "auto") fail("--mode 只能是 observe 或 auto");
+  const initialMode = mode as ProactiveMode | undefined;
 
   const llm = await loadLlm("daemon");
   const voice = loadVoiceConfig();
@@ -52,6 +45,7 @@ export async function daemonCommand(ctx: CliContext): Promise<void> {
       channel: feishu.channel,
       // 没配 chat_id 就先不知道发到哪：学生在单聊里发来第一条消息后记住
       defaultThreadKey: config.defaultChatId === undefined ? "" : `feishu:chat:${config.defaultChatId}`,
+      ...(initialMode === undefined ? {} : { initialMode }),
       llm,
       ...(voice === undefined ? {} : { voice }),
       onLog: log,
@@ -87,6 +81,7 @@ export async function daemonCommand(ctx: CliContext): Promise<void> {
     graph: ctx.graph,
     channel,
     defaultThreadKey: "cli:default",
+    ...(initialMode === undefined ? {} : { initialMode }),
     llm,
     ...(voice === undefined ? {} : { voice }),
     onLog: log,
